@@ -1,0 +1,265 @@
+<%!-- Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only --%>
+
+<Layouts.app {assigns}>
+  <ListPageLayout.assistant_context type="purchase_order" id={@selected_po && @selected_po.id} />
+  <ListPageLayout.list_page_layout
+    title="Purchase Orders"
+    total_count={@total_count}
+    selected_count={MapSet.size(@selected_ids)}
+    actions={PurchaseOrderListConfig.bulk_actions()}
+    show_detail={@form_mode != nil || @selected_po != nil}
+    page={@page}
+    total_pages={@total_pages}
+    per_page={@per_page}
+    record_name="purchase orders"
+  >
+    <:primary_action>
+      <ListPageLayout.new_record_link navigate={~p"/purchase-orders/new"} label="New Purchase Order" />
+    </:primary_action>
+
+    <:toolbar>
+      <ListPageLayout.list_toolbar
+        config={PurchaseOrderListConfig}
+        scope={:purchase_orders}
+        columns={PurchaseOrderListConfig.columns()}
+        visible_columns={@visible_columns}
+        group_by={@group_by}
+        sort_field={@sort_field}
+        sort_dir={@sort_dir}
+        saved_views={@saved_views}
+        selected_view_id={@selected_view_id}
+        show_save_modal={@show_save_modal}
+      />
+    </:toolbar>
+
+    <:filters>
+      <TableFilters.party_table_filters
+        filters={@filters}
+        filter_config={PurchaseOrderListConfig.filter_config()}
+        party="vendor"
+        value={@vendor_filter}
+        options={@filter_vendors}
+      />
+    </:filters>
+
+    <:table>
+      <div class={["flex-1 flex flex-col min-h-0", @import_job_id && "pt-3 px-3"]}>
+        <ListPageLayout.import_job_filter_banner :if={@import_job_id} path="/purchase-orders" />
+        <DataTable.data_table
+          id="po-table"
+          records={if @group_by, do: @grouped_pos || %{}, else: @purchase_orders}
+          columns={ListViewConfig.get_visible_columns(PurchaseOrderListConfig, @visible_columns)}
+          selected_ids={@selected_ids}
+          selected_id={@selected_id}
+          sort_field={@sort_field}
+          sort_dir={@sort_dir}
+          group_by={@group_by}
+          collapsed_groups={@collapsed_groups}
+          show_detail={@form_mode != nil || @selected_po != nil}
+          empty_icon="hero-clipboard-document-list"
+          empty_title="No purchase orders found"
+          empty_subtitle="Purchase orders will appear here when created or imported from your connected systems"
+        >
+          <:row :let={po}>
+            <.po_cells po={po} visible_columns={@visible_columns} vendors={@vendors} />
+          </:row>
+          <:group_header :let={%{group_key: group_key}}>
+            <DataTable.group_label group_by={@group_by} group_key={group_key} />
+          </:group_header>
+        </DataTable.data_table>
+      </div>
+    </:table>
+
+    <:detail>
+      <%= if @form_mode do %>
+        <DetailPane.detail_pane
+          title={if @form_mode == :new, do: "New Purchase Order", else: "Edit Purchase Order"}
+          breadcrumbs={[{"Purchase Orders", ~p"/purchase-orders"}]}
+          expanded={@detail_expanded}
+          on_toggle_expand="toggle_detail_expand"
+        >
+          <EditorForm.po_form
+            form={@form}
+            form_mode={@form_mode}
+            line_items={@line_items}
+            items={@items}
+            account_options={@account_options}
+            line_visible_columns={@line_visible_columns}
+            line_column_picker_open={@line_column_picker_open}
+            form_vendors={@form_vendors}
+            classes={@classes}
+            locations={@locations}
+            dimension_class={@dimension_class}
+            dimension_location={@dimension_location}
+            dimensions_per_line={@dimensions_per_line}
+            calculation={@calculation}
+            calculation_status={@calculation_status}
+            calculation_stale?={@calculation_stale?}
+          />
+          <:footer>
+            <DetailPaneFooter.detail_pane_footer
+              form_id="po-form"
+              submitting={@submitting}
+              cancel_path={~p"/purchase-orders"}
+            />
+          </:footer>
+        </DetailPane.detail_pane>
+      <% else %>
+        <%= if @selected_po do %>
+          <DetailPane.detail_pane
+            title={@selected_po.document_number || truncate_id(@selected_po.id)}
+            breadcrumbs={[{"Purchase Orders", ~p"/purchase-orders"}]}
+            expanded={@detail_expanded}
+            on_toggle_expand="toggle_detail_expand"
+          >
+            <div id="po-show" class="h-full">
+              <RecordPage.record_page
+                tenant={@tenant}
+                record={@selected_po}
+                resource_type={:purchase_order}
+                display_id={@selected_po.document_number || truncate_id(@selected_po.id)}
+                status={@selected_po.approval_status}
+                source={@selected_po.source_system}
+                active_tab={@active_tab}
+                actor={@actor}
+                journal_entries={@journal_entries}
+                related_documents={@related_documents}
+                activity_timeline={@activity_timeline}
+              >
+                <:header_subtitle>
+                  <%= if @selected_po.source_id do %>
+                    Source: {@selected_po.source_id}
+                  <% end %>
+                </:header_subtitle>
+
+                <:core_actions>
+                  <%= if @selected_po.approval_status == :draft do %>
+                    <%= if Backfill.ApprovalSettings.requires_approval?(@tenant, "finance.purchase_order") do %>
+                      <button
+                        type="button"
+                        phx-click="submit_po"
+                        phx-value-id={@selected_po.id}
+                        class="btn btn-primary btn-sm gap-1"
+                      >
+                        <span class="hero-paper-airplane size-4" /> Submit for Approval
+                      </button>
+                    <% else %>
+                      <button
+                        type="button"
+                        phx-click="approve_po_direct"
+                        phx-value-id={@selected_po.id}
+                        class="btn btn-success btn-sm gap-1"
+                      >
+                        <.icon name="hero-check-circle" class="size-4" /> Approve
+                      </button>
+                    <% end %>
+                  <% end %>
+                  <%= if @selected_po.approval_status == :pending_approval do %>
+                    <button
+                      type="button"
+                      phx-click="reject_po"
+                      phx-value-id={@selected_po.id}
+                      class="btn btn-outline btn-error btn-sm"
+                    >
+                      Reject
+                    </button>
+                    <button
+                      type="button"
+                      phx-click="approve_po"
+                      phx-value-id={@selected_po.id}
+                      class="btn btn-success btn-sm"
+                    >
+                      Approve
+                    </button>
+                  <% end %>
+                  <%= if @selected_po.approval_status == :approved and not has_fulfilling_edge?(@related_documents) do %>
+                    <.link
+                      navigate={~p"/vendor-bills/new?from_po=#{@selected_po.id}"}
+                      class="btn btn-primary btn-sm gap-1"
+                    >
+                      <.icon name="hero-document-text" class="size-4" /> Convert to Bill
+                    </.link>
+                  <% end %>
+                  <.link
+                    navigate={~p"/purchase-orders/#{@selected_po.id}/edit"}
+                    class="btn btn-ghost btn-sm"
+                  >
+                    <.icon name="hero-pencil-square" class="size-4" /> Edit
+                  </.link>
+                  <div class="dropdown dropdown-end">
+                    <button type="button" tabindex="0" class="btn btn-ghost btn-sm btn-square">
+                      <.icon name="hero-ellipsis-horizontal" class="size-5" />
+                    </button>
+                    <ul
+                      tabindex="0"
+                      class="dropdown-content menu p-2 shadow-lg bg-base-100 rounded-box w-48 z-30 border border-neutral"
+                    >
+                      <li :if={@selected_po.approval_status != :void}>
+                        <button
+                          type="button"
+                          phx-click="void_po"
+                          phx-value-id={@selected_po.id}
+                          data-confirm="Void this purchase order? This cannot be undone."
+                          class="text-warning"
+                        >
+                          <span class="hero-no-symbol size-4" /> Void
+                        </button>
+                      </li>
+                      <li>
+                        <button
+                          type="button"
+                          phx-click="delete_po"
+                          phx-value-id={@selected_po.id}
+                          data-confirm="Delete this purchase order permanently? This cannot be undone."
+                          class="text-error"
+                        >
+                          <span class="hero-trash size-4" /> Delete
+                        </button>
+                      </li>
+                    </ul>
+                  </div>
+                </:core_actions>
+
+                <:overview_content>
+                  <OrderDetail.overview
+                    record={@selected_po}
+                    party={@po_vendor}
+                    line_items={@po_line_items}
+                  />
+                </:overview_content>
+
+                <:right_rail_core>
+                  <TransactionTotalsPanel.transaction_totals_panel
+                    id="purchase-order-detail-totals-panel"
+                    title="Totals"
+                    variant={:details}
+                    calculation={@po_detail_calculation}
+                    currency={@selected_po.currency}
+                    fallback_totals={DocumentTotalsSource.rollup_totals(@selected_po)}
+                  />
+                  <OrderDetail.summary record={@selected_po} status={@selected_po.approval_status} />
+                </:right_rail_core>
+              </RecordPage.record_page>
+            </div>
+          </DetailPane.detail_pane>
+        <% end %>
+      <% end %>
+    </:detail>
+  </ListPageLayout.list_page_layout>
+
+  <%= if @show_bulk_modal do %>
+    <BulkActionModal.bulk_action_modal
+      action={@pending_bulk_action}
+      selected_records={@selected_records_for_modal}
+      on_confirm="confirm_bulk_action"
+      on_cancel="cancel_bulk_action"
+      record_display_fn={&po_display/1}
+    />
+  <% end %>
+  <.live_component
+    module={PartyCreatorPane}
+    id={PartyCreatorPane.component_id()}
+    tenant={@tenant}
+    actor={@actor}
+  />
+</Layouts.app>

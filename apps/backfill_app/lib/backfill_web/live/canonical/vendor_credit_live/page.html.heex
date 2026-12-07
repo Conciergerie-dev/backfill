@@ -1,0 +1,138 @@
+<%!-- Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only --%>
+
+<Layouts.app {assigns}>
+  <ListPageLayout.assistant_context type="vendor_credit" id={@selected_vendor_credit && @selected_vendor_credit.id} />
+  <ListPageLayout.list_page_layout
+    title="Vendor Credits"
+    total_count={@total_count}
+    selected_count={MapSet.size(@selected_ids)}
+    actions={VendorCreditListConfig.bulk_actions()}
+    show_detail={@form_mode != nil || @selected_vendor_credit != nil}
+    page={@page}
+    total_pages={@total_pages}
+    per_page={@per_page}
+    record_name="vendor credits"
+  >
+    <:primary_action>
+      <ListPageLayout.new_record_link patch={~p"/vendor-credits/new"} label="New Vendor Credit" />
+    </:primary_action>
+
+    <:toolbar>
+      <ListPageLayout.list_toolbar
+        config={VendorCreditListConfig}
+        scope={:vendor_credits}
+        columns={VendorCreditListConfig.columns()}
+        visible_columns={@visible_columns}
+        group_by={@group_by}
+        sort_field={@sort_field}
+        sort_dir={@sort_dir}
+        saved_views={@saved_views}
+        selected_view_id={@selected_view_id}
+        show_save_modal={@show_save_modal}
+      />
+    </:toolbar>
+
+    <:filters>
+      <TableFilters.party_table_filters
+        filters={@filters}
+        filter_config={VendorCreditListConfig.filter_config()}
+        party="vendor"
+        value={@vendor_filter}
+        options={@filter_vendors}
+      />
+    </:filters>
+
+    <:table>
+      <div class={["flex-1 flex flex-col min-h-0", @import_job_id && "pt-3 px-3"]}>
+        <ListPageLayout.import_job_filter_banner :if={@import_job_id} path="/vendor-credits" />
+        <DataTable.data_table
+          id="vendor-credits-table"
+          records={if @group_by, do: @grouped_vendor_credits || %{}, else: @vendor_credits}
+          columns={ListViewConfig.get_visible_columns(VendorCreditListConfig, @visible_columns)}
+          selected_ids={@selected_ids}
+          selected_id={@selected_id}
+          sort_field={@sort_field}
+          sort_dir={@sort_dir}
+          group_by={@group_by}
+          collapsed_groups={@collapsed_groups}
+          show_detail={@form_mode != nil || @selected_vendor_credit != nil}
+          empty_icon="hero-document-minus"
+          empty_title="No vendor credits found"
+          empty_subtitle="Vendor credits will appear here when imported or created manually"
+        >
+          <:row :let={credit}>
+            <CreditTable.cells
+              credit={credit}
+              visible_columns={@visible_columns}
+              date={CreditList.date(credit)}
+              party_name={get_vendor_name(credit, @vendors)}
+            />
+          </:row>
+          <:group_header :let={%{group_key: group_key}}>
+            <DataTable.group_label group_by={@group_by} group_key={group_key} />
+          </:group_header>
+        </DataTable.data_table>
+      </div>
+    </:table>
+
+    <:detail>
+      <%= if @form_mode do %>
+        <CreditEditorForm.editor
+          kind={:vendor_credit}
+          form_mode={@form_mode}
+          expanded={@detail_expanded}
+          submitting={@submitting}
+          calculation={@calculation}
+          calculation_status={@calculation_status}
+          calculation_stale?={@calculation_stale?}
+          form={@form}
+          command_token={@credit_form_command_token}
+          line_items={@line_items}
+          items={@items}
+          account_options={@account_options}
+          party_options={@form_vendors}
+          classes={@classes}
+          locations={@locations}
+          dimension_class={@dimension_class}
+          dimension_location={@dimension_location}
+          dimensions_per_line={@dimensions_per_line}
+          line_visible_columns={@line_visible_columns}
+          line_column_picker_open={@line_column_picker_open}
+        />
+      <% else %>
+        <CreditDetail.panel
+          :if={@selected_vendor_credit}
+          kind={:vendor_credit}
+          credit={@selected_vendor_credit}
+          party={@credit_vendor}
+          line_items={@credit_line_items}
+          calculation={@credit_detail_calculation}
+          credit_applications={@credit_applications}
+          tenant={@tenant}
+          actor={@actor}
+          active_tab={@active_tab}
+          detail_expanded={@detail_expanded}
+          journal_entries={@journal_entries}
+          related_documents={@related_documents}
+          activity_timeline={@activity_timeline}
+        />
+      <% end %>
+    </:detail>
+  </ListPageLayout.list_page_layout>
+
+  <%= if @show_bulk_modal do %>
+    <BulkActionModal.bulk_action_modal
+      action={@pending_bulk_action}
+      selected_records={@selected_records_for_modal}
+      on_confirm="confirm_bulk_action"
+      on_cancel="cancel_bulk_action"
+      record_display_fn={&credit_display/1}
+    />
+  <% end %>
+  <.live_component
+    module={PartyCreatorPane}
+    id={PartyCreatorPane.component_id()}
+    tenant={@tenant}
+    actor={@actor}
+  />
+</Layouts.app>

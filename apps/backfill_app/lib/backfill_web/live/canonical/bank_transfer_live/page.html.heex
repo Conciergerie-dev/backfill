@@ -1,0 +1,202 @@
+<%!-- Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only --%>
+
+<Layouts.app {assigns}>
+  <ListPageLayout.assistant_context type="bank_transfer" id={@selected_transfer && @selected_transfer.id} />
+  <ListPageLayout.list_page_layout
+    title="Transfers"
+    total_count={@total_count}
+    selected_count={MapSet.size(@selected_ids)}
+    actions={BankTransferListConfig.bulk_actions()}
+    show_detail={@selected_transfer != nil || @form_mode != nil}
+    page={@page}
+    total_pages={@total_pages}
+    per_page={@per_page}
+    record_name="transfers"
+  >
+    <:primary_action>
+      <ListPageLayout.new_record_link navigate={~p"/transfers/new"} label="New Transfer" />
+    </:primary_action>
+
+    <:toolbar>
+      <ListPageLayout.list_toolbar
+        config={BankTransferListConfig}
+        scope={:transfers}
+        columns={BankTransferListConfig.columns()}
+        visible_columns={@visible_columns}
+        group_by={@group_by}
+        sort_field={@sort_field}
+        sort_dir={@sort_dir}
+        saved_views={@saved_views}
+        selected_view_id={@selected_view_id}
+        show_save_modal={@show_save_modal}
+      />
+    </:toolbar>
+
+    <:filters>
+      <TableFilters.table_filters
+        filters={@filters}
+        filter_config={BankTransferListConfig.filter_config()}
+      >
+        <:extra_filters>
+          <div class="min-w-[160px] max-w-[220px]">
+            <label class="block text-xs font-medium text-base-content/60 mb-1">From Account</label>
+            <select
+              name="from_acct"
+              class="w-full px-3 py-2 text-sm border border-neutral rounded-lg bg-base-100 text-base-content focus:outline-none focus:ring-2 focus:ring-primary"
+            >
+              <option value="" selected={(@filters[:from_acct] || "") == ""}>All Accounts</option>
+              <%= for opt <- @account_options do %>
+                <option value={opt.id} selected={@filters[:from_acct] == opt.id}>{opt.name}</option>
+              <% end %>
+            </select>
+          </div>
+          <div class="min-w-[160px] max-w-[220px]">
+            <label class="block text-xs font-medium text-base-content/60 mb-1">To Account</label>
+            <select
+              name="to_acct"
+              class="w-full px-3 py-2 text-sm border border-neutral rounded-lg bg-base-100 text-base-content focus:outline-none focus:ring-2 focus:ring-primary"
+            >
+              <option value="" selected={(@filters[:to_acct] || "") == ""}>All Accounts</option>
+              <%= for opt <- @account_options do %>
+                <option value={opt.id} selected={@filters[:to_acct] == opt.id}>{opt.name}</option>
+              <% end %>
+            </select>
+          </div>
+        </:extra_filters>
+      </TableFilters.table_filters>
+    </:filters>
+
+    <:table>
+      <DataTable.data_table
+        id="transfers-table"
+        records={if @group_by, do: @grouped_transfers, else: @transfers}
+        columns={ListViewConfig.get_visible_columns(BankTransferListConfig, @visible_columns)}
+        selected_ids={@selected_ids}
+        selected_id={@selected_id}
+        sort_field={@sort_field}
+        sort_dir={@sort_dir}
+        group_by={@group_by}
+        collapsed_groups={@collapsed_groups}
+        show_detail={@selected_transfer != nil}
+        empty_icon="hero-arrows-right-left"
+        empty_title="No transfers found"
+        empty_subtitle="Try adjusting your filters or create a new transfer"
+      >
+        <:row :let={transfer}>
+          <.transfer_cells transfer={transfer} visible_columns={@visible_columns} account_options={@account_options} />
+        </:row>
+        <:group_header :let={%{group_key: group_key}}>
+          <span>{group_key || "Unknown"}</span>
+        </:group_header>
+      </DataTable.data_table>
+    </:table>
+
+    <:detail>
+      <%= if @form_mode do %>
+        <DetailPane.detail_pane
+          title={if @form_mode == :new, do: "New Transfer", else: "Edit Transfer"}
+          breadcrumbs={[{"Transfers", ~p"/transfers"}]}
+          close_path={~p"/transfers"}
+        >
+          <EditorForm.transfer_form
+            form={@form}
+            form_mode={@form_mode}
+            command_token={@bank_transfer_form_command_token}
+            from_account_id={@from_account_id}
+            to_account_id={@to_account_id}
+            account_options={@account_options}
+          />
+          <:footer>
+            <DetailPaneFooter.detail_pane_footer
+              form_id="transfer-form"
+              submitting={@submitting}
+              cancel_path={~p"/transfers"}
+            />
+          </:footer>
+        </DetailPane.detail_pane>
+      <% else %>
+        <%= if @selected_transfer do %>
+          <DetailPane.detail_pane
+            title={"Transfer ##{@selected_transfer.transfer_number || truncate_id(@selected_transfer.id)}"}
+            breadcrumbs={[{"Transfers", ~p"/transfers"}]}
+            expanded={@detail_expanded}
+            on_toggle_expand="toggle_detail_expand"
+          >
+            <RecordPage.record_page
+              tenant={@tenant}
+              record={@selected_transfer}
+              resource_type={:bank_transfer}
+              display_id={@selected_transfer.transfer_number || truncate_id(@selected_transfer.id)}
+              status={@selected_transfer.status}
+              source={@selected_transfer.source_system}
+              active_tab={@active_tab}
+              actor={@actor}
+            >
+              <:header_subtitle>
+                {get_account_name(@selected_transfer.from_account, @account_options)}
+                <.icon name="hero-arrow-right" class="size-3 inline mx-1" />
+                {get_account_name(@selected_transfer.to_account, @account_options)}
+              </:header_subtitle>
+
+              <:core_actions>
+                <%= if @selected_transfer.status == :draft do %>
+                  <.link
+                    navigate={~p"/transfers/#{@selected_transfer.id}/edit"}
+                    class="btn btn-ghost btn-sm"
+                  >
+                    <.icon name="hero-pencil-square" class="size-4" /> Edit
+                  </.link>
+                  <button
+                    phx-click="approve_transfer"
+                    phx-value-id={@selected_transfer.id}
+                    data-confirm="Approve this transfer? This cannot be undone."
+                    class="btn btn-success btn-sm"
+                  >
+                    <.icon name="hero-check" class="size-4" /> Approve
+                  </button>
+                <% end %>
+                <%= if @selected_transfer.status in ["draft", "approved"] do %>
+                  <button
+                    phx-click="void_transfer"
+                    phx-value-id={@selected_transfer.id}
+                    data-confirm="Void this transfer? This cannot be undone."
+                    class="btn btn-ghost btn-sm text-base-content/60"
+                  >
+                    <.icon name="hero-x-circle" class="size-4" /> Void
+                  </button>
+                <% end %>
+              </:core_actions>
+
+              <:overview_content>
+                <.transfer_overview
+                  transfer={@selected_transfer}
+                  account_options={@account_options}
+                />
+              </:overview_content>
+
+              <:ledger_content>
+                <JournalEntriesTab.render entries={@journal_entries} />
+              </:ledger_content>
+
+              <:activity_content>
+                <.live_component module={ActivityTab} id="activity-tab" timeline={@activity_timeline} tenant={@tenant} actor={@actor} />
+              </:activity_content>
+
+              <:right_rail_core>
+                <TransactionTotalsPanel.transaction_totals_panel
+                  id="bank-transfer-detail-totals-panel"
+                  title="Totals"
+                  variant={:details}
+                  calculation={@transfer_detail_calculation}
+                  currency={@selected_transfer.currency}
+                  fallback_totals={DocumentTotalsSource.rollup_totals(@selected_transfer)}
+                />
+                <.transfer_summary_panel transfer={@selected_transfer} />
+              </:right_rail_core>
+            </RecordPage.record_page>
+          </DetailPane.detail_pane>
+        <% end %>
+      <% end %>
+    </:detail>
+  </ListPageLayout.list_page_layout>
+</Layouts.app>

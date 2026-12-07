@@ -1,0 +1,44 @@
+schema_version: 1
+id: connector_replay_usd
+description: Open-period company for deterministic connector-to-ledger replays
+clock: 2026-06-30T12:00:00Z
+tags:
+  - connectors.replay
+  - accounting.core
+  - currency.usd
+tenant:
+  name: Scenario Connector Replay Company
+  country: US
+  functional_currency: USD
+  currency_capability: multi_currency
+  posting_mode: auto_post
+chart_of_accounts:
+  template: services
+steps:
+  - use: tenant.complete_onboarding
+  - use: exchange_rate.record
+    input:
+      rate_date: "2026-01-15"
+      from_currency: EUR
+      to_currency: USD
+      rate: "1.10"
+      rate_type: spot
+      source: synthetic-scenario
+      source_reference: eur-usd-2026-01-15
+      observed_at: "2026-01-15T12:00:00Z"
+  - use: exchange_rate.record
+    input:
+      rate_date: "2026-02-14"
+      from_currency: EUR
+      to_currency: USD
+      rate: "1.10"
+      rate_type: spot
+      source: synthetic-scenario
+      source_reference: eur-usd-2026-02-14
+      observed_at: "2026-02-14T12:00:00Z"
+assertions:
+  - ledger.balanced
+  - ledger.no_silent_posting_gaps
+  - operations.no_unexpected_quarantine
+  - operations.no_failed_jobs
+  - tenancy.rls_enforced

@@ -1,0 +1,751 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule BackfillWeb.Api.Invoices.ControllerTest do
+  use BackfillWeb.ConnCase, async: false
+
+  import Backfill.ApiClientsFixtures
+
+  alias Backfill.Domains.Finance
+  alias Backfill.Resources.CanonicalVersion
+  alias Backfill.Resources.Finance.Invoice
+  alias Backfill.Test.TenantRecords
+
+  describe "GET /v1/invoices" do
+    test "returns empty list when no invoices", %{conn: conn} do
+      client = api_client_fixture()
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> get("/v1/invoices")
+
+      assert %{
+               "object" => "list",
+               "data" => [],
+               "pagination" => %{"page" => 1, "limit" => 50}
+             } = json_response(conn, 200)
+    end
+
+    test "returns invoices list", %{conn: conn} do
+      client = api_client_fixture()
+      customer = customer_fixture(client.tenant)
+
+      _invoice =
+        invoice_fixture(client.tenant, %{
+          customer_id: customer.id,
+          total_amount: Decimal.new("100.00"),
+          document_date: ~D[2026-04-01],
+          effective_date: ~D[2026-04-15]
+        })
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> get("/v1/invoices")
+
+      assert %{
+               "object" => "list",
+               "data" => [invoice],
+               "pagination" => _
+             } = json_response(conn, 200)
+
+      assert invoice["object"] == "invoice"
+      assert String.starts_with?(invoice["data"]["document_number"], "INV-")
+      assert invoice["data"]["currency"] == "USD"
+      assert invoice["data"]["status"] == "draft"
+      assert invoice["data"]["document_date"] == "2026-04-01"
+      assert invoice["data"]["effective_date"] == "2026-04-15"
+      assert invoice["data"]["lines"] == []
+      assert invoice["data"]["total_amount"] == "100.00"
+      assert invoice["data"]["subtotal"] == "100.00"
+      assert invoice["data"]["tax_amount"] == "0"
+      assert invoice["data"]["discount_amount"] == "0"
+      refute Map.has_key?(invoice["data"], "totals")
+      assert invoice["data"]["customer"]["name"] == customer.name
+      assert invoice["data"]["customer"]["id"] == customer.source_id
+    end
+
+    test "returns payload-backed rollups from the latest version", %{conn: conn} do
+      client = api_client_fixture()
+
+      invoice =
+        invoice_fixture(client.tenant, %{
+          total_amount: Decimal.new("117.00")
+        })
+
+      {:ok, _version} =
+        create_version_from_payload(client.tenant.id, invoice.id, "finance.invoice", %{
+          "currency" => "USD",
+          "total_amount" => Decimal.new("117.00"),
+          "status" => "draft",
+          "metadata" => %{
+            "calculation" => %{
+              "totals" => %{
+                "subtotal" => "100.00",
+                "tax" => "20.00",
+                "discount" => "3.00",
+                "total" => "117.00",
+                "currency" => "USD"
+              }
+            }
+          }
+        })
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> get("/v1/invoices")
+
+      assert %{"data" => [result]} = json_response(conn, 200)
+      assert result["data"]["subtotal"] == "100.00"
+      assert result["data"]["tax_amount"] == "20.00"
+      assert result["data"]["discount_amount"] == "3.00"
+    end
+
+    test "filters by status", %{conn: conn} do
+      client = api_client_fixture()
+
+      _draft =
+        invoice_fixture(client.tenant, %{approval_status: "draft", document_number: "INV-DRAFT"})
+
+      _paid =
+        invoice_fixture(client.tenant, %{
+          approval_status: "approved",
+          payment_status: "paid",
+          document_number: "INV-PAID"
+        })
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> get("/v1/invoices?status=draft")
+
+      assert %{"data" => invoices} = json_response(conn, 200)
+      assert length(invoices) == 1
+      assert hd(invoices)["data"]["status"] == "draft"
+    end
+
+    test "respects pagination params", %{conn: conn} do
+      client = api_client_fixture()
+
+      for i <- 1..3 do
+        invoice_fixture(client.tenant, %{document_number: "INV-#{i}"})
+      end
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> get("/v1/invoices?limit=2&page=1")
+
+      assert %{
+               "data" => invoices,
+               "pagination" => %{"page" => 1, "limit" => 2}
+             } = json_response(conn, 200)
+
+      assert length(invoices) == 2
+    end
+
+    test "rejects invalid filters", %{conn: conn} do
+      client = api_client_fixture()
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> get("/v1/invoices?start_date=not-a-date")
+
+      assert %{
+               "status" => "error",
+               "code" => "validation_error",
+               "details" => %{"start_date" => _}
+             } = json_response(conn, 422)
+    end
+
+    test "returns 401 without valid auth", %{conn: conn} do
+      conn = get(conn, "/v1/invoices")
+      assert json_response(conn, 401)
+    end
+  end
+
+  describe "GET /v1/invoices/:id" do
+    test "returns a single invoice", %{conn: conn} do
+      client = api_client_fixture()
+      customer = customer_fixture(client.tenant)
+
+      invoice =
+        invoice_fixture(client.tenant, %{
+          customer_id: customer.id,
+          total_amount: Decimal.new("100.00"),
+          document_date: ~D[2026-04-01],
+          effective_date: ~D[2026-04-15]
+        })
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> get("/v1/invoices/#{invoice.id}")
+
+      response = json_response(conn, 200)
+      assert response["object"] == "invoice"
+      assert response["id"] == invoice.id
+      assert String.starts_with?(response["data"]["document_number"], "INV-")
+      assert response["data"]["currency"] == "USD"
+      assert response["data"]["status"] == "draft"
+      assert response["data"]["document_date"] == "2026-04-01"
+      assert response["data"]["effective_date"] == "2026-04-15"
+      assert response["data"]["customer"]["name"] == customer.name
+      assert response["data"]["total_amount"] == "100.00"
+      assert response["data"]["subtotal"] == "100.00"
+      assert response["data"]["tax_amount"] == "0"
+      assert response["data"]["discount_amount"] == "0"
+      refute Map.has_key?(response["data"], "totals")
+      assert response["data"]["lines"] == []
+    end
+
+    test "returns payload-backed rollups from the latest version", %{conn: conn} do
+      client = api_client_fixture()
+
+      invoice =
+        invoice_fixture(client.tenant, %{
+          total_amount: Decimal.new("117.00")
+        })
+
+      {:ok, _version} =
+        create_version_from_payload(client.tenant.id, invoice.id, "finance.invoice", %{
+          "currency" => "USD",
+          "total_amount" => Decimal.new("117.00"),
+          "status" => "draft",
+          "metadata" => %{
+            "calculation" => %{
+              "totals" => %{
+                "subtotal" => "100.00",
+                "tax" => "20.00",
+                "discount" => "3.00",
+                "total" => "117.00",
+                "currency" => "USD"
+              }
+            }
+          }
+        })
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> get("/v1/invoices/#{invoice.id}")
+
+      response = json_response(conn, 200)
+      assert response["data"]["subtotal"] == "100.00"
+      assert response["data"]["tax_amount"] == "20.00"
+      assert response["data"]["discount_amount"] == "3.00"
+    end
+
+    test "returns 404 for non-existent invoice", %{conn: conn} do
+      client = api_client_fixture()
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> get("/v1/invoices/#{Ecto.UUID.generate()}")
+
+      assert %{"status" => "error", "code" => "not_found"} = json_response(conn, 404)
+    end
+  end
+
+  describe "POST /v1/invoices" do
+    test "creates a dated invoice without rewriting caller totals",
+         %{
+           conn: conn
+         } do
+      client = api_client_fixture()
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> post("/v1/invoices", %{
+          "invoice_id" => "INV-CALC-DATE-1",
+          "currency" => "USD",
+          "total_amount" => "95.00",
+          "document_date" => "2026-07-10",
+          "issued_at" => "2026-07-10T12:30:00Z",
+          "due_at" => "2026-08-09T12:30:00Z",
+          "lines" => [
+            %{
+              "line_ref" => "subscription",
+              "line_type" => "product",
+              "description" => "Subscription",
+              "amount" => "95.00",
+              "quantity" => "1",
+              "unit_amount" => "100.00",
+              "discount_amount" => "5.00"
+            }
+          ]
+        })
+
+      response = json_response(conn, 201)
+      assert response["data"]["total_amount"] == "95.00"
+      assert response["data"]["document_date"] == "2026-07-10"
+      assert Enum.map(response["data"]["lines"], & &1["line_type"]) == ["product"]
+
+      receipt_conn =
+        recycle(conn)
+        |> bearer_auth(client)
+        |> post("/v1/sales_receipts", %{
+          "receipt_id" => "SR-ADDRESS-ONLY-1",
+          "currency" => "USD",
+          "total_amount" => "95.00",
+          "receipt_date" => "2026-07-10",
+          "line_items" => [
+            %{
+              "line_ref" => "subscription",
+              "line_type" => "product",
+              "description" => "Subscription",
+              "amount" => "95.00",
+              "quantity" => "1",
+              "unit_amount" => "95.00"
+            }
+          ]
+        })
+
+      receipt = json_response(receipt_conn, 201)
+      assert receipt["data"]["total_amount"] == "95.00"
+      assert Enum.map(receipt["data"]["lines"], & &1["line_type"]) == ["product"]
+    end
+
+    test "retired tax provider settings fail closed for invoice and sales-receipt API writes", %{
+      conn: conn
+    } do
+      client = api_client_fixture()
+
+      {:ok, _tenant} =
+        Backfill.Tenants.update_tenant(client.tenant, %{
+          calculation_settings: %{
+            "providers" => %{"tax" => "api-tax-test"},
+            "provider_connections" => %{"tax" => Ecto.UUID.generate()}
+          }
+        })
+
+      invoice_conn =
+        conn
+        |> bearer_auth(client)
+        |> post("/v1/invoices", %{
+          "invoice_id" => "INV-API-TAX-1",
+          "currency" => "USD",
+          "total_amount" => "100.00",
+          "issued_at" => "2026-07-10T12:30:00Z",
+          "lines" => [
+            %{
+              "line_ref" => "subscription",
+              "line_type" => "product",
+              "description" => "Subscription",
+              "amount" => "100.00",
+              "quantity" => "1",
+              "unit_amount" => "100.00"
+            }
+          ]
+        })
+
+      assert json_response(invoice_conn, 422)["details"] == [
+               %{
+                 "code" => "retired_calculation_provider",
+                 "message" =>
+                   "This document uses a retired calculation provider. Review its saved tax and shipping amounts before editing."
+               }
+             ]
+
+      receipt_conn =
+        conn
+        |> bearer_auth(client)
+        |> post("/v1/sales_receipts", %{
+          "receipt_id" => "SR-API-TAX-1",
+          "currency" => "USD",
+          "total_amount" => "100.00",
+          "receipt_date" => "2026-07-10",
+          "line_items" => [
+            %{
+              "line_ref" => "subscription",
+              "line_type" => "product",
+              "description" => "Subscription",
+              "amount" => "100.00",
+              "quantity" => "1",
+              "unit_amount" => "100.00"
+            }
+          ]
+        })
+
+      assert json_response(receipt_conn, 422)["details"] == [
+               %{
+                 "code" => "retired_calculation_provider",
+                 "message" =>
+                   "This document uses a retired calculation provider. Review its saved tax and shipping amounts before editing."
+               }
+             ]
+    end
+
+    test "requires finance write scope", %{conn: conn} do
+      client = api_client_fixture(%{scopes: ["finance:read"]})
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> post("/v1/invoices", %{})
+
+      assert %{
+               "status" => "error",
+               "code" => "forbidden",
+               "message" => "This endpoint requires the 'finance:write' scope"
+             } = json_response(conn, 403)
+    end
+  end
+
+  describe "invoice lifecycle endpoints" do
+    test "requires finance write scope", %{conn: conn} do
+      client = api_client_fixture(%{scopes: ["finance:read"]})
+      invoice = invoice_fixture(client.tenant, %{approval_status: "draft"})
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> post("/v1/invoices/#{invoice.id}/submit")
+
+      assert %{
+               "status" => "error",
+               "code" => "forbidden",
+               "message" => "This endpoint requires the 'finance:write' scope"
+             } = json_response(conn, 403)
+    end
+
+    test "submits a draft invoice for approval", %{conn: conn} do
+      client = api_client_fixture()
+      invoice_id = create_api_invoice!(client)
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> post("/v1/invoices/#{invoice_id}/submit")
+
+      response = json_response(conn, 200)
+      assert response["object"] == "invoice"
+      assert response["data"]["status"] == "pending_approval"
+    end
+
+    test "rejects a pending invoice", %{conn: conn} do
+      client = api_client_fixture()
+      invoice_id = create_api_invoice!(client)
+
+      build_conn()
+      |> bearer_auth(client)
+      |> post("/v1/invoices/#{invoice_id}/submit")
+      |> json_response(200)
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> post("/v1/invoices/#{invoice_id}/reject")
+
+      response = json_response(conn, 200)
+      assert response["data"]["status"] == "rejected"
+    end
+
+    test "voids an invoice", %{conn: conn} do
+      client = api_client_fixture()
+      invoice_id = create_api_invoice!(client)
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> post("/v1/invoices/#{invoice_id}/void")
+
+      response = json_response(conn, 200)
+      assert response["data"]["status"] == "void"
+    end
+
+    test "returns 409 for an invalid lifecycle state", %{conn: conn} do
+      client = api_client_fixture()
+      invoice_id = create_api_invoice!(client, "approved")
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> post("/v1/invoices/#{invoice_id}/submit")
+
+      assert %{
+               "status" => "error",
+               "code" => "conflict",
+               "message" => message
+             } = json_response(conn, 409)
+
+      assert message =~ "cannot submit"
+    end
+
+    test "returns 409 when an idempotency key is reused for a different action", %{conn: conn} do
+      client = api_client_fixture()
+      invoice_id = create_api_invoice!(client)
+      key = "invoice-lifecycle-command-reuse"
+
+      conn
+      |> bearer_auth(client)
+      |> put_req_header("idempotency-key", key)
+      |> post("/v1/invoices/#{invoice_id}/submit")
+      |> json_response(200)
+
+      reused =
+        build_conn()
+        |> bearer_auth(client)
+        |> put_req_header("idempotency-key", key)
+        |> post("/v1/invoices/#{invoice_id}/approve")
+
+      assert %{
+               "status" => "error",
+               "code" => "idempotency_key_conflict"
+             } = json_response(reused, 409)
+    end
+
+    test "marks an invoice paid with the new and legacy aliases", %{conn: conn} do
+      client = api_client_fixture()
+      invoice_id = create_api_invoice!(client)
+      legacy_invoice_id = create_api_invoice!(client)
+
+      conn
+      |> bearer_auth(client)
+      |> post("/v1/invoices/#{invoice_id}/mark_paid")
+      |> json_response(200)
+
+      build_conn()
+      |> bearer_auth(client)
+      |> post("/v1/invoices/#{legacy_invoice_id}/confirm")
+      |> json_response(200)
+
+      assert %{payment_status: :paid} =
+               Ash.get!(Invoice, invoice_id, tenant: client.tenant.id, authorize?: false)
+
+      assert %{payment_status: :paid} =
+               Ash.get!(Invoice, legacy_invoice_id,
+                 tenant: client.tenant.id,
+                 authorize?: false
+               )
+    end
+
+    test "keeps mark-paid and confirm draft-only with explicit conflicts" do
+      client = api_client_fixture()
+
+      for action <- ["mark_paid", "confirm"] do
+        invoice_id = create_api_invoice!(client, "approved")
+
+        conn =
+          build_conn()
+          |> bearer_auth(client)
+          |> post("/v1/invoices/#{invoice_id}/#{action}")
+
+        assert %{
+                 "status" => "error",
+                 "code" => "conflict",
+                 "message" => message
+               } = json_response(conn, 409)
+
+        assert message =~ "cannot mark_paid"
+      end
+    end
+  end
+
+  describe "DELETE /v1/invoices/:id" do
+    test "tombstones a draft invoice without physically deleting it", %{conn: conn} do
+      client = api_client_fixture()
+      invoice_id = create_api_invoice!(client)
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> delete("/v1/invoices/#{invoice_id}")
+
+      response = json_response(conn, 200)
+      assert response["object"] == "invoice"
+      assert response["deleted"] == true
+      assert response["tombstoned"] == true
+
+      assert TenantRecords.get!(client.tenant.id, Invoice, invoice_id).approval_status == :void
+
+      read_response =
+        build_conn()
+        |> bearer_auth(client)
+        |> get("/v1/invoices/#{invoice_id}")
+        |> json_response(200)
+
+      assert read_response["id"] == invoice_id
+      assert read_response["data"]["status"] == "void"
+    end
+
+    test "rejects deletion of an approved invoice marked paid", %{conn: conn} do
+      client = api_client_fixture()
+      invoice_id = create_api_invoice!(client, "approved", %{"payment_status" => "paid"})
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> delete("/v1/invoices/#{invoice_id}")
+
+      assert %{"code" => "conflict", "message" => message} = json_response(conn, 409)
+      assert message =~ "Remove payments or credits"
+
+      invoice = TenantRecords.get!(client.tenant.id, Invoice, invoice_id)
+      assert invoice.approval_status == :approved
+      assert invoice.payment_status == :paid
+    end
+
+    test "returns 409 for a fresh delete command against an already-void invoice", %{conn: conn} do
+      client = api_client_fixture()
+      invoice_id = create_api_invoice!(client)
+
+      conn
+      |> bearer_auth(client)
+      |> put_req_header("idempotency-key", "delete-invoice-first")
+      |> delete("/v1/invoices/#{invoice_id}")
+      |> json_response(200)
+
+      retry_conn =
+        build_conn()
+        |> bearer_auth(client)
+        |> put_req_header("idempotency-key", "delete-invoice-after-void")
+        |> delete("/v1/invoices/#{invoice_id}")
+
+      assert %{
+               "status" => "error",
+               "code" => "conflict",
+               "message" => message
+             } = json_response(retry_conn, 409)
+
+      assert message =~ "cannot delete"
+    end
+
+    test "returns 404 for non-existent invoice", %{conn: conn} do
+      client = api_client_fixture()
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> delete("/v1/invoices/#{Ecto.UUID.generate()}")
+
+      assert %{"status" => "error", "code" => "not_found"} = json_response(conn, 404)
+    end
+  end
+
+  defp create_api_invoice!(client, status \\ "draft", attrs \\ %{}) do
+    source_id = "api-lifecycle-invoice-#{System.unique_integer([:positive])}"
+
+    conn =
+      build_conn()
+      |> bearer_auth(client)
+      |> put_req_header(
+        "idempotency-key",
+        "create-lifecycle-#{System.unique_integer([:positive])}"
+      )
+      |> post(
+        "/v1/invoices",
+        Map.merge(
+          %{
+            "invoice_id" => source_id,
+            "currency" => "USD",
+            "total_amount" => "100.00",
+            "status" => status,
+            "document_date" => "2026-07-23",
+            "issued_at" => "2026-07-23T12:00:00Z",
+            "lines" => [
+              %{
+                "line_ref" => "api-lifecycle-line",
+                "description" => "API lifecycle invoice",
+                "amount" => "100.00"
+              }
+            ]
+          },
+          attrs
+        )
+      )
+
+    json_response(conn, 201)["id"]
+  end
+
+  defp invoice_fixture(tenant, attrs) do
+    {:ok, invoice} =
+      Ash.create(
+        Invoice,
+        Map.merge(
+          %{
+            tenant_id: tenant.id,
+            source_system: "test",
+            source_id: "test-inv-#{System.unique_integer([:positive])}",
+            document_number: "INV-#{System.unique_integer([:positive])}",
+            document_type: "invoice",
+            currency: "USD",
+            total_amount: Decimal.new("100.00"),
+            document_date: ~D[2026-04-01],
+            recorded_at: ~U[2026-04-01 00:00:00Z],
+            approval_status: "draft"
+          },
+          attrs
+        ),
+        action: :create,
+        tenant: tenant.id,
+        authorize?: false
+      )
+
+    invoice
+  end
+
+  defp customer_fixture(tenant, attrs \\ %{}) do
+    {:ok, customer} =
+      Finance.create_canonical_customer(
+        %{
+          tenant_id: tenant.id,
+          canonical:
+            Map.merge(
+              %{
+                "source_id" => "test-cust-#{System.unique_integer([:positive])}",
+                "source_system" => "test",
+                "name" => "Test Customer",
+                "currency" => "USD"
+              },
+              attrs
+            )
+        },
+        tenant: tenant.id,
+        authorize?: false
+      )
+
+    customer
+  end
+
+  defp bearer_auth(conn, client) do
+    conn
+    |> put_req_header("authorization", "Bearer #{client.token}")
+    |> put_req_header("content-type", "application/json")
+  end
+
+  defp create_version_from_payload(tenant_id, document_id, document_type, payload) do
+    payload_hash =
+      :crypto.hash(
+        :sha256,
+        "#{document_id}-#{document_type}-#{System.unique_integer([:positive])}"
+      )
+      |> Base.encode16(case: :lower)
+
+    canonical = %{
+      total_amount: payload["total_amount"],
+      currency: payload["currency"],
+      status: payload["status"],
+      issued_at: ~U[2026-04-20 12:00:00Z]
+    }
+
+    CanonicalVersion
+    |> Ash.Changeset.for_create(
+      :create_from_canonical,
+      %{
+        tenant_id: tenant_id,
+        document_id: document_id,
+        document_type: document_type,
+        canonical: canonical,
+        payload_map: payload,
+        payload_hash: payload_hash
+      },
+      tenant: tenant_id
+    )
+    |> Ash.create(tenant: tenant_id)
+  end
+end

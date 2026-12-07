@@ -1,0 +1,137 @@
+{
+  "schema_version": 1,
+  "default": {
+    "profiles": ["standard"],
+    "suites": ["scenario"],
+    "scenarios": ["service_company_usd"],
+    "risk_surfaces": ["general application behavior"],
+    "owners": ["engineering"]
+  },
+  "rules": [
+    {
+      "id": "impact.verification_system",
+      "exact_paths": ["apps/backfill_core/priv/testing/pr_impact_map.json"],
+      "path_prefixes": ["apps/backfill_core/lib/backfill/testing/", "apps/backfill_core/test/fixtures/scenarios/"],
+      "profiles": ["deep"],
+      "suites": ["scenario", "migration", "browser"],
+      "scenarios": ["service_company_usd", "ap_accrual_usd", "tenant_isolation_pair", "connector_replay_usd"],
+      "risk_surfaces": ["verification selection and evidence integrity"],
+      "owner": "developer-experience"
+    },
+    {
+      "id": "impact.migrations",
+      "path_prefixes": ["apps/backfill_core/priv/repo/migrations/", "apps/backfill_core/lib/backfill/resources/", "apps/backfill_core/lib/backfill/contracts/"],
+      "path_contains": ["migration", "schema"],
+      "profiles": ["migration"],
+      "suites": ["migration", "scenario"],
+      "scenarios": ["service_company_usd", "tenant_isolation_pair"],
+      "risk_surfaces": ["historical data migration", "schema and RLS compatibility"],
+      "owner": "platform-accounting"
+    },
+    {
+      "id": "impact.connectors",
+      "path_prefixes": ["connectors/", "apps/backfill_core/lib/backfill/connectors/"],
+      "path_contains": ["connector", "canonical_ingress"],
+      "profiles": ["standard"],
+      "suites": ["scenario"],
+      "scenarios": ["connector_replay_usd"],
+      "risk_surfaces": ["provider mapping and connector-to-ledger lineage"],
+      "owner": "connectors"
+    },
+    {
+      "id": "impact.mercury_qualification",
+      "exact_paths": [
+        ".tool-versions", "VERSION", "mix.exs", "mix.lock", "apps/backfill_core/mix.exs",
+        "config/config.exs", "config/test.exs", "config/runtime.exs",
+        ".github/workflows/main.yml", "apps/backfill_core/priv/testing/pr_impact_map.json",
+        "apps/backfill_core/lib/backfill/testing/pr_verification.ex",
+        "apps/backfill_core/lib/mix/tasks/backfill.pr.verify.ex",
+        "apps/backfill_core/test/test_helper.exs",
+        "apps/backfill_core/lib/backfill/application.ex",
+        "apps/backfill_core/lib/backfill/imports.ex",
+        "apps/backfill_core/lib/backfill/repo.ex",
+        "apps/backfill_core/lib/backfill/repo_point_read.ex",
+        "apps/backfill_core/lib/backfill/domains/document.ex",
+        "apps/backfill_core/priv/currency_manifest.json",
+        "apps/backfill_core/lib/backfill/domains/banking.ex",
+        "apps/backfill_core/lib/backfill/domains/import.ex",
+        "apps/backfill_core/lib/backfill/domains/ledger.ex",
+        "apps/backfill_core/lib/backfill/domains/platform.ex",
+        "apps/backfill_core/lib/backfill/platform/connection_defaults.ex",
+        "apps/backfill_core/lib/backfill/platform/http_allowlist.ex",
+        "apps/backfill_core/lib/backfill/platform/tenant_http_budget.ex",
+        "apps/backfill_core/lib/backfill/tenant_context.ex",
+        "apps/backfill_core/lib/backfill/changes/set_rls_tenant.ex",
+        "apps/backfill_core/lib/backfill/resource_rls.ex",
+        "apps/backfill_core/lib/backfill/resource_policy.ex",
+        "apps/backfill_core/lib/backfill/workers/scheduled_import_reconciler_worker.ex",
+        "apps/backfill_core/lib/backfill/workers/run_policies_worker.ex"
+      ],
+      "path_prefixes": [
+        "connectors/mercury/", "packages/connector-sdk/", ".github/actions/ci-beam/", ".github/actions/ci-db/",
+        "apps/backfill_core/test/support/", "apps/backfill_core/priv/repo/",
+        "apps/backfill_core/lib/backfill/connectors/", "apps/backfill_core/lib/backfill/platform/connector_",
+        "apps/backfill_core/lib/backfill/workers/import_", "apps/backfill_core/lib/backfill/workers/bank_transaction_",
+        "apps/backfill_core/lib/backfill/repo/", "apps/backfill_core/lib/backfill/secrets",
+        "apps/backfill_core/lib/backfill/resources/", "apps/backfill_core/lib/backfill/banking/",
+        "apps/backfill_core/lib/backfill/finance/bank_transaction", "apps/backfill_core/lib/backfill/provenance/",
+        "apps/backfill_core/lib/backfill/inbound/finance/bank_transaction", "apps/backfill_core/lib/backfill/policies",
+        "apps/backfill_core/lib/backfill/ledger/", "apps/backfill_core/lib/backfill/money/",
+        "apps/backfill_core/priv/schemas/finance/bank_", "apps/backfill_core/lib/backfill/contracts/surface/bank_"
+      ],
+      "profiles": ["connector"],
+      "suites": ["connector"],
+      "risk_surfaces": ["standalone Mercury package and persisted host imports"],
+      "owner": "connectors"
+    },
+    {
+      "id": "impact.browser",
+      "path_prefixes": ["apps/backfill_app/lib/backfill_web/", "apps/backfill_app/assets/"],
+      "profiles": ["standard"],
+      "suites": ["browser"],
+      "scenarios": ["service_company_usd"],
+      "risk_surfaces": ["authenticated browser journeys and accessibility"],
+      "owner": "product-engineering"
+    },
+    {
+      "id": "impact.auth_tenancy",
+      "exact_paths": ["apps/backfill_core/lib/backfill/repo.ex", "apps/backfill_core/lib/backfill/accounts.ex"],
+      "path_prefixes": ["apps/backfill_core/lib/backfill/accounts/"],
+      "path_contains": ["auth", "tenant_context", "resource_policy", "resource_rls", "row_level_security", "rls"],
+      "profiles": ["standard"],
+      "suites": ["scenario", "browser"],
+      "scenarios": ["tenant_isolation_pair"],
+      "risk_surfaces": ["authentication, authorization, and tenant isolation"],
+      "owner": "security-platform"
+    },
+    {
+      "id": "impact.accounting",
+      "path_contains": ["currency", "money", "ledger", "journal", "report", "finance", "banking", "canonical", "policy"],
+      "profiles": ["standard"],
+      "suites": ["scenario"],
+      "scenarios": ["service_company_usd", "ap_accrual_usd"],
+      "risk_surfaces": ["posting, reconciliation, and financial statements"],
+      "owner": "platform-accounting"
+    },
+    {
+      "id": "impact.background_jobs",
+      "path_prefixes": ["apps/backfill_core/lib/backfill/workers/"],
+      "path_contains": ["worker", "oban"],
+      "profiles": ["standard"],
+      "suites": ["scenario"],
+      "scenarios": ["service_company_usd", "ap_accrual_usd", "tenant_isolation_pair"],
+      "risk_surfaces": ["asynchronous processing and posting completion"],
+      "owner": "platform-accounting"
+    },
+    {
+      "id": "impact.dependencies_config",
+      "exact_paths": ["mix.exs", "mix.lock", "pnpm-lock.yaml"],
+      "path_prefixes": ["config/"],
+      "profiles": ["deep"],
+      "suites": ["scenario", "migration", "browser"],
+      "scenarios": ["service_company_usd", "ap_accrual_usd", "tenant_isolation_pair", "connector_replay_usd"],
+      "risk_surfaces": ["cross-cutting runtime configuration and dependency behavior"],
+      "owner": "developer-experience"
+    }
+  ]
+}

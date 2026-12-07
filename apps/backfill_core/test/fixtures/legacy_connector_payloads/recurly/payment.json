@@ -1,0 +1,32 @@
+{
+  "payment_id": "txn_1",
+  "source_id": "txn_1",
+  "source_system": "recurly",
+  "connection_id": "33333333-3333-4333-8333-333333333333",
+  "customer_id": "acc_1",
+  "invoice_id": "inv_1",
+  "amount": "99.00",
+  "currency": "USD",
+  "status": "completed",
+  "allocations": [
+    {
+      "invoice_id": "inv_1",
+      "amount": "99.00"
+    }
+  ],
+  "deposit_to_account_id": "22222222-2222-4222-8222-222222222222",
+  "payment_method": "automatic",
+  "payment_method_type": "card",
+  "reference_number": "gw-ref",
+  "occurred_at": "2026-07-01T10:01:00Z",
+  "metadata": {
+    "recurly": {
+      "provenance": {
+        "objectId": "txn_1",
+        "objectType": "transaction",
+        "providerAccountId": "backfill-test",
+        "source": "transactions.poll"
+      }
+    }
+  }
+}

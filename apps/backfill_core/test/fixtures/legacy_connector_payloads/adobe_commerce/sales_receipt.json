@@ -1,0 +1,58 @@
+{
+  "receipt_id": "40",
+  "source_id": "40",
+  "source_system": "adobe_commerce",
+  "document_number": "000000040",
+  "status": "paid",
+  "currency": "USD",
+  "total_amount": "105.00",
+  "document_date": "2026-01-03",
+  "effective_date": "2026-01-03",
+  "receipt_date": "2026-01-03",
+  "deposit_to_account_id": "11111111-1111-4111-8111-111111111111",
+  "line_items": [
+    {
+      "line_ref": "401",
+      "line_type": "product",
+      "description": "Analytical Engine",
+      "amount": "100.00",
+      "quantity": "1",
+      "currency": "USD"
+    },
+    {
+      "line_ref": "40:discount",
+      "line_type": "discount",
+      "description": "Adobe Commerce discount",
+      "amount": "10.00",
+      "quantity": "1",
+      "currency": "USD"
+    },
+    {
+      "line_ref": "40:shipping",
+      "line_type": "shipping",
+      "description": "Flat Rate",
+      "amount": "5.00",
+      "quantity": "1",
+      "currency": "USD"
+    },
+    {
+      "line_ref": "40:tax",
+      "line_type": "tax",
+      "description": "Tax",
+      "amount": "10.00",
+      "quantity": "1",
+      "currency": "USD"
+    }
+  ],
+  "metadata": {
+    "adobe_commerce": {
+      "provenance": {
+        "objectId": "40",
+        "objectType": "invoice",
+        "providerAccountId": "https://commerce.example.com",
+        "storeViewCode": "all",
+        "source": "invoices.poll"
+      }
+    }
+  }
+}

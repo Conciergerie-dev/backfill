@@ -1,0 +1,74 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/backfill-io/backfill/main/apps/backfill_core/priv/testing/scenario.schema.json",
+  "title": "Backfill test company scenario",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "id", "clock", "tenant", "steps", "assertions"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "id": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+    "description": {"type": "string", "minLength": 1},
+    "clock": {"type": "string", "format": "date-time"},
+    "tags": {
+      "type": "array",
+      "items": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]*$"},
+      "uniqueItems": true
+    },
+    "tenant": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["functional_currency", "currency_capability"],
+      "properties": {
+        "name": {"type": "string", "minLength": 1},
+        "slug": {"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"},
+        "country": {"type": "string", "minLength": 2},
+        "functional_currency": {"type": "string", "pattern": "^[A-Z]{3}$"},
+        "currency_capability": {
+          "enum": ["single_currency", "foreign_documents", "foreign_posting", "multi_currency"]
+        },
+        "posting_mode": {"enum": ["auto_post", "require_approval"]}
+      }
+    },
+    "chart_of_accounts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["template"],
+      "properties": {
+        "template": {"enum": ["saas", "ecommerce", "services", "marketplace"]}
+      }
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["use"],
+        "properties": {
+          "use": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]*$"},
+          "as": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"},
+          "fixture": {"type": "string"},
+          "input": {"type": "object"},
+          "expect": {"enum": ["quarantine"]}
+        }
+      }
+    },
+    "assertions": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {"type": "string", "pattern": "^[a-z][a-z0-9_.-]*$"},
+          {
+            "type": "object",
+            "additionalProperties": true,
+            "required": ["id"],
+            "properties": {
+              "id": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]*$"},
+              "severity": {"enum": ["error", "warning", "info"]}
+            }
+          }
+        ]
+      }
+    }
+  }
+}

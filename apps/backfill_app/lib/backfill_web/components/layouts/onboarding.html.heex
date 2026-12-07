@@ -1,0 +1,34 @@
+<%!-- Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only --%>
+
+<div id="onboarding-layout" class="min-h-screen bg-base-200 text-base-content">
+  <!-- Simple header -->
+  <header class="border-b border-neutral/40 bg-base-100/80 backdrop-blur-sm">
+    <div class="mx-auto flex max-w-3xl items-center justify-between px-4 py-4">
+      <div class="flex items-center gap-2">
+        <img width="132" src="/images/backfill_logo_light.svg" alt="Backfill" class="block dark:hidden" />
+        <img width="132" src="/images/backfill_logo_dark.svg" alt="Backfill" class="hidden dark:block" />
+      </div>
+      <%= if assigns[:current_user] do %>
+        <div class="flex items-center gap-4">
+          <span class="hidden sm:inline text-sm text-base-content/70">{@current_user.email}</span>
+          <form method="post" action={~p"/log-out"}>
+            <input type="hidden" name="_method" value="delete" />
+            <input type="hidden" name="_csrf_token" value={get_csrf_token()} />
+            <button
+              type="submit"
+              class="inline-flex items-center rounded-lg border border-neutral/50 bg-base-100 px-3 py-1.5 text-sm font-medium text-base-content/70 shadow-sm transition-all hover:border-neutral hover:bg-base-200 hover:text-base-content"
+            >
+              Sign out
+            </button>
+          </form>
+        </div>
+      <% end %>
+    </div>
+  </header>
+  
+<!-- Main content -->
+  <main class="pb-20 sm:pb-0">
+    <.flash_group flash={@flash} />
+    {@inner_content}
+  </main>
+</div>

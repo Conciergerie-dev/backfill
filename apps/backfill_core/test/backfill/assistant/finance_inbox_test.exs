@@ -1,0 +1,398 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule Backfill.Assistant.FinanceInboxTest do
+  use Backfill.DataCase, async: false
+
+  alias Backfill.{
+    AccountsFixtures,
+    Actor,
+    Assistant,
+    DocumentExtractionEvidence,
+    Storage,
+    Tenants,
+    TenantsFixtures,
+    Uploads
+  }
+
+  alias Backfill.Assistant.{Commands, FinanceInbox, Tools}
+  alias Backfill.Domains.Assistant, as: Store
+  alias Backfill.Domains.{Finance, Import, Inbox, Ledger}
+  alias Backfill.Inbox.TaskGenerator
+  alias Backfill.Resources.Finance.{BankAccount, BankTransaction}
+
+  @invoice %{
+    "document_type" => "invoice",
+    "confidence" => "high",
+    "vendor_name" => "805 Software LLC",
+    "customer_name" => "iTEDIUM",
+    "invoice_number" => "F2958C9A-78",
+    "invoice_date" => "2026-06-26",
+    "due_date" => "2026-07-11",
+    "terms" => "15",
+    "currency" => "USD",
+    "total_amount" => 1875.0,
+    "line_items" => [
+      %{
+        "description" => "GitHub PR Review & Feedback",
+        "quantity" => 3,
+        "unit_price" => 250.0,
+        "amount" => 750.0
+      },
+      %{
+        "description" => "Weekly Calls & Email Follow-ups",
+        "quantity" => 3,
+        "unit_price" => 250.0,
+        "amount" => 750.0
+      },
+      %{
+        "description" => "PRD Review & Feedback",
+        "quantity" => 1.5,
+        "unit_price" => 250.0,
+        "amount" => 375.0
+      }
+    ]
+  }
+
+  setup do
+    tenant =
+      TenantsFixtures.tenant_fixture(%{with_default_chart: true})
+
+    {user, tenant, membership} = AccountsFixtures.user_with_tenant_fixture(%{tenant: tenant})
+    actor = Actor.new(user, tenant, membership)
+    {:ok, tenant} = Tenants.update_tenant(tenant, %{assistant_enabled: true}, actor: actor)
+    actor = %{actor | tenant: tenant}
+    {:ok, accounts} = Ledger.list_canonical_accounts(Assistant.opts(actor))
+
+    conversation =
+      Store.create_conversation!(%{tenant_id: tenant.id, title: "Inbox"}, Assistant.opts(actor))
+
+    message =
+      Store.create_message!(
+        %{tenant_id: tenant.id, conversation_id: conversation.id, role: :assistant},
+        Assistant.opts(actor)
+      )
+
+    {task, upload} = document_task!(actor, @invoice)
+
+    %{
+      actor: actor,
+      turn: Map.put(message, :tool_index, 0),
+      task: task,
+      upload: upload,
+      revenue: Enum.find(accounts, &(&1.type == "revenue"))
+    }
+  end
+
+  test "lists inbox documents and transactions like the inbox page", ctx do
+    transaction = pending_transaction!(ctx.actor.tenant)
+
+    assert {:ok, %{inbox_items: items, total: 2}} = FinanceInbox.list(ctx.actor, %{})
+
+    assert Enum.sort(Enum.map(items, &{&1.type, &1.id})) ==
+             Enum.sort([{"inbox_task", ctx.task.id}, {"bank_transaction", transaction.id}])
+
+    assert %{document_type: "invoice", task_type: :document_review} =
+             Enum.find(items, &(&1.id == ctx.task.id))
+
+    assert {:ok, %{inbox_items: [%{id: task_id}]}} =
+             FinanceInbox.list(ctx.actor, %{"category" => "documents"})
+
+    assert task_id == ctx.task.id
+
+    assert {:ok, %{inbox_items: [%{id: transaction_id}]}} =
+             FinanceInbox.list(ctx.actor, %{"category" => "transactions"})
+
+    assert transaction_id == transaction.id
+
+    assert {:ok, %{inbox_items: [%{id: ^task_id}]}} =
+             FinanceInbox.list(ctx.actor, %{"query" => "805 software"})
+
+    assert {:ok, %{inbox_items: [], total: 0}} =
+             FinanceInbox.list(ctx.actor, %{"status" => "resolved"})
+  end
+
+  test "keeps pending bill payments in the inbox", ctx do
+    transaction = pending_transaction!(ctx.actor.tenant, "bill_payment")
+
+    assert {:ok, %{inbox_items: [%{id: id}], total: 1}} =
+             FinanceInbox.list(ctx.actor, %{"category" => "transactions"})
+
+    assert id == transaction.id
+  end
+
+  test "lists and searches tasks without descriptions", ctx do
+    task =
+      Inbox.update_task!(ctx.task, %{description: nil}, Assistant.opts(ctx.actor))
+
+    assert is_nil(task.description)
+
+    for input <- [%{}, %{"query" => "805 software"}] do
+      assert {:ok, %{inbox_items: [%{id: id}], total: 1}} =
+               FinanceInbox.list(ctx.actor, input)
+
+      assert id == task.id
+    end
+  end
+
+  test "views extracted invoice values and reads the source file", ctx do
+    assert {:ok, %{item: item}, [%{type: "document", source: %{media_type: "application/pdf"}}]} =
+             Tools.execute(
+               "view_inbox_item",
+               %{"id" => ctx.task.id, "include_document" => true},
+               ctx.actor,
+               ctx.turn,
+               nil
+             )
+
+    assert item.document["invoice_number"] == "F2958C9A-78"
+    assert length(item.document["line_items"]) == 3
+    assert %{"quantity" => "1.5", "rate" => "250.0"} = List.last(item.document["line_items"])
+    refute Map.has_key?(item.document, DocumentExtractionEvidence.metadata_key())
+    assert {:ok, _} = Jason.encode(item)
+
+    transaction = pending_transaction!(ctx.actor.tenant)
+
+    assert {:ok, %{item: %{type: "bank_transaction", id: id}}} =
+             FinanceInbox.view(ctx.actor, transaction.id, false)
+
+    assert id == transaction.id
+    assert {:error, _} = FinanceInbox.view(ctx.actor, Ash.UUID.generate(), false)
+  end
+
+  test "applies products and services to invoice lines without breaking approval evidence",
+       ctx do
+    item = service_item!(ctx.actor, ctx.revenue)
+    customer = customer!(ctx.actor, "iTEDIUM")
+    Phoenix.PubSub.subscribe(Backfill.PubSub, "inbox_task:#{ctx.task.id}")
+
+    lines =
+      Enum.map(@invoice["line_items"], fn line ->
+        %{
+          "item_id" => item.id,
+          "description" => line["description"],
+          "quantity" => to_string(line["quantity"]),
+          "rate" => "250"
+        }
+      end)
+
+    input = %{
+      "task_id" => ctx.task.id,
+      "customer_id" => customer.id,
+      "terms" => "net_15",
+      "lines" => lines
+    }
+
+    assert {:ok, %{proposal_id: proposal_id, result: result}} =
+             Tools.execute("update_invoice_extraction", input, ctx.actor, ctx.turn, nil)
+
+    assert result["line_subtotal"] == "1875.00"
+    assert result["invoice_number"] == "F2958C9A-78"
+    assert Enum.sort(result["fields"]) == ["customer_id", "line_items", "terms"]
+
+    assert_receive {:inbox_task_updated, task_id, fields}
+    assert task_id == ctx.task.id
+    assert "line_items" in fields
+
+    task = Inbox.get_task!(ctx.task.id, Assistant.opts(ctx.actor))
+    draft = task.metadata[DocumentExtractionEvidence.review_draft_key()]
+    assert draft["customer_id"] == customer.id
+
+    assert Enum.map(draft["line_items"], &{&1["item_id"], &1["account_id"], &1["amount"]}) == [
+             {item.id, ctx.revenue.id, "750.00"},
+             {item.id, ctx.revenue.id, "750.00"},
+             {item.id, ctx.revenue.id, "375.00"}
+           ]
+
+    assert {:ok, %{result: extracted}} = DocumentExtractionEvidence.verify(task, ctx.upload)
+    assert extracted["line_items"] == @invoice["line_items"]
+
+    assert {:ok, %{document: document}} =
+             Assistant.selected_record(ctx.actor, %{"type" => "inbox_task", "id" => task.id})
+
+    assert document["terms"] == "net_15"
+    assert "line_items" in document["corrected_fields"]
+    assert hd(document["line_items"])["item_name"] == item.name
+
+    proposal = Store.get_proposal!(proposal_id, Assistant.opts(ctx.actor))
+    assert proposal.kind == :invoice_extraction
+    assert proposal.result["task_id"] == task.id
+
+    # A later correction merges with earlier ones instead of replacing them.
+    assert {:ok, _} =
+             Tools.execute(
+               "update_invoice_extraction",
+               %{"task_id" => task.id, "notes" => "Invoice for 6/22 - 6/26"},
+               ctx.actor,
+               %{ctx.turn | tool_index: 1},
+               nil
+             )
+
+    draft =
+      Inbox.get_task!(task.id, Assistant.opts(ctx.actor)).metadata[
+        DocumentExtractionEvidence.review_draft_key()
+      ]
+
+    assert draft["notes"] == "Invoice for 6/22 - 6/26"
+    assert length(draft["line_items"]) == 3
+  end
+
+  test "rejects invalid corrections and read-only users", ctx do
+    update = fn input, tool_index ->
+      Tools.execute(
+        "update_invoice_extraction",
+        Map.put(input, "task_id", ctx.task.id),
+        ctx.actor,
+        %{ctx.turn | tool_index: tool_index},
+        nil
+      )
+    end
+
+    line = %{"description" => "Review", "quantity" => "1", "rate" => "250"}
+
+    assert {:error, _} = update.(%{"lines" => [Map.put(line, "rate", "NaN")]}, 0)
+    assert {:error, _} = update.(%{"lines" => [Map.put(line, "item_id", Ash.UUID.generate())]}, 1)
+    assert {:error, _} = update.(%{"currency" => "ZZZ"}, 2)
+    assert {:error, _} = update.(%{"invoice_date" => "06/26/2026"}, 3)
+    assert {:error, _} = update.(%{"customer_id" => Ash.UUID.generate()}, 4)
+
+    {receipt, _upload} =
+      document_task!(ctx.actor, %{"document_type" => "receipt", "receipt_total" => 12.5})
+
+    assert {:error, _} =
+             Tools.execute(
+               "update_invoice_extraction",
+               %{"task_id" => receipt.id, "notes" => "Lunch"},
+               ctx.actor,
+               %{ctx.turn | tool_index: 5},
+               nil
+             )
+
+    {user, tenant, membership} =
+      AccountsFixtures.user_with_tenant_fixture(%{tenant: ctx.actor.tenant, role: :viewer})
+
+    assert {:error, :forbidden} =
+             Commands.prepare(
+               Actor.new(user, tenant, membership),
+               :invoice_extraction,
+               %{"task_id" => ctx.task.id, "lines" => [line]},
+               ctx.turn,
+               nil
+             )
+
+    refute Map.has_key?(
+             Inbox.get_task!(ctx.task.id, Assistant.opts(ctx.actor)).metadata,
+             DocumentExtractionEvidence.review_draft_key()
+           )
+  end
+
+  defp document_task!(actor, extracted) do
+    tenant = actor.tenant
+
+    upload =
+      Uploads.create_session!(
+        tenant,
+        %{filename: "invoice.pdf", content_type: "application/pdf"},
+        actor: actor
+      )
+
+    upload =
+      Uploads.store_blob!(
+        tenant,
+        upload,
+        "%PDF-1.4\nInvoice #{System.unique_integer()}",
+        actor: actor
+      )
+
+    on_exit(fn -> Storage.delete_attachment(upload.storage_path) end)
+
+    extraction =
+      DocumentExtractionEvidence.extraction(extracted, "test-model", String.duplicate("d", 64))
+
+    {:ok, task} =
+      TaskGenerator.create_from_document_extraction(upload, extracted,
+        tenant_id: tenant.id,
+        extraction_evidence: extraction
+      )
+
+    {:ok, metadata} = DocumentExtractionEvidence.finalize(task, upload)
+
+    {:ok, task} =
+      Inbox.update_task(task, %{metadata: metadata}, tenant: tenant.id, authorize?: false)
+
+    upload =
+      Import.mark_document_extraction_committed!(
+        upload,
+        %{meta: DocumentExtractionEvidence.upload_metadata(upload, task.metadata)},
+        tenant: tenant.id,
+        authorize?: false
+      )
+
+    {task, upload}
+  end
+
+  defp pending_transaction!(tenant, transaction_type \\ nil) do
+    bank_account =
+      Ash.create!(
+        BankAccount,
+        %{
+          tenant_id: tenant.id,
+          source_system: "test",
+          source_id: "acc_#{System.unique_integer([:positive])}",
+          institution_name: "Test Bank",
+          name: "Checking",
+          account_type: "checking",
+          currency: "USD"
+        },
+        tenant: tenant.id
+      )
+
+    Ash.create!(
+      BankTransaction,
+      %{
+        tenant_id: tenant.id,
+        bank_account_id: bank_account.id,
+        source_system: "test",
+        source_id: "txn_#{System.unique_integer([:positive])}",
+        amount: Decimal.new("-42.00"),
+        currency: "USD",
+        posted_at: DateTime.utc_now(),
+        description: "Coffee supplies",
+        transaction_type: transaction_type
+      },
+      tenant: tenant.id
+    )
+  end
+
+  defp service_item!(actor, revenue) do
+    Finance.create_canonical_item!(
+      %{
+        tenant_id: actor.tenant.id,
+        canonical: %{
+          "source_system" => "manual",
+          "source_id" => Ecto.UUID.generate(),
+          "name" => "Advisory Services",
+          "item_type" => "service",
+          "is_sold" => true,
+          "is_purchased" => false,
+          "revenue_account_id" => revenue.id,
+          "unit_price" => "250.00"
+        }
+      },
+      Assistant.opts(actor)
+    )
+  end
+
+  defp customer!(actor, name) do
+    Finance.create_canonical_customer!(
+      %{
+        tenant_id: actor.tenant.id,
+        canonical: %{
+          "source_system" => "manual",
+          "source_id" => Ecto.UUID.generate(),
+          "name" => name
+        }
+      },
+      Assistant.opts(actor)
+    )
+  end
+end

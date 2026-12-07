@@ -1,0 +1,137 @@
+<%!-- Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only --%>
+
+<Layouts.app {assigns}>
+  <ListPageLayout.assistant_context type="credit_memo" id={@selected_credit_memo && @selected_credit_memo.id} />
+  <ListPageLayout.list_page_layout
+    title="Credit Memos"
+    total_count={@total_count}
+    selected_count={MapSet.size(@selected_ids)}
+    actions={CreditMemoListConfig.bulk_actions()}
+    show_detail={@form_mode != nil || @selected_credit_memo != nil}
+    page={@page}
+    total_pages={@total_pages}
+    per_page={@per_page}
+    record_name="credit memos"
+  >
+    <:primary_action>
+      <ListPageLayout.new_record_link patch={~p"/credit-memos/new"} label="New Credit Memo" />
+    </:primary_action>
+
+    <:toolbar>
+      <ListPageLayout.list_toolbar
+        config={CreditMemoListConfig}
+        scope={:credit_memos}
+        columns={CreditMemoListConfig.columns()}
+        visible_columns={@visible_columns}
+        group_by={@group_by}
+        sort_field={@sort_field}
+        sort_dir={@sort_dir}
+        saved_views={@saved_views}
+        selected_view_id={@selected_view_id}
+        show_save_modal={@show_save_modal}
+      />
+    </:toolbar>
+
+    <:filters>
+      <TableFilters.party_table_filters
+        filters={@filters}
+        filter_config={CreditMemoListConfig.filter_config()}
+        party="customer"
+        value={@customer_filter}
+        options={@filter_customers}
+      />
+    </:filters>
+
+    <:table>
+      <div class={["flex-1 flex flex-col min-h-0", @import_job_id && "pt-3 px-3"]}>
+        <ListPageLayout.import_job_filter_banner :if={@import_job_id} path="/credit-memos" />
+        <DataTable.data_table
+          id="credit-memos-table"
+          records={if @group_by, do: @grouped_credit_memos || %{}, else: @credit_memos}
+          columns={ListViewConfig.get_visible_columns(CreditMemoListConfig, @visible_columns)}
+          selected_ids={@selected_ids}
+          selected_id={@selected_id}
+          sort_field={@sort_field}
+          sort_dir={@sort_dir}
+          group_by={@group_by}
+          collapsed_groups={@collapsed_groups}
+          show_detail={@form_mode != nil || @selected_credit_memo != nil}
+          empty_icon="hero-document-minus"
+          empty_title="No credit memos found"
+          empty_subtitle="Credit memos will appear here when imported from your connected systems"
+        >
+          <:row :let={memo}>
+            <CreditTable.cells
+              credit={memo}
+              visible_columns={@visible_columns}
+              date={CreditList.date(memo)}
+              party_name={get_customer_name(memo, @customers)}
+            />
+          </:row>
+          <:group_header :let={%{group_key: group_key}}>
+            <DataTable.group_label group_by={@group_by} group_key={group_key} />
+          </:group_header>
+        </DataTable.data_table>
+      </div>
+    </:table>
+
+    <:detail>
+      <%= if @form_mode do %>
+        <CreditEditorForm.editor
+          kind={:credit_memo}
+          form_mode={@form_mode}
+          expanded={@detail_expanded}
+          submitting={@submitting}
+          calculation={@calculation}
+          calculation_status={@calculation_status}
+          calculation_stale?={@calculation_stale?}
+          form={@form}
+          line_items={@line_items}
+          items={@items}
+          party_options={@form_customers}
+          classes={@classes}
+          locations={@locations}
+          dimension_class={@dimension_class}
+          dimension_location={@dimension_location}
+          dimensions_per_line={@dimensions_per_line}
+          line_visible_columns={@line_visible_columns}
+          line_column_picker_open={@line_column_picker_open}
+          command_token={@credit_form_command_token}
+        />
+      <% else %>
+        <CreditDetail.panel
+          :if={@selected_credit_memo}
+          kind={:credit_memo}
+          credit={@selected_credit_memo}
+          party={@memo_customer}
+          line_items={@memo_line_items}
+          calculation={@memo_detail_calculation}
+          credit_applications={@credit_applications}
+          tenant={@tenant}
+          actor={@actor}
+          active_tab={@active_tab}
+          detail_expanded={@detail_expanded}
+          journal_entries={@journal_entries}
+          related_documents={@related_documents}
+          activity_timeline={@activity_timeline}
+        />
+      <% end %>
+    </:detail>
+  </ListPageLayout.list_page_layout>
+
+  <%= if @show_bulk_modal do %>
+    <BulkActionModal.bulk_action_modal
+      action={@pending_bulk_action}
+      selected_records={@selected_records_for_modal}
+      on_confirm="confirm_bulk_action"
+      on_cancel="cancel_bulk_action"
+      record_display_fn={&memo_display/1}
+    />
+  <% end %>
+  <.live_component
+    module={PartyCreatorPane}
+    id={PartyCreatorPane.component_id()}
+    tenant={@tenant}
+    actor={@actor}
+  />
+</Layouts.app>

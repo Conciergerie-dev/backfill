@@ -1,0 +1,162 @@
+<%!-- Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only --%>
+
+<Layouts.app {assigns}>
+  <ListPageLayout.assistant_context type="item" id={@item && @item.id} />
+  <ListPageLayout.list_page_layout
+    title="Items"
+    total_count={@total_count}
+    selected_count={MapSet.size(@selected_ids)}
+    actions={ItemListConfig.bulk_actions()}
+    show_detail={@panel_mode != nil}
+    page={@page}
+    total_pages={@total_pages}
+    per_page={@per_page}
+    record_name="items"
+  >
+    <:primary_action>
+      <button
+        phx-click="show_new_form"
+        class="btn btn-primary btn-sm gap-2"
+      >
+        <.icon name="hero-plus" class="size-4" />
+        <span class="hidden sm:inline">New Item</span>
+      </button>
+    </:primary_action>
+
+    <:toolbar>
+      <ListPageLayout.list_toolbar
+        config={ItemListConfig}
+        scope={:items}
+        columns={@all_columns}
+        visible_columns={@visible_columns}
+        group_by={@group_by}
+        sort_field={@sort_field}
+        sort_dir={@sort_dir}
+        saved_views={@saved_views}
+        selected_view_id={@selected_view_id}
+        show_save_modal={@show_save_modal}
+      />
+    </:toolbar>
+
+    <:filters>
+      <TableFilters.table_filters
+        filters={@filters}
+        filter_config={ItemListConfig.filter_config()}
+      />
+    </:filters>
+
+    <:table>
+      <div
+        id="items-table-container"
+        class="flex flex-1 min-h-0"
+        phx-window-keydown="inbox_keydown"
+      >
+        <DataTable.data_table
+          id="items-table"
+          records={group_records(@items, @group_by)}
+          columns={@visible_cols}
+          selected_ids={@selected_ids}
+          selected_id={@selected_id}
+          sort_field={@sort_field}
+          sort_dir={@sort_dir}
+          group_by={@group_by}
+          collapsed_groups={@collapsed_groups}
+          show_detail={@panel_mode != nil}
+          row_click_event="select_record"
+          empty_icon="hero-cube"
+          empty_title="No items found"
+          empty_subtitle="Try adjusting your filters or create a new item"
+        >
+          <:row :let={item}>
+            <.item_cells item={item} visible_columns={@visible_columns} />
+          </:row>
+          <:group_header :let={%{group_key: group_key}}>
+            <span>{format_group_label(@group_by, group_key)}</span>
+          </:group_header>
+        </DataTable.data_table>
+
+        <%= if @panel_mode do %>
+          <DetailPane.detail_pane
+            id="item-detail-pane"
+            title={panel_title(@panel_mode, @item)}
+            breadcrumbs={[{"Items", ~p"/items"}]}
+            expanded={@detail_expanded}
+            on_toggle_expand="toggle_detail_expand"
+          >
+            <%= if @panel_mode == :view do %>
+              <RecordPage.record_page
+                tenant={@tenant}
+                record={@item}
+                resource_type={:item}
+                display_id={@item.name}
+                status={if @item.active, do: "active", else: "inactive"}
+                source={@item.source_system}
+                active_tab={@active_tab}
+                actor={@actor}
+              >
+                <:core_actions>
+                  <button phx-click="edit_item" class="btn btn-ghost btn-sm">
+                    <.icon name="hero-pencil-square" class="size-4" /> Edit
+                  </button>
+                  <div class="dropdown dropdown-end">
+                    <button type="button" tabindex="0" class="btn btn-ghost btn-sm btn-square">
+                      <.icon name="hero-ellipsis-horizontal" class="size-5" />
+                    </button>
+                    <ul tabindex="0" class="dropdown-content menu p-2 shadow-lg bg-base-100 rounded-box w-48 z-30 border border-neutral">
+                      <li>
+                        <button
+                          type="button"
+                          phx-click="delete_item"
+                          data-confirm="Delete this item permanently? This cannot be undone."
+                          class="text-error"
+                        >
+                          <span class="hero-trash size-4" /> Delete
+                        </button>
+                      </li>
+                    </ul>
+                  </div>
+                </:core_actions>
+                <:overview_content>
+                  <.item_overview item={@item} accounts={@accounts} />
+                </:overview_content>
+
+                <:activity_content>
+                  <.live_component module={ActivityTab} id="activity-tab" timeline={@activity_timeline} tenant={@tenant} actor={@actor} />
+                </:activity_content>
+
+                <:right_rail_core>
+                  <.item_summary_panel item={@item} />
+                </:right_rail_core>
+              </RecordPage.record_page>
+            <% else %>
+              <EditorForm.item_form
+                form={@form}
+                revenue_account_options={@revenue_account_options}
+                expense_account_options={@expense_account_options}
+                asset_account_options={@asset_account_options}
+                editing={@panel_mode == :edit}
+              />
+            <% end %>
+            <:footer :if={@panel_mode != :view}>
+              <DetailPaneFooter.detail_pane_footer
+                form_id="item-form"
+                submitting={@submitting}
+                cancel_event="cancel_form"
+              />
+            </:footer>
+          </DetailPane.detail_pane>
+        <% end %>
+      </div>
+    </:table>
+  </ListPageLayout.list_page_layout>
+
+  <%= if @show_bulk_modal && @pending_bulk_action do %>
+    <BulkActionModal.bulk_action_modal
+      action={@pending_bulk_action}
+      selected_records={@selected_records_for_modal}
+      on_confirm="confirm_bulk_action"
+      on_cancel="cancel_bulk_action"
+      record_display_fn={&item_display/1}
+    />
+  <% end %>
+</Layouts.app>

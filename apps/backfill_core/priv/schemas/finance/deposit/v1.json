@@ -1,0 +1,181 @@
+{
+  "$id": "urn:backfill:schema:deposit:v1",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "cashback_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "cashback_amount": {
+      "description": "Cash Back Amount",
+      "type": "string"
+    },
+    "cashback_memo": {
+      "description": "Cash Back Memo",
+      "type": "string"
+    },
+    "connection_id": {
+      "description": "Backfill tenant connection ID that scopes records to a specific external account, store, realm, or integration instance. It may participate in source identity without being required on every create payload.",
+      "type": "string"
+    },
+    "currency": {
+      "description": "Currency",
+      "type": "string"
+    },
+    "deposit_date": {
+      "description": "Deposit Date",
+      "format": "date",
+      "type": "string"
+    },
+    "deposit_to_account_code": {
+      "description": "Deposit To Account Code",
+      "type": "string"
+    },
+    "deposit_to_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "dimensions": {
+      "description": "Dimensions",
+      "type": "object"
+    },
+    "document_number": {
+      "description": "Document Number",
+      "type": "string"
+    },
+    "id": {
+      "description": "Backfill canonical record ID assigned after persistence. This is distinct from the source-system ID.",
+      "type": "string"
+    },
+    "lines": {
+      "description": "Lines",
+      "items": {
+        "properties": {
+          "account_code": {
+            "description": "Account Code",
+            "type": "string"
+          },
+          "account_id": {
+            "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+            "type": "string"
+          },
+          "amount": {
+            "description": "Amount",
+            "type": "string"
+          },
+          "check_number": {
+            "description": "Check Number",
+            "type": "string"
+          },
+          "currency": {
+            "description": "Currency",
+            "type": "string"
+          },
+          "customer_id": {
+            "description": "Identifier for the related customer record.",
+            "type": "string"
+          },
+          "description": {
+            "description": "Description",
+            "type": "string"
+          },
+          "dimensions": {
+            "description": "Dimensions",
+            "type": "object"
+          },
+          "line_key": {
+            "description": "Backfill-stable key for the line within this document. Use it for line-scoped extension fields or matching when no provider line_ref is available.",
+            "type": "string"
+          },
+          "line_number": {
+            "description": "One-based display order of the line within the document. Use for ordering and presentation, not stable identity.",
+            "type": "integer"
+          },
+          "line_ref": {
+            "description": "Provider-native line reference. Use it to match the same source line across document versions and related documents.",
+            "type": "string"
+          },
+          "metadata": {
+            "description": "Metadata",
+            "type": "object"
+          },
+          "payment_method": {
+            "description": "Payment Method",
+            "type": "string"
+          },
+          "reference_number": {
+            "description": "Reference Number",
+            "type": "string"
+          },
+          "source_document_id": {
+            "description": "Identifier for the related source document record.",
+            "type": "string"
+          },
+          "source_document_number": {
+            "description": "Source Document Number",
+            "type": "string"
+          },
+          "source_document_type": {
+            "description": "Source Document Type",
+            "enum": [
+              "payment",
+              "sales_receipt",
+              "other"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "line_key",
+          "source_document_type",
+          "amount"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "memo": {
+      "description": "Memo",
+      "type": "string"
+    },
+    "metadata": {
+      "description": "Metadata",
+      "type": "object"
+    },
+    "source_id": {
+      "description": "Stable external record ID from the source system. Backfill uses this with source_system and, when present, connection_id for idempotent imports and upserts.",
+      "type": "string"
+    },
+    "source_system": {
+      "description": "Connector or provider that supplied the record, such as stripe, shopify, qbo, csv_upload, or manual.",
+      "type": "string"
+    },
+    "status": {
+      "description": "Status",
+      "enum": [
+        "pending",
+        "deposited",
+        "void"
+      ],
+      "type": "string"
+    },
+    "subsidiary_id": {
+      "description": "Business entity or subsidiary identifier for multi-entity accounting. Leave blank when the tenant does not use subsidiaries.",
+      "type": "string"
+    },
+    "total_amount": {
+      "description": "Total Amount",
+      "type": "string"
+    }
+  },
+  "required": [
+    "source_id",
+    "source_system",
+    "status",
+    "currency",
+    "total_amount",
+    "deposit_to_account_id"
+  ],
+  "title": "Deposit",
+  "type": "object"
+}

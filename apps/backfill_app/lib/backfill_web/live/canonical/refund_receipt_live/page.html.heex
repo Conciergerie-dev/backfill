@@ -1,0 +1,193 @@
+<%!-- Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only --%>
+
+<Layouts.app {assigns}>
+  <ListPageLayout.assistant_context type="refund_receipt" id={@selected_refund_receipt && @selected_refund_receipt.id} />
+  <ListPageLayout.list_page_layout
+    title="Refund Receipts"
+    total_count={@total_count}
+    selected_count={MapSet.size(@selected_ids)}
+    actions={RefundReceiptListConfig.bulk_actions()}
+    show_detail={@selected_refund_receipt != nil || @form_mode != nil}
+    page={@page}
+    total_pages={@total_pages}
+    per_page={@per_page}
+    record_name="refund receipts"
+  >
+    <:primary_action>
+      <ListPageLayout.new_record_link navigate={~p"/refund-receipts/new"} label="New Refund Receipt" />
+    </:primary_action>
+
+    <:toolbar>
+      <ListPageLayout.list_toolbar
+        config={RefundReceiptListConfig}
+        scope={:refund_receipts}
+        columns={RefundReceiptListConfig.columns()}
+        visible_columns={@visible_columns}
+        group_by={@group_by}
+        sort_field={@sort_field}
+        sort_dir={@sort_dir}
+        saved_views={@saved_views}
+        selected_view_id={@selected_view_id}
+        show_save_modal={@show_save_modal}
+        export={false}
+      />
+    </:toolbar>
+
+    <:filters>
+      <TableFilters.table_filters
+        filters={@filters}
+        filter_config={RefundReceiptListConfig.filter_config()}
+      />
+    </:filters>
+
+    <:table>
+      <DataTable.data_table
+        id="refund-receipts-table"
+        records={if @group_by, do: @grouped_refund_receipts || %{}, else: @refund_receipts}
+        columns={ListViewConfig.get_visible_columns(RefundReceiptListConfig, @visible_columns)}
+        selected_ids={@selected_ids}
+        selected_id={@selected_id}
+        sort_field={@sort_field}
+        sort_dir={@sort_dir}
+        group_by={@group_by}
+        collapsed_groups={@collapsed_groups}
+        show_detail={@selected_refund_receipt != nil || @form_mode != nil}
+      >
+        <:row :let={receipt}>
+          <.receipt_cells
+            receipt={receipt}
+            visible_columns={@visible_columns}
+            customers={@customers}
+          />
+        </:row>
+        <:group_header :let={%{group_key: group_key}}>
+          <.group_label group_by={@group_by} group_key={group_key} />
+        </:group_header>
+      </DataTable.data_table>
+    </:table>
+
+    <:detail>
+      <%= if @form_mode do %>
+        <DetailPane.detail_pane
+          title={if @form_mode == :new, do: "New Refund Receipt", else: "Edit Refund Receipt"}
+          breadcrumbs={[{"Refund Receipts", ~p"/refund-receipts"}]}
+          expanded={@detail_expanded}
+          on_toggle_expand="toggle_detail_expand"
+        >
+          <EditorForm.refund_receipt_form
+            form={@form}
+            form_mode={@form_mode}
+            form_customers={@form_customers}
+            line_items={@line_items}
+            items={@items}
+            classes={@classes}
+            locations={@locations}
+            dimension_class={@dimension_class}
+            dimension_location={@dimension_location}
+            dimensions_per_line={@dimensions_per_line}
+            line_visible_columns={@line_visible_columns}
+            line_column_picker_open={@line_column_picker_open}
+            refund_receipt_form_command_token={@refund_receipt_form_command_token}
+          />
+          <:footer>
+            <DetailPaneFooter.detail_pane_footer
+              form_id="refund-receipt-form"
+              submitting={@submitting}
+              cancel_path={~p"/refund-receipts"}
+            />
+          </:footer>
+        </DetailPane.detail_pane>
+      <% else %>
+        <%= if @selected_refund_receipt do %>
+          <DetailPane.detail_pane
+            title={
+              @selected_refund_receipt.document_number || truncate_id(@selected_refund_receipt.id)
+            }
+            breadcrumbs={[{"Refund Receipts", ~p"/refund-receipts"}]}
+            expanded={@detail_expanded}
+            on_toggle_expand="toggle_detail_expand"
+          >
+            <div id="refund-receipt-show" class="h-full">
+              <RecordPage.record_page
+                tenant={@tenant}
+                record={@selected_refund_receipt}
+                resource_type={:refund_receipt}
+                display_id={
+                  @selected_refund_receipt.document_number ||
+                    truncate_id(@selected_refund_receipt.id)
+                }
+                status={@selected_refund_receipt.status}
+                source={@selected_refund_receipt.source_system}
+                active_tab={@active_tab}
+                actor={@actor}
+                journal_entries={@journal_entries}
+                related_documents={@related_documents}
+                activity_timeline={@activity_timeline}
+              >
+                <:header_subtitle>
+                  <%= if @selected_refund_receipt.source_id do %>
+                    Source: {@selected_refund_receipt.source_id}
+                  <% end %>
+                </:header_subtitle>
+
+                <:core_actions>
+                  <%= if @selected_refund_receipt.status == :pending do %>
+                    <button
+                      type="button"
+                      phx-click="complete_refund"
+                      phx-value-id={@selected_refund_receipt.id}
+                      class="btn btn-success btn-sm gap-1"
+                    >
+                      <.icon name="hero-check-circle" class="size-4" /> Complete
+                    </button>
+                    <button
+                      type="button"
+                      phx-click="cancel_refund"
+                      phx-value-id={@selected_refund_receipt.id}
+                      data-confirm="Are you sure you want to cancel this refund?"
+                      class="btn btn-ghost btn-sm gap-1 text-error"
+                    >
+                      <.icon name="hero-x-circle" class="size-4" /> Cancel
+                    </button>
+                  <% end %>
+                  <.link
+                    navigate={~p"/refund-receipts/#{@selected_refund_receipt.id}/edit"}
+                    class="btn btn-ghost btn-sm"
+                  >
+                    <.icon name="hero-pencil-square" class="size-4" /> Edit
+                  </.link>
+                </:core_actions>
+
+                <:overview_content>
+                  <.overview_tab
+                    receipt={@selected_refund_receipt}
+                    customer={@refund_customer}
+                    line_items={@detail_line_items}
+                  />
+                </:overview_content>
+
+                <:right_rail_core>
+                  <TransactionTotalsPanel.transaction_totals_panel
+                    id="refund-receipt-detail-totals-panel"
+                    title="Totals"
+                    variant={:details}
+                    calculation={@refund_receipt_detail_calculation}
+                    currency={@selected_refund_receipt.currency}
+                    fallback_totals={DocumentTotalsSource.rollup_totals(@selected_refund_receipt)}
+                  />
+                  <.summary_panel receipt={@selected_refund_receipt} />
+                </:right_rail_core>
+              </RecordPage.record_page>
+            </div>
+          </DetailPane.detail_pane>
+        <% end %>
+      <% end %>
+    </:detail>
+  </ListPageLayout.list_page_layout>
+  <.live_component
+    module={PartyCreatorPane}
+    id={PartyCreatorPane.component_id()}
+    tenant={@tenant}
+    actor={@actor}
+  />
+</Layouts.app>

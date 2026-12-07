@@ -1,0 +1,69 @@
+schema_version: 1
+id: service_company_usd
+description: Accrual-basis service company baseline for autonomous verification
+clock: 2026-06-30T12:00:00Z
+tags:
+  - accounting.core
+  - currency.usd
+  - ui.smoke
+tenant:
+  name: Scenario Service Company
+  country: US
+  functional_currency: USD
+  currency_capability: single_currency
+  posting_mode: auto_post
+chart_of_accounts:
+  template: services
+steps:
+  - use: connection.create
+    as: primary_connection
+    input:
+      connector: test
+      connection_id: scenario-${run.id}
+      label: Scenario source
+      enabled: true
+      config: {}
+  - use: invoice.issue
+    as: june_invoice
+    input:
+      invoice_id: invoice-${run.id}
+      connection_id: ${primary_connection.id}
+      currency: USD
+      total_amount: "120.00"
+      issued_at: 2026-06-15T12:00:00Z
+      lines:
+        - amount: "100.00"
+          description: Consulting services
+        - amount: "20.00"
+          description: Implementation services
+  - use: expense.record
+    as: june_expense
+    input:
+      expense_id: expense-${run.id}
+      connection_id: ${primary_connection.id}
+      currency: USD
+      amount: "30.00"
+      expense_date: "2026-06-20"
+      vendor_name: Office Supply Scenario
+      category: Office Supplies
+      description: Scenario supplies
+      status: approved
+      line_items:
+        - amount: "30.00"
+          description: Supplies
+  - use: jobs.drain
+    input:
+      queue: policy_dispatch
+  - use: tenant.complete_onboarding
+  - use: period.close
+    as: june_close
+    input:
+      through: "2026-06-30"
+assertions:
+  - ledger.balanced
+  - ledger.no_silent_posting_gaps
+  - subledger.ar_reconciles
+  - subledger.ap_reconciles
+  - reports.financial_statements_reconcile
+  - operations.no_unexpected_quarantine
+  - operations.no_failed_jobs

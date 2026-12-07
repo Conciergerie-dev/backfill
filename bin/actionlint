@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+repo_root="$(git rev-parse --show-toplevel)"
+temp_root="${TMPDIR:-/tmp}"
+actionlint_dir="$(mktemp -d "$temp_root/backfill-actionlint.XXXXXX")"
+
+case "$actionlint_dir" in
+  "$temp_root"/backfill-actionlint.*) ;;
+  *)
+    echo "Refusing to use unexpected actionlint temp path: $actionlint_dir" >&2
+    exit 1
+    ;;
+esac
+
+cleanup() {
+  rm -r -- "$actionlint_dir"
+}
+
+trap cleanup EXIT
+
+mkdir -p "$actionlint_dir/.github"
+cp -R "$repo_root/.github/workflows" "$actionlint_dir/.github/workflows"
+
+cp -R "$repo_root/.github/actions" "$actionlint_dir/.github/actions"
+
+git -C "$actionlint_dir" init --quiet
+git -C "$actionlint_dir" add .github/workflows .github/actions
+git -C "$actionlint_dir" -c user.name=actionlint -c user.email=actionlint@invalid commit \
+  --quiet -m "workflow lint input"
+
+# The image runs as a non-root user. Only the copied workflows and action definitions are
+# mounted; the worktree, Git history, local configuration, and environment are
+# not passed into the container.
+chmod -R a+rX "$actionlint_dir"
+
+image="docker.io/rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667"
+
+if [[ "${GITHUB_ACTIONS:-}" == "true" ]] && command -v docker >/dev/null 2>&1; then
+  # GitHub-hosted runners include both Podman and Docker, but the runner's
+  # Podman/crun combination can reject newer OCI image specifications.
+  docker run --rm \
+    --volume "$actionlint_dir:/repo:ro" \
+    --workdir /repo \
+    "$image" \
+    -color
+elif command -v podman >/dev/null 2>&1; then
+  podman run --rm \
+    --volume "$actionlint_dir:/repo:ro,Z" \
+    --workdir /repo \
+    "$image" \
+    -color
+elif command -v docker >/dev/null 2>&1; then
+  docker run --rm \
+    --volume "$actionlint_dir:/repo:ro" \
+    --workdir /repo \
+    "$image" \
+    -color
+else
+  echo "actionlint requires Podman or Docker; install one and rerun bin/actionlint" >&2
+  exit 1
+fi

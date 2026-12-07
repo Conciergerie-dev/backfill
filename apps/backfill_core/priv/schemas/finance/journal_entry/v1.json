@@ -1,0 +1,235 @@
+{
+  "$id": "urn:backfill:schema:journal_entry:v1",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "approval_status": {
+      "description": "Approval Status",
+      "enum": [
+        "draft",
+        "pending_approval",
+        "approved",
+        "rejected",
+        "void"
+      ],
+      "type": "string"
+    },
+    "connection_id": {
+      "description": "Backfill tenant connection ID that scopes records to a specific external account, store, realm, or integration instance. It may participate in source identity without being required on every create payload.",
+      "type": "string"
+    },
+    "currency": {
+      "description": "Currency",
+      "type": "string"
+    },
+    "currency_conversion_status": {
+      "description": "Currency Conversion Status",
+      "enum": [
+        "complete",
+        "not_required",
+        "missing_rate",
+        "legacy_unresolved"
+      ],
+      "type": "string"
+    },
+    "currency_schema_version": {
+      "description": "Currency Schema Version",
+      "type": "integer"
+    },
+    "dimensions": {
+      "description": "Dimensions",
+      "type": "object"
+    },
+    "document_date": {
+      "description": "Date on the source document, such as the invoice date. Used for document-period reporting; when omitted, invoice normalization derives it from issued_at when possible.",
+      "format": "date",
+      "type": "string"
+    },
+    "effective_date": {
+      "description": "Accounting effective date for reporting, posting, and period cutoffs. Defaults to document_date when omitted.",
+      "format": "date",
+      "type": "string"
+    },
+    "entry_date": {
+      "description": "Entry Date",
+      "format": "date",
+      "type": "string"
+    },
+    "entry_number": {
+      "description": "Entry Number",
+      "type": "string"
+    },
+    "functional_currency": {
+      "description": "Functional Currency",
+      "type": "string"
+    },
+    "id": {
+      "description": "Backfill canonical record ID assigned after persistence. This is distinct from the source-system ID.",
+      "type": "string"
+    },
+    "lines": {
+      "description": "Lines",
+      "items": {
+        "properties": {
+          "account_code": {
+            "description": "Account Code",
+            "type": "string"
+          },
+          "account_id": {
+            "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+            "type": "string"
+          },
+          "class_id": {
+            "description": "Identifier for the related class record.",
+            "type": "string"
+          },
+          "credit_amount": {
+            "description": "Credit Amount",
+            "type": "string"
+          },
+          "debit_amount": {
+            "description": "Debit Amount",
+            "type": "string"
+          },
+          "description": {
+            "description": "Description",
+            "type": "string"
+          },
+          "dimensions": {
+            "description": "Dimensions",
+            "type": "object"
+          },
+          "exchange_rate": {
+            "description": "Exchange Rate",
+            "type": "string"
+          },
+          "exchange_rate_date": {
+            "description": "Exchange Rate Date",
+            "format": "date",
+            "type": "string"
+          },
+          "exchange_rate_metadata": {
+            "description": "Exchange Rate Metadata",
+            "type": "object"
+          },
+          "exchange_rate_source": {
+            "description": "Exchange Rate Source",
+            "type": "string"
+          },
+          "functional_credit_amount": {
+            "description": "Functional Credit Amount",
+            "type": "string"
+          },
+          "functional_currency": {
+            "description": "Functional Currency",
+            "type": "string"
+          },
+          "functional_debit_amount": {
+            "description": "Functional Debit Amount",
+            "type": "string"
+          },
+          "line_number": {
+            "description": "One-based display order of the line within the document. Use for ordering and presentation, not stable identity.",
+            "type": "integer"
+          },
+          "line_ref": {
+            "description": "Provider-native line reference. Use it to match the same source line across document versions and related documents.",
+            "type": "string"
+          },
+          "location_id": {
+            "description": "Identifier for the related location record.",
+            "type": "string"
+          },
+          "metadata": {
+            "description": "Metadata",
+            "type": "object"
+          },
+          "transaction_credit_amount": {
+            "description": "Transaction Credit Amount",
+            "type": "string"
+          },
+          "transaction_currency": {
+            "description": "Transaction Currency",
+            "type": "string"
+          },
+          "transaction_debit_amount": {
+            "description": "Transaction Debit Amount",
+            "type": "string"
+          },
+          "valuation_basis": {
+            "description": "Valuation Basis",
+            "enum": [
+              "current",
+              "historical",
+              "closing",
+              "functional_residual"
+            ],
+            "type": "string"
+          }
+        },
+        "required": [
+          "account_id"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "memo": {
+      "description": "Memo",
+      "type": "string"
+    },
+    "metadata": {
+      "description": "Metadata",
+      "type": "object"
+    },
+    "posting_period": {
+      "description": "Posting Period",
+      "type": "string"
+    },
+    "primary_transaction_currency": {
+      "description": "Primary Transaction Currency",
+      "type": "string"
+    },
+    "rate_date": {
+      "description": "Rate Date",
+      "format": "date",
+      "type": "string"
+    },
+    "rate_provenance": {
+      "description": "Rate Provenance",
+      "type": "object"
+    },
+    "reverses_entry_id": {
+      "description": "Identifier for the related reverses entry record.",
+      "type": "string"
+    },
+    "source_id": {
+      "description": "Stable external record ID from the source system. Backfill uses this with source_system and, when present, connection_id for idempotent imports and upserts.",
+      "type": "string"
+    },
+    "source_system": {
+      "description": "Connector or provider that supplied the record, such as stripe, shopify, qbo, csv_upload, or manual.",
+      "type": "string"
+    },
+    "status": {
+      "description": "Status",
+      "enum": [
+        "draft",
+        "posted",
+        "pending_reversal",
+        "reversed",
+        "superseded",
+        "deleted"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "source_id",
+    "source_system",
+    "entry_date",
+    "status",
+    "lines"
+  ],
+  "title": "Journal Entry",
+  "type": "object"
+}

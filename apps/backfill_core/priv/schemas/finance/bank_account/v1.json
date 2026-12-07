@@ -1,0 +1,85 @@
+{
+  "$id": "urn:backfill:schema:bank_account:v1",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "account_type": {
+      "description": "Type",
+      "enum": [
+        "checking",
+        "savings",
+        "credit_card",
+        "money_market",
+        "other"
+      ],
+      "type": "string"
+    },
+    "available_balance": {
+      "description": "Available Balance",
+      "type": "string"
+    },
+    "balance_as_of": {
+      "description": "Balance As Of",
+      "format": "date-time",
+      "type": "string"
+    },
+    "bank_account_id": {
+      "description": "Provider-native ID for this resource. Backfill stores this as source_id on the canonical record.",
+      "type": "string"
+    },
+    "currency": {
+      "description": "Currency",
+      "type": "string"
+    },
+    "current_balance": {
+      "description": "Balance",
+      "type": "string"
+    },
+    "gl_account_code": {
+      "description": "GL Account Code",
+      "type": "string"
+    },
+    "gl_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "institution_name": {
+      "description": "Institution",
+      "type": "string"
+    },
+    "last_import_at": {
+      "description": "Last Import",
+      "format": "date-time",
+      "type": "string"
+    },
+    "last_transaction_date": {
+      "description": "Last Transaction Date",
+      "format": "date",
+      "type": "string"
+    },
+    "mask": {
+      "description": "Mask",
+      "type": "string"
+    },
+    "metadata": {
+      "type": "object"
+    },
+    "name": {
+      "description": "Name",
+      "type": "string"
+    },
+    "status": {
+      "description": "Status",
+      "enum": [
+        "active",
+        "inactive",
+        "closed"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "name"
+  ],
+  "title": "Bank Account",
+  "type": "object"
+}

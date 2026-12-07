@@ -1,0 +1,292 @@
+<%!-- Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only --%>
+
+<ListPageLayout.assistant_context type="invoice" id={@selected_id} />
+<Layouts.app {assigns}>
+  <ListPageLayout.list_page_layout
+    title="Invoices"
+    total_count={@total_count}
+    selected_count={MapSet.size(@selected_ids)}
+    actions={InvoiceListConfig.bulk_actions()}
+    show_detail={@selected_invoice != nil}
+    page={@page}
+    total_pages={@total_pages}
+    per_page={@per_page}
+    record_name="invoices"
+  >
+    <:primary_action>
+      <ListPageLayout.new_record_link patch={~p"/invoices/new"} label="New Invoice" />
+    </:primary_action>
+    <:secondary_action>
+      <button
+        type="button"
+        phx-click={JS.dispatch("phx:trigger-upload", detail: %{document_type_hint: "invoice"})}
+        class="btn btn-ghost btn-sm gap-2"
+      >
+        <.icon name="hero-document-magnifying-glass" class="size-4" />
+        <span class="hidden sm:inline">Scan</span>
+      </button>
+    </:secondary_action>
+
+    <:toolbar>
+      <ListPageLayout.list_toolbar
+        config={InvoiceListConfig}
+        scope={:invoices}
+        columns={InvoiceListConfig.columns()}
+        visible_columns={@visible_columns}
+        group_by={@group_by}
+        sort_field={@sort_field}
+        sort_dir={@sort_dir}
+        saved_views={@saved_views}
+        selected_view_id={@selected_view_id}
+        show_save_modal={@show_save_modal}
+      />
+    </:toolbar>
+
+    <:filters>
+      <TableFilters.party_table_filters
+        filters={@filters}
+        filter_config={InvoiceListConfig.filter_config()}
+        party="customer"
+        value={@customer_filter}
+        options={@filter_customers}
+      />
+    </:filters>
+
+    <:table>
+      <div class={["flex-1 flex flex-col min-h-0", @import_job_id && "pt-3 px-3"]}>
+        <ListPageLayout.import_job_filter_banner :if={@import_job_id} path="/invoices" />
+        <DataTable.data_table
+          id="invoices-table"
+          records={if @group_by, do: @grouped_invoices || %{}, else: @invoices}
+          columns={ListViewConfig.get_visible_columns(InvoiceListConfig, @visible_columns)}
+          selected_ids={@selected_ids}
+          selected_id={@selected_id}
+          sort_field={@sort_field}
+          sort_dir={@sort_dir}
+          group_by={@group_by}
+          collapsed_groups={@collapsed_groups}
+          show_detail={@selected_invoice != nil}
+          empty_icon="hero-document-currency-dollar"
+          empty_title="No invoices found"
+          empty_subtitle="Try adjusting your filters or create a new invoice"
+        >
+          <:row :let={invoice}>
+            <.invoice_cells
+              invoice={invoice}
+              invoice_row={Map.get(@invoice_rows, invoice.id, %{})}
+              visible_columns={@visible_columns}
+              customers={@customers}
+            />
+          </:row>
+          <:group_header :let={%{group_key: group_key}}>
+            <.group_label group_by={@group_by} group_key={group_key} />
+          </:group_header>
+        </DataTable.data_table>
+      </div>
+    </:table>
+
+    <:detail>
+      <%= if @selected_invoice do %>
+        <DetailPane.detail_pane
+          title={@selected_invoice.document_number || truncate_id(@selected_invoice.id)}
+          breadcrumbs={[{"Invoices", ~p"/invoices"}]}
+          expanded={@detail_expanded}
+          on_toggle_expand="toggle_detail_expand"
+        >
+          <:actions>
+            <button phx-click="download_pdf" class="btn btn-ghost btn-sm gap-1">
+              <.icon name="hero-arrow-down-tray" class="size-4" /> PDF
+            </button>
+          </:actions>
+
+          <div id="invoice-show" class="h-full" phx-hook="BinaryDownload">
+            <RecordPage.record_page
+              tenant={@tenant}
+              record={@selected_invoice}
+              resource_type={:invoice}
+              display_id={@selected_invoice.document_number || truncate_id(@selected_invoice.id)}
+              status={
+                if @selected_invoice.approval_status == :approved,
+                  do: @selected_invoice.payment_status || :unpaid,
+                  else: @selected_invoice.approval_status
+              }
+              source={@selected_invoice.source_system}
+              active_tab={@active_tab}
+              actor={@actor}
+              journal_entries={@journal_entries}
+              related_documents={@related_documents}
+              activity_timeline={@activity_timeline}
+            >
+              <:header_subtitle>
+                <%= if @selected_invoice.source_id && @selected_invoice.source_system != "manual" do %>
+                  Source: {@selected_invoice.source_id}
+                <% end %>
+              </:header_subtitle>
+
+              <:core_actions>
+                <.link
+                  patch={~p"/invoices/#{@selected_invoice.id}/edit"}
+                  class="btn btn-ghost btn-sm gap-1"
+                >
+                  <.icon name="hero-pencil-square" class="size-4" /> Edit
+                </.link>
+                <%= if @selected_invoice.approval_status == :draft do %>
+                  <button
+                    type="button"
+                    phx-click="submit_invoice"
+                    phx-value-id={@selected_invoice.id}
+                    class="btn btn-primary btn-sm"
+                  >
+                    <span class="hero-paper-airplane size-4" />
+                    {if Backfill.ApprovalSettings.requires_approval?(@tenant, "finance.invoice"),
+                      do: "Submit Invoice",
+                      else: "Post Invoice"}
+                  </button>
+                <% end %>
+                <%= if @selected_invoice.approval_status == :pending_approval do %>
+                  <button
+                    type="button"
+                    phx-click="reject_invoice"
+                    phx-value-id={@selected_invoice.id}
+                    class="btn btn-outline btn-error btn-sm"
+                  >
+                    Reject
+                  </button>
+                  <button
+                    type="button"
+                    phx-click="approve_invoice"
+                    phx-value-id={@selected_invoice.id}
+                    class="btn btn-success btn-sm"
+                  >
+                    Approve
+                  </button>
+                <% end %>
+                <%= if @selected_invoice.approval_status == :approved and @selected_invoice.payment_status in [:unpaid, :partially_paid, nil] do %>
+                  <.link
+                    navigate={
+                      ~p"/payments/new?#{%{invoice_id: @selected_invoice.id, return_to: ~p"/invoices/#{@selected_invoice.id}"}}"
+                    }
+                    class="btn btn-primary btn-sm"
+                  >
+                    <span class="hero-banknotes size-4" /> Record Payment
+                  </.link>
+                <% end %>
+                <div class="dropdown dropdown-end">
+                  <button type="button" tabindex="0" class="btn btn-ghost btn-sm btn-square">
+                    <.icon name="hero-ellipsis-horizontal" class="size-5" />
+                  </button>
+                  <ul
+                    tabindex="0"
+                    class="dropdown-content menu p-2 shadow-lg bg-base-100 rounded-box w-48 z-30 border border-neutral"
+                  >
+                    <li :if={
+                      @selected_invoice.approval_status == :approved and
+                        NavVisibility.visible?(@tenant.nav_visibility, "credit_memos")
+                    }>
+                      <.link
+                        navigate={~p"/credit-memos/new?from_invoice=#{@selected_invoice.id}"}
+                        class="no-underline text-base-content"
+                      >
+                        <span class="hero-receipt-refund size-4" /> Issue Credit
+                      </.link>
+                    </li>
+                    <li>
+                      <.link
+                        navigate={~p"/invoices/new?duplicate_from=#{@selected_invoice.id}"}
+                        class="no-underline text-base-content"
+                      >
+                        <span class="hero-document-duplicate size-4" /> Duplicate
+                      </.link>
+                    </li>
+                    <li :if={
+                      @selected_invoice.approval_status not in [:void] and
+                        @selected_invoice.payment_status not in [:paid, :partially_paid] and
+                        not Decimal.positive?(@selected_invoice.amount_paid || Decimal.new(0))
+                    }>
+                      <button
+                        type="button"
+                        phx-click="void_invoice"
+                        phx-value-id={@selected_invoice.id}
+                        data-confirm="Void this invoice? This cannot be undone."
+                        class="text-warning"
+                      >
+                        <span class="hero-no-symbol size-4" /> Void
+                      </button>
+                    </li>
+                    <li :if={@selected_invoice.approval_status != :void and @selected_invoice.payment_status not in [:paid, :partially_paid] and not Decimal.positive?(@selected_invoice.amount_paid || Decimal.new(0))}>
+                      <button
+                        type="button"
+                        phx-click="delete_invoice"
+                        phx-value-id={@selected_invoice.id}
+                        data-confirm="This will void the invoice. Continue?"
+                        class="text-error"
+                      >
+                        <span class="hero-trash size-4" /> Delete
+                      </button>
+                    </li>
+                  </ul>
+                </div>
+              </:core_actions>
+
+              <:overview_content>
+                <.overview_tab
+                  invoice={@selected_invoice}
+                  customer={@invoice_customer}
+                  due_date={@invoice_due_date}
+                  terms={@invoice_terms}
+                  invoice_detail_calculation={@invoice_detail_calculation}
+                  line_items={@invoice_line_items}
+                  items_map={@invoice_items_map}
+                  dimensions={@invoice_dimensions}
+                />
+              </:overview_content>
+
+              <:right_rail_core>
+                <TransactionTotalsPanel.transaction_totals_panel
+                  id="invoice-detail-totals-panel"
+                  title="Totals"
+                  variant={:details}
+                  calculation={@invoice_detail_calculation}
+                  currency={@selected_invoice.currency}
+                  line_items={@invoice_line_items}
+                  fallback_totals={DocumentTotalsSource.rollup_totals(@selected_invoice)}
+                />
+                <.invoice_summary_panel invoice={@selected_invoice} />
+                <%= if @selected_invoice.attachment_storage_path do %>
+                  <div class="bg-base-200/50 rounded-lg border border-neutral overflow-hidden">
+                    <div class="px-4 py-3 border-b border-neutral bg-base-200/50">
+                      <h3 class="text-sm font-medium text-base-content">Attachment</h3>
+                    </div>
+                    <div class="p-4 flex items-center gap-3">
+                      <span class="hero-document size-5 text-base-content/60" />
+                      <span class="text-sm flex-1 truncate">
+                        {@selected_invoice.attachment_filename || "Attachment"}
+                      </span>
+                      <button
+                        type="button"
+                        phx-click="download_attachment"
+                        class="text-primary hover:text-primary/80 text-sm font-medium"
+                      >
+                        Download
+                      </button>
+                    </div>
+                  </div>
+                <% end %>
+              </:right_rail_core>
+            </RecordPage.record_page>
+          </div>
+        </DetailPane.detail_pane>
+      <% end %>
+    </:detail>
+  </ListPageLayout.list_page_layout>
+
+  <%= if @show_bulk_modal do %>
+    <BulkActionModal.bulk_action_modal
+      action={@pending_bulk_action}
+      selected_records={@selected_records_for_modal}
+      on_confirm="confirm_bulk_action"
+      on_cancel="cancel_bulk_action"
+      record_display_fn={&invoice_display/1}
+    />
+  <% end %>
+</Layouts.app>

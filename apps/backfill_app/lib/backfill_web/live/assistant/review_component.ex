@@ -1,0 +1,228 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule BackfillWeb.Assistant.ReviewComponent do
+  @moduledoc "Shared draft editor and approval controls for review surfaces."
+  use BackfillWeb, :live_component
+  alias Backfill.Assistant
+  alias Backfill.Assistant.Commands
+  alias Backfill.Domains.Assistant, as: Store
+  alias Backfill.Domains.Ledger
+  alias BackfillWeb.AssistantCards
+  alias BackfillWeb.Helpers.DimensionLoader
+
+  @impl true
+  def update(%{selection: {event, %{id: value, transaction_id: index}}}, socket) do
+    lines =
+      List.update_at(
+        socket.assigns.form.params["lines"],
+        String.to_integer(index),
+        &update_line_selection(&1, event, value)
+      )
+
+    {:ok,
+     assign(
+       socket,
+       :form,
+       to_form(Map.put(socket.assigns.form.params, "lines", lines), as: :entry)
+     )}
+  end
+
+  def update(assigns, socket) do
+    socket =
+      socket
+      |> assign(assigns)
+      |> assign_new(:inline_footer, fn -> true end)
+      |> assign_new(:classes, fn -> [] end)
+      |> assign_new(:locations, fn -> [] end)
+      |> assign_new(:proposal, fn -> nil end)
+      |> assign_new(:accounts, fn -> [] end)
+      |> assign_new(:error, fn -> nil end)
+      |> assign_new(:form, fn -> to_form(%{}, as: :entry) end)
+
+    if connected?(socket) and is_nil(socket.assigns.proposal) do
+      with {:ok, proposal} <-
+             Store.get_proposal(assigns.proposal_id, Assistant.opts(assigns.actor)),
+           {:ok, accounts} <- Ledger.list_canonical_accounts(Assistant.opts(assigns.actor)) do
+        {classes, locations} =
+          DimensionLoader.load_classes_and_locations(assigns.actor.tenant,
+            actor: assigns.actor
+          )
+
+        {:ok,
+         socket
+         |> assign(:classes, classes)
+         |> assign(:locations, locations)
+         |> assign(:proposal, proposal)
+         |> assign(:accounts, accounts)
+         |> assign(:form, to_form(proposal.payload, as: :entry))}
+      else
+        _ -> {:ok, assign(socket, :error, "Draft unavailable.")}
+      end
+    else
+      {:ok, socket}
+    end
+  end
+
+  @impl true
+  def render(assigns) do
+    ~H"""
+    <div id={@id} class="min-w-0">
+      <p :if={@error} role="alert" class="px-6 py-4 text-sm text-error">{@error}</p>
+      <%= if @proposal do %>
+        <%= if @proposal.kind == :journal_entry and @proposal.status == :draft do %>
+          <BackfillWeb.LedgerExplorerLive.Views.entry_inline_form
+            panel_mode={:edit} form_id="journal-draft-editor" event_target={@myself}
+            select_recipient={{__MODULE__, @id}} recover_event="validate_form"
+            tenant={%{@actor.tenant | functional_currency: @proposal.payload["currency"]}}
+            form_data={Map.put_new(@form.params, "post_mode", "draft")}
+            form_lines={Enum.map(@form.params["lines"], &Map.put(&1, "memo", &1["description"] || ""))}
+            form_errors={%{}} accounts={@accounts} classes={@classes} locations={@locations}
+            books_closed_through={@actor.tenant.books_closed_through} />
+          <div :if={@inline_footer} class="border-t border-neutral bg-base-100 px-4 py-3">
+            <BackfillWeb.Components.ListPage.DetailPaneFooter.detail_pane_footer
+              form_id="journal-draft-editor" cancel_path="/inbox" save_label="Save Draft" save_close_label="Post Entry" />
+          </div>
+        <% else %>
+          <div class="px-6 py-4">
+            <AssistantCards.card proposal={@proposal} accounts={Map.new(@accounts, &{&1.id, &1.name})} target={@myself} show_links={false} />
+          </div>
+        <% end %>
+        <section :if={(@proposal.evidence["attachments"] || []) != []} class="mx-6 mb-4 bg-base-200/30 rounded-lg border border-neutral p-4 space-y-3">
+          <h2 class="text-sm font-medium text-base-content">Source files</h2>
+          <.link :for={attachment <- @proposal.evidence["attachments"] || []}
+            href={"/assistant/evidence/#{@proposal.id}/#{attachment["id"]}"} class="flex items-center gap-2 text-sm text-primary hover:underline">
+            <.icon name="hero-paper-clip" class="size-4" />{attachment["filename"]}
+          </.link>
+        </section>
+      <% else %>
+        <p :if={!@error} role="status" class="px-6 py-4 text-sm text-base-content/60">Loading draft…</p>
+      <% end %>
+    </div>
+    """
+  end
+
+  @impl true
+  def handle_event("validate_form", params, socket),
+    do:
+      {:noreply, assign(socket, :form, to_form(journal_form_payload(params, socket), as: :entry))}
+
+  def handle_event("add_line", _, socket) do
+    params =
+      Map.update!(
+        socket.assigns.form.params,
+        "lines",
+        &(&1 ++
+            [%{"line_ref" => Ecto.UUID.generate(), "debit_amount" => "0", "credit_amount" => "0"}])
+      )
+
+    {:noreply, assign(socket, :form, to_form(params, as: :entry))}
+  end
+
+  def handle_event("remove_line", %{"index" => index}, socket) do
+    params = socket.assigns.form.params
+
+    case Integer.parse(index) do
+      {index, ""} when index >= 0 ->
+        lines = params["lines"]
+
+        params =
+          if length(lines) > 1,
+            do: Map.put(params, "lines", List.delete_at(lines, index)),
+            else: params
+
+        {:noreply, assign(socket, :form, to_form(params, as: :entry))}
+
+      _ ->
+        {:noreply, socket}
+    end
+  end
+
+  def handle_event("save_entry", params, socket) do
+    proposal = socket.assigns.proposal
+    payload = journal_form_payload(params, socket)
+    post? = params["save_action"] == "save_and_close" or payload["post_mode"] == "post"
+
+    case Commands.revise_journal(
+           socket.assigns.actor,
+           proposal.id,
+           proposal.digest,
+           Map.delete(payload, "post_mode")
+         ) do
+      {:ok, saved} ->
+        socket =
+          socket |> assign(:proposal, saved) |> assign(:form, to_form(saved.payload, as: :entry))
+
+        if post? do
+          handle_event("approve_proposal", %{"id" => saved.id, "digest" => saved.digest}, socket)
+        else
+          send(self(), {:assistant_proposal_updated, saved})
+          {:noreply, notify_flash(socket, :info, "Draft updated")}
+        end
+
+      {:error, reason} ->
+        {:noreply, notify_flash(socket, :error, Assistant.error_message(reason))}
+    end
+  end
+
+  def handle_event("approve_proposal", %{"id" => id, "digest" => digest}, socket) do
+    case Commands.approve(socket.assigns.actor, id, digest) do
+      {:ok, proposal} ->
+        send(self(), {:assistant_proposal_updated, proposal})
+        {:noreply, socket |> assign(:proposal, proposal) |> notify_flash(:info, "Entry posted")}
+
+      {:error, reason} ->
+        {:noreply, notify_flash(socket, :error, Assistant.error_message(reason))}
+    end
+  end
+
+  defp notify_flash(socket, kind, message) do
+    send(self(), {:put_flash, kind, message})
+    socket
+  end
+
+  defp update_line_selection(line, "line_account_selected", value),
+    do: Map.put(line, "account_id", value)
+
+  defp update_line_selection(line, event, value) do
+    key = if event == "line_class_selected", do: "class", else: "location"
+    dimensions = line["dimensions"] || %{}
+
+    dimensions =
+      if value == "", do: Map.delete(dimensions, key), else: Map.put(dimensions, key, value)
+
+    Map.put(line, "dimensions", dimensions)
+  end
+
+  defp merge_line_dimensions(existing, line) do
+    Enum.reduce(
+      [{"dimension_class", "class"}, {"dimension_location", "location"}],
+      existing["dimensions"] || %{},
+      fn {field, key}, dimensions ->
+        case Map.fetch(line, field) do
+          {:ok, ""} -> Map.delete(dimensions, key)
+          {:ok, value} -> Map.put(dimensions, key, value)
+          :error -> dimensions
+        end
+      end
+    )
+  end
+
+  defp journal_form_payload(params, socket) do
+    lines =
+      (params["lines"] || %{})
+      |> Enum.sort_by(fn {index, _} -> String.to_integer(index) end)
+      |> Enum.map(fn {index, line} ->
+        existing = Enum.at(socket.assigns.form.params["lines"], String.to_integer(index), %{})
+
+        existing
+        |> Map.merge(Map.take(line, ["line_ref", "account_id", "debit_amount", "credit_amount"]))
+        |> Map.put("description", line["memo"] || "")
+        |> Map.put("dimensions", merge_line_dimensions(existing, line))
+      end)
+
+    socket.assigns.form.params
+    |> Map.merge(params["entry"] || %{})
+    |> Map.put("lines", lines)
+    |> Map.put("status", "draft")
+  end
+end

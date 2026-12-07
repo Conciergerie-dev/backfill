@@ -1,0 +1,44 @@
+schema_version: 1
+id: tenant_isolation_pair
+description: Primary half of a colliding-source tenant isolation proof
+clock: 2026-06-30T12:00:00Z
+tags:
+  - security.rls
+  - accounting.core
+tenant:
+  name: Scenario Isolation Company
+  country: US
+  functional_currency: USD
+  currency_capability: single_currency
+  posting_mode: auto_post
+chart_of_accounts:
+  template: services
+steps:
+  - use: connection.create
+    as: primary_connection
+    input:
+      connector: test
+      connection_id: collision-source
+      label: Isolation source
+      enabled: true
+      config: {}
+  - use: invoice.issue
+    as: collision_invoice
+    input:
+      invoice_id: collision-document
+      connection_id: ${primary_connection.id}
+      currency: USD
+      total_amount: "10.00"
+      issued_at: 2026-06-15T12:00:00Z
+      lines:
+        - amount: "10.00"
+          description: Tenant-isolated service
+  - use: jobs.drain
+    input:
+      queue: policy_dispatch
+assertions:
+  - ledger.balanced
+  - ledger.no_silent_posting_gaps
+  - tenancy.rls_enforced
+  - operations.no_unexpected_quarantine
+  - operations.no_failed_jobs

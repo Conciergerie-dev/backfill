@@ -1,0 +1,119 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule Backfill.Testing.Audit.Reports do
+  @moduledoc false
+
+  import Ecto.Query
+
+  alias Backfill.Ledger.Reports.{ApAging, ArAging, BalanceSheet, CashFlowStatement}
+  alias Backfill.Ledger.Reports.{IncomeStatement, TrialBalance}
+  alias Backfill.Repo
+  alias Backfill.Resources.Finance.{Account, JournalEntry, JournalEntryLine}
+  alias Backfill.Testing.Check
+
+  @gl_statuses [:posted, :pending_reversal, :reversed]
+
+  @spec ar_reconciles(String.t(), Date.t()) :: map()
+  def ar_reconciles(tenant_id, as_of) do
+    report = ArAging.generate(tenant_id, as_of)
+    control = control_balance(tenant_id, "ar", as_of, :debit)
+    report_total = report.functional_total_outstanding
+    passed? = report.functional_totals_complete? and Decimal.equal?(control, report_total)
+
+    Check.result("subledger.ar_reconciles", passed?,
+      expected: %{ar_control: control},
+      actual: %{
+        aging_total: report_total,
+        functional_totals_complete: report.functional_totals_complete?
+      },
+      message:
+        if(passed?,
+          do: "AR aging reconciles to the account_id-backed AR control account",
+          else: "AR aging does not reconcile to the AR control account"
+        )
+    )
+  end
+
+  @spec ap_reconciles(String.t(), Date.t()) :: map()
+  def ap_reconciles(tenant_id, as_of) do
+    report = ApAging.generate(tenant_id, as_of)
+    control = control_balance(tenant_id, "ap", as_of, :credit)
+    report_total = report.functional_total_outstanding
+    passed? = report.functional_totals_complete? and Decimal.equal?(control, report_total)
+
+    Check.result("subledger.ap_reconciles", passed?,
+      expected: %{ap_control: control},
+      actual: %{
+        aging_total: report_total,
+        functional_totals_complete: report.functional_totals_complete?
+      },
+      message:
+        if(passed?,
+          do: "AP aging reconciles to the account_id-backed AP control account",
+          else: "AP aging does not reconcile to the AP control account"
+        )
+    )
+  end
+
+  @spec financial_statements_reconcile(String.t(), Date.t()) :: map()
+  def financial_statements_reconcile(tenant_id, as_of) do
+    start_date = Date.new!(as_of.year, 1, 1)
+    trial_balance = TrialBalance.generate(tenant_id, as_of, assert_balanced?: false)
+    balance_sheet = BalanceSheet.generate(tenant_id, as_of, assert_balanced?: false)
+    income_statement = IncomeStatement.generate(tenant_id, start_date, as_of)
+
+    cash_flow =
+      CashFlowStatement.generate(tenant_id, start_date, as_of, assert_reconciled?: false)
+
+    passed? =
+      trial_balance.balanced? and balance_sheet.balanced? and cash_flow.reconciled? and
+        Decimal.equal?(balance_sheet.net_income, income_statement.net_income)
+
+    Check.result("reports.financial_statements_reconcile", passed?,
+      expected: %{
+        trial_balance_balanced: true,
+        balance_sheet_balanced: true,
+        cash_flow_reconciled: true,
+        income_matches_equity: true
+      },
+      actual: %{
+        trial_balance_balanced: trial_balance.balanced?,
+        balance_sheet_balanced: balance_sheet.balanced?,
+        cash_flow_reconciled: cash_flow.reconciled?,
+        trial_balance_debits: trial_balance.totals.debits,
+        trial_balance_credits: trial_balance.totals.credits,
+        income_statement_net_income: income_statement.net_income,
+        balance_sheet_net_income: balance_sheet.net_income,
+        cash_flow_difference: cash_flow.reconciliation_difference
+      },
+      message:
+        if(passed?,
+          do: "trial balance, balance sheet, income statement, and cash flow reconcile",
+          else: "one or more financial statements do not reconcile"
+        )
+    )
+  end
+
+  defp control_balance(tenant_id, slot, as_of, normal_side) do
+    %{debits: debits, credits: credits} =
+      Repo.one(
+        from(account in Account,
+          join: line in JournalEntryLine,
+          on: line.account_id == account.id and line.tenant_id == ^tenant_id,
+          join: entry in JournalEntry,
+          on: entry.id == line.journal_entry_id and entry.tenant_id == ^tenant_id,
+          where: account.tenant_id == ^tenant_id and account.slot == ^slot,
+          where: entry.status in ^@gl_statuses and entry.entry_date <= ^as_of,
+          select: %{
+            debits: fragment("COALESCE(SUM(?), 0)", line.functional_debit_amount),
+            credits: fragment("COALESCE(SUM(?), 0)", line.functional_credit_amount)
+          }
+        )
+      ) || %{debits: Decimal.new(0), credits: Decimal.new(0)}
+
+    case normal_side do
+      :debit -> Decimal.sub(debits, credits)
+      :credit -> Decimal.sub(credits, debits)
+    end
+  end
+end

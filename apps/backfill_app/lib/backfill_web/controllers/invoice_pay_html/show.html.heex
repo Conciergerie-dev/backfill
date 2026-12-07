@@ -1,0 +1,144 @@
+<%!-- Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only --%>
+
+<div class="max-w-2xl mx-auto">
+  <div class="bg-white rounded-2xl shadow-sm border border-gray-200 overflow-hidden">
+    <%!-- Header --%>
+    <div class="px-8 pt-8 pb-6 border-b border-gray-100">
+      <div class="flex items-start justify-between">
+        <div>
+          <h1 class="text-xl font-semibold text-gray-900">
+            <%= if @tenant && @tenant.name do %>
+              {@tenant.name}
+            <% else %>
+              Invoice
+            <% end %>
+          </h1>
+          <p class="mt-1 text-sm text-gray-500">
+            Invoice <%= if @invoice.document_number do %>
+              #{@invoice.document_number}
+            <% end %>
+          </p>
+        </div>
+        <div class="text-right">
+          <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium bg-amber-50 text-amber-700 ring-1 ring-amber-600/20">
+            Unpaid
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <%!-- Dates --%>
+    <div class="px-8 py-5 bg-gray-50/50 border-b border-gray-100">
+      <div class="grid grid-cols-2 gap-6 text-sm">
+        <div>
+          <dt class="text-gray-500">Invoice Date</dt>
+          <dd class="mt-1 font-medium text-gray-900">{format_date(@invoice.document_date)}</dd>
+        </div>
+        <div>
+          <dt class="text-gray-500">Due Date</dt>
+          <dd class="mt-1 font-medium text-gray-900">{format_date(@invoice.effective_date)}</dd>
+        </div>
+      </div>
+    </div>
+
+    <%!-- Bill To --%>
+    <%= if @customer do %>
+      <div class="px-8 py-5 border-b border-gray-100">
+        <h3 class="text-xs font-medium uppercase tracking-wider text-gray-400 mb-2">Bill To</h3>
+        <p class="text-sm font-medium text-gray-900">{@customer.name}</p>
+        <%= if @customer.company_name do %>
+          <p class="text-sm text-gray-600">{@customer.company_name}</p>
+        <% end %>
+        <%= if @customer.email do %>
+          <p class="text-sm text-gray-500">{@customer.email}</p>
+        <% end %>
+      </div>
+    <% end %>
+
+    <%!-- Line Items --%>
+    <div class="px-8 py-5">
+      <%= if @lines != [] do %>
+        <table class="w-full text-sm">
+          <thead>
+            <tr class="border-b border-gray-200">
+              <th class="text-left pb-3 text-xs font-medium uppercase tracking-wider text-gray-400">Description</th>
+              <th class="text-right pb-3 text-xs font-medium uppercase tracking-wider text-gray-400">Qty</th>
+              <th class="text-right pb-3 text-xs font-medium uppercase tracking-wider text-gray-400">Amount</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-gray-100">
+            <%= for line <- @lines, line["line_type"] in ["line_item", nil] do %>
+              <tr>
+                <td class="py-3 text-gray-900">{line["description"] || "Item"}</td>
+                <td class="py-3 text-right text-gray-600">
+                  {line["quantity"] || "1"}
+                </td>
+                <td class="py-3 text-right font-medium text-gray-900">
+                  {format_currency(parse_line_amount(line["amount"]), @invoice.currency)}
+                </td>
+              </tr>
+            <% end %>
+          </tbody>
+        </table>
+      <% else %>
+        <div class="text-sm text-gray-500">
+          <p>{invoice_product_name(@invoice)}</p>
+        </div>
+      <% end %>
+    </div>
+
+    <%!-- Totals --%>
+    <div class="px-8 py-5 border-t border-gray-200 bg-gray-50/50">
+      <div class="space-y-2 text-sm">
+        <%= if @invoice.subtotal && @invoice.subtotal != @invoice.total_amount do %>
+          <div class="flex justify-between text-gray-600">
+            <span>Subtotal</span>
+            <span>{format_currency(@invoice.subtotal, @invoice.currency)}</span>
+          </div>
+        <% end %>
+        <%= if @invoice.tax_amount && Decimal.compare(@invoice.tax_amount, Decimal.new(0)) == :gt do %>
+          <div class="flex justify-between text-gray-600">
+            <span>Tax</span>
+            <span>{format_currency(@invoice.tax_amount, @invoice.currency)}</span>
+          </div>
+        <% end %>
+        <%= if @invoice.discount_amount && Decimal.compare(@invoice.discount_amount, Decimal.new(0)) == :gt do %>
+          <div class="flex justify-between text-gray-600">
+            <span>Discount</span>
+            <span>-{format_currency(@invoice.discount_amount, @invoice.currency)}</span>
+          </div>
+        <% end %>
+        <div class="flex justify-between pt-3 border-t border-gray-200">
+          <span class="text-base font-semibold text-gray-900">Total Due</span>
+          <div class="text-right">
+            <span class="text-base font-semibold text-gray-900">
+              {format_currency(@invoice.total_amount, @invoice.currency)}
+            </span>
+            <span class="text-xs text-gray-400 ml-1">{@invoice.currency || "Unknown currency"}</span>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <%!-- Pay Button --%>
+    <div class="px-8 py-6">
+      <form action={"/pay/#{@token}/checkout"} method="post">
+        <input type="hidden" name="_csrf_token" value={Plug.CSRFProtection.get_csrf_token()} />
+        <button
+          type="submit"
+          class="w-full py-3 px-4 bg-indigo-600 hover:bg-indigo-700 text-white font-medium rounded-lg transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2"
+        >
+          Pay {format_currency(@invoice.total_amount, @invoice.currency)}
+        </button>
+      </form>
+      <p class="mt-3 text-center text-xs text-gray-400">
+        Secure payment processed by Stripe
+      </p>
+    </div>
+  </div>
+
+  <%!-- Footer --%>
+  <div class="mt-8 text-center text-xs text-gray-400 pb-8">
+    Powered by Backfill
+  </div>
+</div>

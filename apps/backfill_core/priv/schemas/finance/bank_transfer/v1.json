@@ -1,0 +1,125 @@
+{
+  "$id": "urn:backfill:schema:bank_transfer:v1",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "amount": {
+      "description": "Amount",
+      "type": "string"
+    },
+    "approved_at": {
+      "description": "Approved At",
+      "format": "date-time",
+      "type": "string"
+    },
+    "approved_by": {
+      "description": "Approved By",
+      "type": "string"
+    },
+    "connection_id": {
+      "description": "Backfill tenant connection ID that scopes records to a specific external account, store, realm, or integration instance. It may participate in source identity without being required on every create payload.",
+      "type": "string"
+    },
+    "currency": {
+      "description": "Currency",
+      "type": "string"
+    },
+    "destination_amount": {
+      "description": "Destination Amount",
+      "type": "string"
+    },
+    "destination_currency": {
+      "description": "Destination Currency",
+      "type": "string"
+    },
+    "dimensions": {
+      "description": "Dimensions",
+      "type": "object"
+    },
+    "exchange_rate": {
+      "description": "Source-to-Destination Exchange Rate",
+      "type": "string"
+    },
+    "from_account_code": {
+      "description": "From Account Code",
+      "type": "string"
+    },
+    "from_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "id": {
+      "description": "Backfill canonical record ID assigned after persistence. This is distinct from the source-system ID.",
+      "type": "string"
+    },
+    "memo": {
+      "description": "Memo",
+      "type": "string"
+    },
+    "metadata": {
+      "description": "Metadata",
+      "type": "object"
+    },
+    "residual_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "residual_type": {
+      "description": "Residual Type",
+      "enum": [
+        "fx",
+        "fee"
+      ],
+      "type": "string"
+    },
+    "source_id": {
+      "description": "Stable external record ID from the source system. Backfill uses this with source_system and, when present, connection_id for idempotent imports and upserts.",
+      "type": "string"
+    },
+    "source_system": {
+      "description": "Connector or provider that supplied the record, such as stripe, shopify, qbo, csv_upload, or manual.",
+      "type": "string"
+    },
+    "status": {
+      "description": "Status",
+      "enum": [
+        "draft",
+        "approved",
+        "void"
+      ],
+      "type": "string"
+    },
+    "subsidiary_id": {
+      "description": "Business entity or subsidiary identifier for multi-entity accounting. Leave blank when the tenant does not use subsidiaries.",
+      "type": "string"
+    },
+    "to_account_code": {
+      "description": "To Account Code",
+      "type": "string"
+    },
+    "to_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "transfer_date": {
+      "description": "Transfer Date",
+      "format": "date",
+      "type": "string"
+    },
+    "transfer_number": {
+      "description": "Transfer Number",
+      "type": "string"
+    }
+  },
+  "required": [
+    "source_id",
+    "source_system",
+    "amount",
+    "currency",
+    "transfer_date",
+    "from_account_id",
+    "to_account_id",
+    "status"
+  ],
+  "title": "Bank Transfer",
+  "type": "object"
+}

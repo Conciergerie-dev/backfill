@@ -1,0 +1,67 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "urn:backfill:schema:topup:v1",
+  "title": "Balance Topup",
+  "description": "Adding funds to Stripe balance from external source",
+  "type": "object",
+  "required": ["source_id", "connection_id", "amount", "currency", "status"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "description": "Schema version for this document"
+    },
+    "id": {
+      "type": ["string", "null"],
+      "description": "Canonical prefixed ID (e.g., top_abc123...), generated if not provided"
+    },
+    "source_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Original ID from source system"
+    },
+    "source_system": { "type": "string" },
+    "connection_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Required connection ID for multi-instance support"
+    },
+    "amount": { "type": "string", "pattern": "^-?\\d+(\\.\\d+)?$" },
+    "currency": { "type": "string", "minLength": 3, "maxLength": 3 },
+    "status": {
+      "type": "string",
+      "enum": ["pending", "reversed", "succeeded", "failed", "canceled"],
+      "description": "Topup status"
+    },
+    "description": { "type": ["string", "null"] },
+    "statement_descriptor": { "type": ["string", "null"] },
+    "source_type": {
+      "type": ["string", "null"],
+      "description": "Source of funds: ach_credit_transfer, bank_account, etc."
+    },
+    "balance_transaction_id": { "type": ["string", "null"] },
+    "payout_id": { "type": ["string", "null"] },
+    "failure_code": { "type": ["string", "null"] },
+    "failure_message": { "type": ["string", "null"] },
+    "expected_availability_date": {
+      "type": ["string", "null"],
+      "format": "date-time"
+    },
+    "source_currency": {
+      "type": ["string", "null"],
+      "minLength": 3,
+      "maxLength": 3
+    },
+    "settlement_currency": {
+      "type": ["string", "null"],
+      "minLength": 3,
+      "maxLength": 3
+    },
+    "exchange_rate": {
+      "type": ["string", "null"],
+      "pattern": "^-?\\d+(\\.\\d+)?$"
+    },
+    "created_at": { "type": "string", "format": "date-time" },
+    "source_metadata": { "type": "object" },
+    "metadata": { "type": "object" }
+  }
+}

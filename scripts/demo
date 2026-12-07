@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+set -euo pipefail
+umask 077
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+revision=$(git -C "$root" rev-parse HEAD)
+state="$root/.backfill/demo"
+source_dir="$state/$revision"
+mkdir -p "$source_dir"
+
+# Use the selected commit's tracked files. Local provider credentials, uploads
+# and development configuration are excluded from the demo instance.
+git -C "$root" archive "$revision" | tar -x -C "$source_dir"
+cd "$source_dir"
+# Mix runs pnpm by name during asset setup. Keep the demo's package manager
+# local to its working directory when the shell supplies a different version.
+if [[ $(pnpm --version 2>/dev/null || true) != 10.34.9 ]]; then
+  mkdir -p "$state/tools"
+  if [[ ! -x "$state/tools/node_modules/.bin/pnpm" ]]; then
+    printf '%s\n' '{"private":true}' > "$state/tools/package.json"
+    (cd "$state/tools" && pnpm --ignore-workspace add --save-exact pnpm@10.34.9)
+  fi
+  export PATH="$state/tools/node_modules/.bin:$PATH"
+fi
+unset DATABASE_URL BACKFILL_APP_DATABASE_PASSWORD PHX_IP PRIMARY_TENANT_ID
+unset STORAGE_BACKEND LOCAL_STORAGE_PATH CSV_EXPORTS_PATH
+unset STRIPE_API_KEY STRIPE_PUBLISHABLE_KEY STRIPE_BILLING_WEBHOOK_SECRET STRIPE_PLATFORM_WEBHOOK_SECRET
+unset STRIPE_PAYMENT_COLLECTION_ENABLED STRIPE_PAYMENT_LINK_EXPIRY_DAYS ANTHROPIC_API_KEY SENTRY_DSN
+unset POSTMARK_API_KEY BACKFILL_MAIL_FROM SMTP_HOST SMTP_PORT SMTP_SECURITY SMTP_USERNAME SMTP_PASSWORD
+export MIX_ENV=dev DB_HOST=127.0.0.1 DB_PORT=55164 DB_NAME=backfill_demo PORT=4001
+export PHX_HOST=localhost
+project_id=$(printf '%s' "$root" | openssl dgst -sha256 | awk '{print substr($NF,1,12)}')
+compose=(docker compose --env-file /dev/null --project-name "backfill-demo-$project_id" -f docker-compose.yml)
+"${compose[@]}" up -d --wait postgres
+
+# Publish credentials atomically. Repeat runs keep the key used by this volume.
+for name in encryption-key owner-password; do
+  if [[ ! -s "$state/$name" ]]; then
+    tmp=$(mktemp "$state/$name.XXXXXX")
+    openssl rand -base64 32 > "$tmp"
+    ln "$tmp" "$state/$name" || test -s "$state/$name"
+    unlink "$tmp"
+  fi
+done
+export CREDENTIALS_KEY
+CREDENTIALS_KEY=$(cat "$state/encryption-key")
+export DB_USER=postgres DB_PASSWORD=postgres
+mix setup
+
+export DB_USER=backfill_app BACKFILL_OPERATOR_EMAIL=demo@example.invalid
+export BACKFILL_OPERATOR_COMPANY='Demo workspace'
+export BACKFILL_OPERATOR_PASSWORD_FILE="$state/owner-password"
+if [[ $("${compose[@]}" exec -T postgres psql -U postgres -d backfill_demo -Atc \
+  "SELECT count(*) FROM users WHERE email = 'demo@example.invalid'") == 0 ]]; then
+  mix backfill.owner bootstrap
+fi
+mix backfill.seed_demo --email "$BACKFILL_OPERATOR_EMAIL"
+
+printf 'Open http://localhost:4001 and select Wavelength Labs.\nSign in as %s with the password in %s.\n' \
+  "$BACKFILL_OPERATOR_EMAIL" "$BACKFILL_OPERATOR_PASSWORD_FILE"
+exec mix phx.server

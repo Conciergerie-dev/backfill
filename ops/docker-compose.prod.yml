@@ -1,0 +1,91 @@
+# Supported release recipe; source-mounted development uses ../docker-compose.yml.
+x-app-environment: &app-environment
+  DATABASE_URL: ecto://backfill_app:${BACKFILL_APP_DATABASE_PASSWORD:?Generate persistent secrets first}@db/backfill
+  # Plain TCP is limited to this unpublished private database network.
+  DATABASE_SSL: "false"
+  ALLOW_INSECURE_DATABASE_SSL: "true"
+  BACKFILL_PUBLIC_URL: ${BACKFILL_PUBLIC_URL:-http://localhost:4000}
+  SECRET_KEY_BASE: ${SECRET_KEY_BASE:?Generate persistent secrets first}
+  CREDENTIALS_KEY: ${CREDENTIALS_KEY:?Generate persistent secrets first}
+  BACKFILL_SESSION_SIGNING_SALT: ${BACKFILL_SESSION_SIGNING_SALT:?Generate persistent secrets first}
+  BACKFILL_SESSION_ENCRYPTION_SALT: ${BACKFILL_SESSION_ENCRYPTION_SALT:?Generate persistent secrets first}
+  STORAGE_BACKEND: local
+  LOCAL_STORAGE_PATH: /data/storage
+  CSV_EXPORTS_PATH: /data/exports
+  POOL_SIZE: "${POOL_SIZE:-10}"
+  ERL_FLAGS: "+S 2:2"
+  POSTMARK_API_KEY: ${POSTMARK_API_KEY:-}
+  SMTP_HOST: ${SMTP_HOST:-}
+  SMTP_USERNAME: ${SMTP_USERNAME:-}
+  SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+  SMTP_SECURITY: ${SMTP_SECURITY:-}
+  SMTP_PORT: ${SMTP_PORT:-}
+  BACKFILL_MAIL_FROM: ${BACKFILL_MAIL_FROM:-}
+  SENTRY_DSN: ${SENTRY_DSN:-}
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+  STRIPE_API_KEY: ${STRIPE_API_KEY:-}
+  STRIPE_PUBLISHABLE_KEY: ${STRIPE_PUBLISHABLE_KEY:-}
+  STRIPE_PLATFORM_WEBHOOK_SECRET: ${STRIPE_PLATFORM_WEBHOOK_SECRET:-}
+  STRIPE_BILLING_WEBHOOK_SECRET: ${STRIPE_BILLING_WEBHOOK_SECRET:-}
+  STRIPE_PAYMENT_COLLECTION_ENABLED: ${STRIPE_PAYMENT_COLLECTION_ENABLED:-false}
+
+services:
+  db:
+    image: postgres:18.7-bookworm
+    environment:
+      POSTGRES_DB: backfill
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Generate persistent secrets first}
+    volumes:
+      - database:/var/lib/postgresql
+    networks: [database]
+    healthcheck:
+      # TCP becomes available only after the image's database initialization finishes.
+      test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U postgres -d backfill"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  app:
+    image: ${BACKFILL_IMAGE:?Set a versioned image or immutable digest}
+    environment: *app-environment
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${BACKFILL_PORT:-4000}:4000"
+    volumes:
+      - files:/data
+    networks: [database, outbound]
+    healthcheck:
+      test: [CMD, curl, --fail, --silent, http://localhost:4000/ready]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    stop_grace_period: 60s
+    restart: unless-stopped
+
+  maintenance:
+    image: ${BACKFILL_IMAGE:?Set a versioned image or immutable digest}
+    profiles: [operations]
+    environment:
+      <<: *app-environment
+      DATABASE_URL: ecto://postgres:${POSTGRES_PASSWORD}@db/backfill
+      BACKFILL_APP_DATABASE_PASSWORD: ${BACKFILL_APP_DATABASE_PASSWORD}
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - files:/data
+    networks: [database]
+    command: [bin/backfill, eval, "Backfill.Release.migrate()"]
+
+networks:
+  database:
+    internal: true
+  outbound: {}
+
+volumes:
+  database: {}
+  files: {}

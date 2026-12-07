@@ -1,0 +1,23 @@
+{
+  "name": "backfill_admin_assets",
+  "private": true,
+  "dependencies": {
+    "@alpinejs/csp": "^3.17.5",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "recharts": "^2.15.4"
+  },
+  "devDependencies": {
+    "@axe-core/playwright": "^4.12.1",
+    "@playwright/test": "1.65.0",
+    "jsdom": "^25.0.1",
+    "vite": "~8.3.8",
+    "vitest": "^4.1.12"
+  },
+  "scripts": {
+    "e2e": "playwright test",
+    "e2e:update": "playwright test --update-snapshots",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  }
+}

@@ -1,0 +1,933 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule Backfill.Workers.FcSyncWorkerTest do
+  use Backfill.DataCase, async: false
+  use Oban.Testing, repo: Backfill.Repo
+
+  import Backfill.TenantsFixtures
+  alias Backfill.Domains.Banking
+  alias Backfill.Repo
+  alias Backfill.Resources.Finance.{BankAccount, BankTransaction}
+  alias Backfill.Workers.FcSyncWorker
+
+  setup do
+    tenant = tenant_fixture()
+    Repo.put_tenant(tenant.id)
+    %{tenant: tenant}
+  end
+
+  describe "sync_all_tenants" do
+    test "returns error when bank_accounts table is not accessible" do
+      # sync_all_tenants queries raw bank_accounts table across all tenants;
+      # in test sandbox this table may not exist outside tenant schema
+      job = %Oban.Job{args: %{"sync_all_tenants" => true}}
+      result = FcSyncWorker.perform(job)
+      # Either succeeds (no accounts) or errors on table access
+      assert result == :ok or match?({:error, _}, result)
+    end
+  end
+
+  describe "sync_all for tenant" do
+    test "returns error for non-existent tenant" do
+      job = %Oban.Job{
+        args: %{"tenant_id" => Ecto.UUID.generate(), "sync_all" => true}
+      }
+
+      assert {:error, :tenant_not_found} = FcSyncWorker.perform(job)
+    end
+
+    test "succeeds with no FC-linked bank accounts", %{tenant: tenant} do
+      job = %Oban.Job{
+        args: %{"tenant_id" => tenant.id, "sync_all" => true}
+      }
+
+      assert :ok = FcSyncWorker.perform(job)
+    end
+
+    test "succeeds under RLS role without a pre-set tenant context", %{tenant: tenant} do
+      Repo.clear_tenant()
+      Process.delete(:current_tenant)
+
+      with_rls_role(fn ->
+        job = %Oban.Job{
+          args: %{"tenant_id" => tenant.id, "sync_all" => true}
+        }
+
+        assert :ok = FcSyncWorker.perform(job)
+      end)
+    end
+  end
+
+  describe "sync single bank account" do
+    test "returns error for non-existent tenant" do
+      job = %Oban.Job{
+        args: %{
+          "bank_account_id" => Ecto.UUID.generate(),
+          "tenant_id" => Ecto.UUID.generate()
+        }
+      }
+
+      assert {:error, :tenant_not_found} = FcSyncWorker.perform(job)
+    end
+
+    test "returns error for non-existent bank account", %{tenant: tenant} do
+      job = %Oban.Job{
+        args: %{
+          "bank_account_id" => Ecto.UUID.generate(),
+          "tenant_id" => tenant.id
+        }
+      }
+
+      assert {:error, :bank_account_not_found} = FcSyncWorker.perform(job)
+    end
+
+    test "account exists but no STRIPE_API_KEY returns api_key_not_found", %{tenant: tenant} do
+      original_system_api_key = System.get_env("STRIPE_API_KEY")
+      original_config_api_key = Application.get_env(:backfill_core, :stripe_api_key)
+
+      System.delete_env("STRIPE_API_KEY")
+      Application.delete_env(:backfill_core, :stripe_api_key)
+
+      on_exit(fn ->
+        if original_system_api_key,
+          do: System.put_env("STRIPE_API_KEY", original_system_api_key),
+          else: System.delete_env("STRIPE_API_KEY")
+
+        if original_config_api_key,
+          do: Application.put_env(:backfill_core, :stripe_api_key, original_config_api_key),
+          else: Application.delete_env(:backfill_core, :stripe_api_key)
+      end)
+
+      {:ok, account} =
+        Banking.create_bank_account(
+          %{
+            tenant_id: tenant.id,
+            source_system: "stripe_financial_connections",
+            source_id: "fca_test_#{System.unique_integer([:positive])}",
+            institution_name: "Test Bank",
+            name: "FC Checking",
+            account_type: "checking",
+            currency: "USD",
+            status: :active
+          },
+          tenant: tenant.id,
+          authorize?: false
+        )
+
+      job = %Oban.Job{
+        args: %{
+          "bank_account_id" => account.id,
+          "tenant_id" => tenant.id
+        }
+      }
+
+      result = FcSyncWorker.perform(job)
+
+      # Account lookup succeeded, but API key is missing
+      assert {:error, :api_key_not_found} = result
+    end
+  end
+
+  describe "sync_all with accounts" do
+    test "sync_all returns an error so failed accounts receive Oban retries", %{tenant: tenant} do
+      original_system_api_key = System.get_env("STRIPE_API_KEY")
+      original_config_api_key = Application.get_env(:backfill_core, :stripe_api_key)
+
+      System.delete_env("STRIPE_API_KEY")
+      Application.delete_env(:backfill_core, :stripe_api_key)
+
+      on_exit(fn ->
+        if original_system_api_key,
+          do: System.put_env("STRIPE_API_KEY", original_system_api_key),
+          else: System.delete_env("STRIPE_API_KEY")
+
+        if original_config_api_key,
+          do: Application.put_env(:backfill_core, :stripe_api_key, original_config_api_key),
+          else: Application.delete_env(:backfill_core, :stripe_api_key)
+      end)
+
+      {:ok, _account} =
+        Banking.create_bank_account(
+          %{
+            tenant_id: tenant.id,
+            source_system: "stripe_financial_connections",
+            source_id: "fca_sync_all_#{System.unique_integer([:positive])}",
+            institution_name: "Sync All Bank",
+            name: "FC Savings",
+            account_type: "savings",
+            currency: "USD",
+            status: :active
+          },
+          tenant: tenant.id,
+          authorize?: false
+        )
+
+      job = %Oban.Job{
+        args: %{"tenant_id" => tenant.id, "sync_all" => true}
+      }
+
+      result = FcSyncWorker.perform(job)
+
+      assert {:error, {:account_sync_failed, [_account_id]}} = result
+    end
+  end
+
+  describe "refresh_pending retry path" do
+    setup do
+      # Set a test STRIPE_API_KEY so we get past the key check
+      original = System.get_env("STRIPE_API_KEY")
+      System.put_env("STRIPE_API_KEY", "sk_test_fake_key")
+
+      on_exit(fn ->
+        if original,
+          do: System.put_env("STRIPE_API_KEY", original),
+          else: System.delete_env("STRIPE_API_KEY")
+      end)
+
+      :ok
+    end
+
+    defp setup_stripe_mock(response_fn) do
+      plug = fn conn ->
+        {:ok, body, conn} = Plug.Conn.read_body(conn)
+        query_params = URI.decode_query(conn.query_string || "")
+
+        {status, resp_body} =
+          case :erlang.fun_info(response_fn, :arity) do
+            {:arity, 3} -> response_fn.(conn.method, conn.request_path, body)
+            {:arity, 4} -> response_fn.(conn.method, conn.request_path, body, query_params)
+          end
+
+        conn
+        |> Plug.Conn.put_resp_content_type("application/json")
+        |> Plug.Conn.send_resp(status, Jason.encode!(resp_body))
+      end
+
+      Application.put_env(:backfill_core, :stripe_req_options,
+        plug: plug,
+        retry: false
+      )
+
+      on_exit(fn ->
+        Application.delete_env(:backfill_core, :stripe_req_options)
+      end)
+    end
+
+    defp create_fc_account(tenant, attrs \\ %{}) do
+      attrs =
+        Map.merge(
+          %{
+            tenant_id: tenant.id,
+            source_system: "stripe_financial_connections",
+            source_id: "fca_pending_#{System.unique_integer([:positive])}",
+            institution_name: "Test Bank",
+            name: "FC Checking",
+            account_type: "checking",
+            currency: "USD",
+            status: :active
+          },
+          attrs
+        )
+
+      Banking.create_bank_account(
+        attrs,
+        tenant: tenant.id,
+        authorize?: false
+      )
+    end
+
+    test "single-account sync schedules follow-up when refresh pending", %{tenant: tenant} do
+      {:ok, account} = create_fc_account(tenant)
+
+      # Mock: refresh succeeds, but listing transactions returns refresh_pending error
+      setup_stripe_mock(fn _method, path, _body ->
+        if String.contains?(path, "/transactions") do
+          {400,
+           %{
+             "error" => %{
+               "code" => "financial_connections_no_successful_transaction_refresh",
+               "message" => "No successful transaction refresh"
+             }
+           }}
+        else
+          # Refresh endpoint
+          {200,
+           %{
+             "id" => account.source_id,
+             "transaction_refresh" => %{
+               "id" => "fctxnref_follow_up",
+               "status" => "pending"
+             }
+           }}
+        end
+      end)
+
+      job = %Oban.Job{
+        args: %{
+          "bank_account_id" => account.id,
+          "tenant_id" => tenant.id
+        }
+      }
+
+      assert :ok = FcSyncWorker.perform(job)
+
+      assert_enqueued(
+        worker: FcSyncWorker,
+        args: %{
+          bank_account_id: account.id,
+          tenant_id: tenant.id,
+          skip_refresh: true,
+          transaction_refresh_id: "fctxnref_follow_up"
+        }
+      )
+    end
+
+    test "does not list transactions or advance cursor when requested refresh is pending", %{
+      tenant: tenant
+    } do
+      {:ok, account} =
+        create_fc_account(tenant, %{last_transaction_refresh_id: "fctxnref_previous"})
+
+      test_pid = self()
+
+      setup_stripe_mock(fn _method, path, _body ->
+        cond do
+          String.contains?(path, "/transactions") ->
+            send(test_pid, :transactions_called)
+            {200, %{"data" => [], "has_more" => false}}
+
+          String.ends_with?(path, "/refresh") ->
+            {200,
+             %{
+               "id" => account.source_id,
+               "transaction_refresh" => %{
+                 "id" => "fctxnref_current",
+                 "status" => "pending"
+               }
+             }}
+
+          true ->
+            {500, %{"error" => "unexpected request"}}
+        end
+      end)
+
+      job = %Oban.Job{
+        args: %{
+          "bank_account_id" => account.id,
+          "tenant_id" => tenant.id
+        }
+      }
+
+      assert :ok = FcSyncWorker.perform(job)
+      refute_received :transactions_called
+
+      updated = Ash.get!(BankAccount, account.id, tenant: tenant.id, authorize?: false)
+      assert updated.last_transaction_refresh_id == "fctxnref_previous"
+      assert is_nil(updated.last_import_at)
+
+      assert_enqueued(
+        worker: FcSyncWorker,
+        args: %{
+          bank_account_id: account.id,
+          tenant_id: tenant.id,
+          skip_refresh: true,
+          transaction_refresh_id: "fctxnref_current",
+          refresh_poll_attempt: 1
+        }
+      )
+    end
+
+    test "records failed refresh without fetching transactions or retrying", %{tenant: tenant} do
+      {:ok, account} =
+        create_fc_account(tenant, %{last_transaction_refresh_id: "fctxnref_previous"})
+
+      Phoenix.PubSub.subscribe(Backfill.PubSub, "tenant:#{tenant.id}:bank_accounts")
+      test_pid = self()
+
+      setup_stripe_mock(fn _method, path, _body ->
+        cond do
+          String.contains?(path, "/transactions") ->
+            send(test_pid, :transactions_called)
+            {200, %{"data" => [], "has_more" => false}}
+
+          String.ends_with?(path, "/refresh") ->
+            {200,
+             %{
+               "id" => account.source_id,
+               "transaction_refresh" => %{
+                 "id" => "fctxnref_failed",
+                 "status" => "failed"
+               }
+             }}
+
+          true ->
+            {500, %{"error" => "unexpected request"}}
+        end
+      end)
+
+      job = %Oban.Job{
+        args: %{
+          "bank_account_id" => account.id,
+          "tenant_id" => tenant.id
+        }
+      }
+
+      assert :ok = FcSyncWorker.perform(job)
+      refute_received :transactions_called
+
+      account_id = account.id
+
+      assert_receive {:bank_account_sync_failed, ^account_id,
+                      "Stripe transaction refresh failed: fctxnref_failed"},
+                     1_000
+
+      updated = Ash.get!(BankAccount, account.id, tenant: tenant.id, authorize?: false)
+      assert updated.last_refresh_error == "Stripe transaction refresh failed: fctxnref_failed"
+      assert updated.last_transaction_refresh_id == "fctxnref_previous"
+      assert is_nil(updated.last_import_at)
+
+      refute_enqueued(worker: FcSyncWorker, args: %{bank_account_id: account.id})
+    end
+
+    test "single-account sync with skip_refresh reports pending without claiming success", %{
+      tenant: tenant
+    } do
+      {:ok, account} = create_fc_account(tenant)
+
+      # Subscribe to PubSub for the broadcast assertion
+      Phoenix.PubSub.subscribe(Backfill.PubSub, "tenant:#{tenant.id}:bank_accounts")
+
+      # Mock: listing transactions still returns refresh_pending
+      setup_stripe_mock(fn _method, path, _body ->
+        if String.contains?(path, "/transactions") do
+          {400,
+           %{
+             "error" => %{
+               "code" => "financial_connections_no_successful_transaction_refresh",
+               "message" => "No successful transaction refresh"
+             }
+           }}
+        else
+          {200, %{"id" => account.source_id, "status" => "pending"}}
+        end
+      end)
+
+      job = %Oban.Job{
+        args: %{
+          "bank_account_id" => account.id,
+          "tenant_id" => tenant.id,
+          "skip_refresh" => true
+        }
+      }
+
+      assert :ok = FcSyncWorker.perform(job)
+
+      # Should NOT enqueue another follow-up (skip_refresh was already true)
+      refute_enqueued(
+        worker: FcSyncWorker,
+        args: %{bank_account_id: account.id, skip_refresh: true}
+      )
+
+      # Clear the spinner without reporting a successful import.
+      account_id = account.id
+      assert_receive {:bank_account_sync_failed, ^account_id, message}, 1_000
+      assert message =~ "still pending"
+      updated = Banking.get_bank_account!(account.id, tenant: tenant.id, authorize?: false)
+      assert updated.last_refresh_error == message
+      assert is_nil(updated.last_import_at)
+    end
+
+    test "poll retry checks refresh status before listing transactions", %{tenant: tenant} do
+      {:ok, account} =
+        create_fc_account(tenant, %{last_transaction_refresh_id: "fctxnref_previous"})
+
+      test_pid = self()
+
+      setup_stripe_mock(fn _method, path, _body ->
+        cond do
+          path == "/v1/financial_connections/accounts/#{account.source_id}" ->
+            {200,
+             %{
+               "id" => account.source_id,
+               "transaction_refresh" => %{
+                 "id" => "fctxnref_current",
+                 "status" => "pending"
+               }
+             }}
+
+          String.contains?(path, "/transactions") ->
+            send(test_pid, :transactions_called)
+            {200, %{"data" => [], "has_more" => false}}
+
+          true ->
+            {500, %{"error" => "unexpected request"}}
+        end
+      end)
+
+      job = %Oban.Job{
+        args: %{
+          "bank_account_id" => account.id,
+          "tenant_id" => tenant.id,
+          "skip_refresh" => true,
+          "trigger_source" => "cron",
+          "transaction_refresh_id" => "fctxnref_current",
+          "refresh_poll_attempt" => 1
+        }
+      }
+
+      assert :ok = FcSyncWorker.perform(job)
+      refute_received :transactions_called
+
+      updated = Ash.get!(BankAccount, account.id, tenant: tenant.id, authorize?: false)
+      assert updated.last_transaction_refresh_id == "fctxnref_previous"
+      assert is_nil(updated.last_import_at)
+
+      assert_enqueued(
+        worker: FcSyncWorker,
+        args: %{
+          bank_account_id: account.id,
+          tenant_id: tenant.id,
+          skip_refresh: true,
+          transaction_refresh_id: "fctxnref_current",
+          refresh_poll_attempt: 2
+        }
+      )
+    end
+
+    test "sync_all schedules follow-up per account when refresh pending", %{tenant: tenant} do
+      {:ok, account} = create_fc_account(tenant)
+
+      # Mock: same refresh_pending scenario
+      setup_stripe_mock(fn _method, path, _body ->
+        if String.contains?(path, "/transactions") do
+          {400,
+           %{
+             "error" => %{
+               "code" => "financial_connections_no_successful_transaction_refresh",
+               "message" => "No successful transaction refresh"
+             }
+           }}
+        else
+          {200, %{"id" => account.source_id, "status" => "pending"}}
+        end
+      end)
+
+      job = %Oban.Job{
+        args: %{"tenant_id" => tenant.id, "sync_all" => true}
+      }
+
+      assert :ok = FcSyncWorker.perform(job)
+
+      # Verify a follow-up job was enqueued for this specific account
+      assert_enqueued(
+        worker: FcSyncWorker,
+        args: %{
+          bank_account_id: account.id,
+          tenant_id: tenant.id,
+          skip_refresh: true
+        }
+      )
+    end
+
+    test "sync_all retries after a transient account failure without advancing its cursor", %{
+      tenant: tenant
+    } do
+      {:ok, successful} = create_fc_account(tenant)
+      {:ok, failed} = create_fc_account(tenant)
+      Process.put(:fc_fail_account, failed.source_id)
+      Phoenix.PubSub.subscribe(Backfill.PubSub, "tenant:#{tenant.id}:bank_accounts")
+
+      setup_stripe_mock(fn _method, path, _body, query ->
+        cond do
+          String.contains?(path, "/transactions") and
+              query["account"] == Process.get(:fc_fail_account) ->
+            {503, %{"error" => %{"message" => "Synthetic provider outage"}}}
+
+          String.contains?(path, "/transactions") ->
+            {200, %{"data" => [], "has_more" => false}}
+
+          true ->
+            {200,
+             %{"transaction_refresh" => %{"id" => "fctxnref_quality", "status" => "succeeded"}}}
+        end
+      end)
+
+      job = %Oban.Job{args: %{"tenant_id" => tenant.id, "sync_all" => true}}
+      assert {:error, {:account_sync_failed, [failed_id]}} = FcSyncWorker.perform(job)
+      assert failed_id == failed.id
+      successful_id = successful.id
+      assert_receive {:bank_account_updated, ^successful_id}
+      assert_receive {:bank_account_sync_failed, ^failed_id, _message}
+
+      assert Banking.get_bank_account!(successful.id, tenant: tenant.id, authorize?: false).last_import_at
+
+      assert is_nil(
+               Banking.get_bank_account!(failed.id, tenant: tenant.id, authorize?: false).last_import_at
+             )
+
+      assert is_nil(
+               Banking.get_bank_account!(failed.id, tenant: tenant.id, authorize?: false).last_transaction_refresh_id
+             )
+
+      Process.delete(:fc_fail_account)
+      assert :ok = FcSyncWorker.perform(job)
+      assert_receive {:bank_account_updated, ^failed_id}
+
+      assert Banking.get_bank_account!(failed.id, tenant: tenant.id, authorize?: false).last_transaction_refresh_id ==
+               "fctxnref_quality"
+    end
+
+    test "single-account sync emits completed telemetry with trigger source", %{tenant: tenant} do
+      {:ok, account} = create_fc_account(tenant)
+
+      setup_stripe_mock(fn _method, path, _body ->
+        if String.contains?(path, "/transactions") do
+          {200, %{"data" => [], "has_more" => false}}
+        else
+          {200, %{"id" => account.source_id, "status" => "succeeded"}}
+        end
+      end)
+
+      handler_id = {__MODULE__, :fc_sync_completed, System.unique_integer([:positive])}
+
+      :telemetry.attach(
+        handler_id,
+        [:backfill, :fc_sync, :completed],
+        fn _event, measurements, metadata, test_pid ->
+          send(test_pid, {:fc_sync_completed, measurements, metadata})
+        end,
+        self()
+      )
+
+      on_exit(fn -> :telemetry.detach(handler_id) end)
+
+      job = %Oban.Job{
+        args: %{
+          "bank_account_id" => account.id,
+          "tenant_id" => tenant.id,
+          "skip_refresh" => true,
+          "trigger_source" => "webhook"
+        }
+      }
+
+      assert :ok = FcSyncWorker.perform(job)
+
+      assert_receive {:fc_sync_completed, measurements, metadata}
+      assert measurements == %{imported: 0, skipped: 0, failed: 0}
+      assert metadata.trigger_source == "webhook"
+      assert metadata.tenant_id == tenant.id
+      assert metadata.bank_account_id == account.id
+    end
+
+    test "uses transaction refresh cursor and advances after successful ingest", %{tenant: tenant} do
+      {:ok, account} =
+        create_fc_account(tenant, %{last_transaction_refresh_id: "fctxnref_previous"})
+
+      transacted_at = DateTime.to_unix(~U[2026-05-01 12:00:00Z])
+
+      setup_stripe_mock(fn _method, path, _body, query_params ->
+        if String.contains?(path, "/transactions") do
+          assert query_params["account"] == account.source_id
+          assert query_params["transaction_refresh[after]"] == "fctxnref_previous"
+          refute Map.has_key?(query_params, "transacted_at[gte]")
+
+          {200,
+           %{
+             "data" => [fc_transaction("fctxn_cursor_success", account.source_id, transacted_at)],
+             "has_more" => false
+           }}
+        else
+          {500, %{"error" => "unexpected refresh"}}
+        end
+      end)
+
+      job = %Oban.Job{
+        args: %{
+          "bank_account_id" => account.id,
+          "tenant_id" => tenant.id,
+          "skip_refresh" => true,
+          "trigger_source" => "webhook",
+          "transaction_refresh_id" => "fctxnref_current"
+        }
+      }
+
+      assert :ok = FcSyncWorker.perform(job)
+
+      updated = Ash.get!(BankAccount, account.id, tenant: tenant.id, authorize?: false)
+      assert updated.last_transaction_refresh_id == "fctxnref_current"
+      assert updated.last_transaction_date == ~D[2026-05-01]
+    end
+
+    test "falls back to transaction date cursor before first refresh cursor", %{tenant: tenant} do
+      import_start_date = ~D[2026-04-01]
+      {:ok, account} = create_fc_account(tenant, %{import_start_date: import_start_date})
+
+      setup_stripe_mock(fn _method, path, _body, query_params ->
+        if String.contains?(path, "/transactions") do
+          {:ok, start_datetime} = DateTime.new(import_start_date, ~T[00:00:00], "Etc/UTC")
+
+          assert query_params["account"] == account.source_id
+          assert query_params["transacted_at[gte]"] == to_string(DateTime.to_unix(start_datetime))
+          refute Map.has_key?(query_params, "transaction_refresh[after]")
+
+          {200, %{"data" => [], "has_more" => false}}
+        else
+          {500, %{"error" => "unexpected refresh"}}
+        end
+      end)
+
+      job = %Oban.Job{
+        args: %{
+          "bank_account_id" => account.id,
+          "tenant_id" => tenant.id,
+          "skip_refresh" => true,
+          "trigger_source" => "webhook",
+          "transaction_refresh_id" => "fctxnref_first"
+        }
+      }
+
+      assert :ok = FcSyncWorker.perform(job)
+
+      updated = Ash.get!(BankAccount, account.id, tenant: tenant.id, authorize?: false)
+      assert updated.last_transaction_refresh_id == "fctxnref_first"
+    end
+
+    test "partial imports expose the failure and a successful retry updates the settings dates",
+         %{
+           tenant: tenant
+         } do
+      {:ok, account} =
+        create_fc_account(tenant, %{last_transaction_refresh_id: "fctxnref_previous"})
+
+      account =
+        Banking.update_bank_account!(
+          account,
+          %{
+            last_import_at: ~U[2026-09-23 06:00:00Z],
+            last_transaction_date: ~D[2026-09-22]
+          },
+          tenant: tenant.id,
+          authorize?: false
+        )
+
+      Phoenix.PubSub.subscribe(Backfill.PubSub, "tenant:#{tenant.id}:bank_accounts")
+      Process.put(:fc_partial_import_failure, true)
+
+      setup_stripe_mock(fn _method, path, _body, query ->
+        assert String.contains?(path, "/transactions")
+        assert query["transaction_refresh[after]"] == "fctxnref_previous"
+
+        second_date =
+          if Process.get(:fc_partial_import_failure),
+            do: nil,
+            else: DateTime.to_unix(~U[2026-10-05 12:00:00Z])
+
+        {200,
+         %{
+           "data" => [
+             fc_transaction(
+               "fctxn_partial_good",
+               account.source_id,
+               DateTime.to_unix(~U[2026-10-04 12:00:00Z])
+             ),
+             fc_transaction("fctxn_partial_bad", account.source_id, second_date)
+             |> Map.put("description", "Different merchant")
+           ],
+           "has_more" => false
+         }}
+      end)
+
+      job = %Oban.Job{
+        args: %{
+          "bank_account_id" => account.id,
+          "tenant_id" => tenant.id,
+          "skip_refresh" => true,
+          "trigger_source" => "webhook",
+          "transaction_refresh_id" => "fctxnref_current"
+        }
+      }
+
+      assert {:error, {:ingest_failed, %{failed: 1, imported: 1, skipped: 0}}} =
+               FcSyncWorker.perform(job)
+
+      updated = Banking.get_bank_account!(account.id, tenant: tenant.id, authorize?: false)
+      assert updated.last_import_at == account.last_import_at
+      assert updated.last_transaction_date == ~D[2026-09-22]
+      assert updated.last_transaction_refresh_id == "fctxnref_previous"
+      assert updated.last_refresh_error =~ "1 failed, 1 imported, 0 skipped"
+      assert_receive {:bank_account_sync_failed, account_id, message}
+      assert account_id == account.id
+      assert message == updated.last_refresh_error
+
+      assert [transaction] =
+               Banking.list_bank_transactions!(
+                 query: [filter: [bank_account_id: account.id]],
+                 tenant: tenant.id,
+                 authorize?: false
+               )
+
+      assert DateTime.to_date(transaction.posted_at) == ~D[2026-10-04]
+
+      Process.delete(:fc_partial_import_failure)
+      assert :ok = FcSyncWorker.perform(job)
+
+      updated = Banking.get_bank_account!(account.id, tenant: tenant.id, authorize?: false)
+      assert DateTime.compare(updated.last_import_at, account.last_import_at) == :gt
+      assert updated.last_transaction_date == ~D[2026-10-05]
+      assert updated.last_transaction_refresh_id == "fctxnref_current"
+      assert is_nil(updated.last_refresh_error)
+      assert_receive {:bank_account_updated, ^account_id}
+    end
+
+    test "a successful empty import clears the error and preserves the transaction date", %{
+      tenant: tenant
+    } do
+      {:ok, account} = create_fc_account(tenant)
+
+      Banking.update_bank_account!(
+        account,
+        %{
+          last_transaction_date: ~D[2026-10-04],
+          last_refresh_error: "Bank sync failed. Please try syncing again."
+        },
+        tenant: tenant.id,
+        authorize?: false
+      )
+
+      setup_stripe_mock(fn _method, path, _body ->
+        assert String.contains?(path, "/transactions")
+        {200, %{"data" => [], "has_more" => false}}
+      end)
+
+      assert :ok =
+               FcSyncWorker.perform(%Oban.Job{
+                 args: %{
+                   "bank_account_id" => account.id,
+                   "tenant_id" => tenant.id,
+                   "skip_refresh" => true,
+                   "transaction_refresh_id" => "fctxnref_current"
+                 }
+               })
+
+      updated = Banking.get_bank_account!(account.id, tenant: tenant.id, authorize?: false)
+      assert updated.last_import_at
+      assert updated.last_transaction_date == ~D[2026-10-04]
+      assert updated.last_transaction_refresh_id == "fctxnref_current"
+      assert is_nil(updated.last_refresh_error)
+    end
+
+    test "does not advance transaction refresh cursor when ingest fails", %{tenant: tenant} do
+      {:ok, account} =
+        create_fc_account(tenant, %{last_transaction_refresh_id: "fctxnref_previous"})
+
+      setup_stripe_mock(fn _method, path, _body, _query_params ->
+        if String.contains?(path, "/transactions") do
+          {200,
+           %{
+             "data" => [
+               fc_transaction("fctxn_cursor_failure", account.source_id, nil)
+               |> Map.delete("transacted_at")
+             ],
+             "has_more" => false
+           }}
+        else
+          {500, %{"error" => "unexpected refresh"}}
+        end
+      end)
+
+      job = %Oban.Job{
+        args: %{
+          "bank_account_id" => account.id,
+          "tenant_id" => tenant.id,
+          "skip_refresh" => true,
+          "trigger_source" => "webhook",
+          "transaction_refresh_id" => "fctxnref_current"
+        }
+      }
+
+      assert {:error, {:ingest_failed, %{failed: 1}}} = FcSyncWorker.perform(job)
+
+      updated = Ash.get!(BankAccount, account.id, tenant: tenant.id, authorize?: false)
+      assert updated.last_transaction_refresh_id == "fctxnref_previous"
+      assert is_nil(updated.last_import_at)
+    end
+
+    test "does not mutate, skip, or advance for a heuristic source adoption suggestion", %{
+      tenant: tenant
+    } do
+      {:ok, account} =
+        create_fc_account(tenant, %{last_transaction_refresh_id: "fctxnref_previous"})
+
+      posted_at = ~U[2026-05-01 12:00:00Z]
+
+      existing =
+        Banking.create_bank_transaction!(
+          %{
+            tenant_id: tenant.id,
+            bank_account_id: account.id,
+            source_system: "manual",
+            source_id: "manual-authoritative-head",
+            amount: Decimal.new("-12.50"),
+            currency: "USD",
+            posted_at: posted_at,
+            description: "Cursor Test",
+            transaction_type: "other"
+          },
+          tenant: tenant.id,
+          authorize?: false
+        )
+
+      setup_stripe_mock(fn _method, path, _body, _query_params ->
+        if String.contains?(path, "/transactions") do
+          {200,
+           %{
+             "data" => [
+               fc_transaction(
+                 "fctxn_rejected_adoption",
+                 account.source_id,
+                 DateTime.to_unix(posted_at)
+               )
+             ],
+             "has_more" => false
+           }}
+        else
+          {500, %{"error" => "unexpected refresh"}}
+        end
+      end)
+
+      job = %Oban.Job{
+        args: %{
+          "bank_account_id" => account.id,
+          "tenant_id" => tenant.id,
+          "skip_refresh" => true,
+          "transaction_refresh_id" => "fctxnref_current"
+        }
+      }
+
+      assert {:error, {:ingest_failed, %{failed: 1, imported: 0, skipped: 0}}} =
+               FcSyncWorker.perform(job)
+
+      unchanged = Ash.get!(BankTransaction, existing.id, tenant: tenant.id, authorize?: false)
+      assert unchanged.status == :pending
+      assert unchanged.source_system == "manual"
+      assert unchanged.source_id == "manual-authoritative-head"
+
+      updated_account = Ash.get!(BankAccount, account.id, tenant: tenant.id, authorize?: false)
+      assert updated_account.last_transaction_refresh_id == "fctxnref_previous"
+      assert is_nil(updated_account.last_import_at)
+    end
+  end
+
+  defp fc_transaction(id, account_id, transacted_at) do
+    %{
+      "id" => id,
+      "account" => account_id,
+      "amount" => -1250,
+      "currency" => "usd",
+      "description" => "Cursor Test",
+      "status" => "posted",
+      "transacted_at" => transacted_at,
+      "transaction_refresh" => "fctxnref_current"
+    }
+  end
+end

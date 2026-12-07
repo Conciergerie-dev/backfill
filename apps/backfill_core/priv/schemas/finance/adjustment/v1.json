@@ -1,0 +1,60 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "urn:backfill:schema:adjustment:v1",
+  "title": "Balance Adjustment",
+  "description": "Manual balance adjustments in Stripe",
+  "type": "object",
+  "required": [
+    "source_id",
+    "connection_id",
+    "amount",
+    "currency",
+    "adjustment_type"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "description": "Schema version for this document"
+    },
+    "id": {
+      "type": ["string", "null"],
+      "description": "Canonical prefixed ID (e.g., adj_abc123...), generated if not provided"
+    },
+    "source_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Original ID from source system"
+    },
+    "source_system": { "type": "string" },
+    "connection_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Required connection ID for multi-instance support"
+    },
+    "amount": {
+      "type": "string",
+      "pattern": "^-?\\d+(\\.\\d+)?$",
+      "description": "Can be positive or negative"
+    },
+    "currency": { "type": "string", "minLength": 3, "maxLength": 3 },
+    "adjustment_type": {
+      "type": "string",
+      "description": "Type: manual, correction, reversal, tax_refund, other"
+    },
+    "status": { "type": ["string", "null"], "default": "pending" },
+    "description": { "type": ["string", "null"] },
+    "reason": { "type": ["string", "null"] },
+    "reporting_category": { "type": ["string", "null"] },
+    "balance_transaction_id": { "type": ["string", "null"] },
+    "payout_id": { "type": ["string", "null"] },
+    "source_currency": { "type": ["string", "null"] },
+    "settlement_currency": { "type": ["string", "null"] },
+    "exchange_rate": {
+      "type": ["string", "null"],
+      "pattern": "^-?\\d+(\\.\\d+)?$"
+    },
+    "created_at": { "type": "string", "format": "date-time" },
+    "source_metadata": { "type": "object" },
+    "metadata": { "type": "object" }
+  }
+}

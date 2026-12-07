@@ -1,0 +1,120 @@
+{
+  "$id": "urn:backfill:schema:bank_transaction:v1",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "amount": {
+      "description": "Amount",
+      "type": "string"
+    },
+    "bank_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "category": {
+      "description": "Category",
+      "type": "string"
+    },
+    "check_number": {
+      "description": "Check #",
+      "type": "string"
+    },
+    "currency": {
+      "description": "Currency",
+      "type": "string"
+    },
+    "customer_id": {
+      "description": "Identifier for the related customer record.",
+      "type": "string"
+    },
+    "description": {
+      "description": "Description",
+      "type": "string"
+    },
+    "expense_account_code": {
+      "description": "Expense Account Code",
+      "type": "string"
+    },
+    "expense_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "merchant_name": {
+      "description": "Merchant",
+      "type": "string"
+    },
+    "metadata": {
+      "type": "object"
+    },
+    "posted_at": {
+      "description": "Posted",
+      "format": "date-time",
+      "type": "string"
+    },
+    "reference_number": {
+      "description": "Reference #",
+      "type": "string"
+    },
+    "revenue_account_code": {
+      "description": "Revenue Account Code",
+      "type": "string"
+    },
+    "revenue_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "running_balance": {
+      "description": "Running Balance",
+      "type": "string"
+    },
+    "status": {
+      "description": "Status",
+      "enum": [
+        "pending",
+        "posted",
+        "reconciled",
+        "excluded"
+      ],
+      "type": "string"
+    },
+    "transaction_id": {
+      "description": "Provider-native ID for this resource. Backfill stores this as source_id on the canonical record.",
+      "type": "string"
+    },
+    "transaction_type": {
+      "description": "Type",
+      "enum": [
+        "expense",
+        "deposit",
+        "transfer_in",
+        "transfer_out",
+        "bank_fee",
+        "refund",
+        "credit_card_charge",
+        "credit_card_payment",
+        "credit_card_credit",
+        "invoice_payment",
+        "bill_payment"
+      ],
+      "type": "string"
+    },
+    "transfer_account_code": {
+      "description": "Transfer Account Code",
+      "type": "string"
+    },
+    "transfer_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "vendor_id": {
+      "description": "Identifier for the related vendor record.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "bank_account_id",
+    "amount",
+    "posted_at"
+  ],
+  "title": "Bank Transaction",
+  "type": "object"
+}

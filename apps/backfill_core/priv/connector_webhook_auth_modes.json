@@ -1,0 +1,67 @@
+{
+  "manifestAuthModes": [
+    {
+      "key": "stripe_signature",
+      "requiredHeaders": ["stripe-signature"],
+      "secretSource": "webhook_secret",
+      "signedPayload": "timestamp.raw_body",
+      "signatureEncoding": "hex",
+      "timestampToleranceSeconds": 300
+    },
+    {
+      "key": "shopify_hmac",
+      "requiredHeaders": ["x-shopify-hmac-sha256"],
+      "secretSource": "webhook_secret",
+      "signedPayload": "raw_body",
+      "signatureEncoding": "base64"
+    },
+    {
+      "key": "standard_webhooks",
+      "requiredHeaders": [
+        "webhook-id",
+        "webhook-timestamp",
+        "webhook-signature"
+      ],
+      "secretSource": "webhook_secret",
+      "signedPayload": "id.timestamp.raw_body",
+      "signatureEncoding": "base64",
+      "timestampToleranceSeconds": 300
+    },
+    {
+      "key": "hmac_sha256",
+      "requiredHeaders": [
+        "x-backfill-signature-sha256",
+        "x-hub-signature-256"
+      ],
+      "secretSource": "webhook_secret",
+      "signedPayload": "raw_body",
+      "signatureEncoding": "hex_or_base64"
+    },
+    {
+      "key": "revenuecat_signature",
+      "requiredHeaders": ["x-revenuecat-webhook-signature"],
+      "secretSource": "webhook_secret",
+      "signedPayload": "timestamp.raw_body",
+      "signatureEncoding": "hex",
+      "timestampToleranceSeconds": 300
+    },
+    {
+      "key": "square_signature",
+      "requiredHeaders": ["x-square-hmacsha256-signature"],
+      "secretSource": "webhook_signature_key",
+      "signedPayload": "notification_url.raw_body",
+      "signatureEncoding": "base64",
+      "notificationUrlSetting": "webhook_notification_url"
+    }
+  ],
+  "routeAuthModes": [
+    "api_key",
+    "public",
+    "stripe_signature",
+    "shopify_hmac",
+    "standard_webhooks",
+    "hmac_sha256",
+    "revenuecat_signature",
+    "square_signature"
+  ]
+}

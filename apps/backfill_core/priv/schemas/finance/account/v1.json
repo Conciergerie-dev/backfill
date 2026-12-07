@@ -1,0 +1,88 @@
+{
+  "$id": "urn:backfill:schema:account:v1",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "active": {
+      "description": "Active",
+      "type": "boolean"
+    },
+    "code": {
+      "description": "Code",
+      "type": "string"
+    },
+    "connection_id": {
+      "description": "Backfill tenant connection ID that scopes records to a specific external account, store, realm, or integration instance. It may participate in source identity without being required on every create payload.",
+      "type": "string"
+    },
+    "currency": {
+      "description": "Currency",
+      "type": "string"
+    },
+    "description": {
+      "description": "Description",
+      "type": "string"
+    },
+    "id": {
+      "description": "Backfill canonical record ID assigned after persistence. This is distinct from the source-system ID.",
+      "type": "string"
+    },
+    "metadata": {
+      "description": "Metadata",
+      "type": "object"
+    },
+    "name": {
+      "description": "Name",
+      "type": "string"
+    },
+    "normal_balance": {
+      "description": "Normal Balance",
+      "enum": [
+        "debit",
+        "credit"
+      ],
+      "type": "string"
+    },
+    "parent_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "slot": {
+      "description": "Slot",
+      "type": "string"
+    },
+    "source_id": {
+      "description": "Stable external record ID from the source system. Backfill uses this with source_system and, when present, connection_id for idempotent imports and upserts.",
+      "type": "string"
+    },
+    "source_system": {
+      "description": "Connector or provider that supplied the record, such as stripe, shopify, qbo, csv_upload, or manual.",
+      "type": "string"
+    },
+    "sub_type": {
+      "description": "Sub Type",
+      "type": "string"
+    },
+    "subsidiary_id": {
+      "description": "Business entity or subsidiary identifier for multi-entity accounting. Leave blank when the tenant does not use subsidiaries.",
+      "type": "string"
+    },
+    "type": {
+      "description": "Type",
+      "enum": [
+        "asset",
+        "liability",
+        "equity",
+        "revenue",
+        "expense"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "source_id",
+    "name",
+    "type"
+  ],
+  "title": "Account",
+  "type": "object"
+}

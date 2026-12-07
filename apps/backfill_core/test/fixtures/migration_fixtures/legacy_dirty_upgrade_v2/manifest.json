@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "id": "legacy_dirty_upgrade_v2",
+  "declared_base": "11612ad6f4bccca125aac8532a91b700a732cd72",
+  "synthetic_only": true,
+  "immutable_after_release": true,
+  "cases": [
+    {
+      "id": "missing_account_code",
+      "reason": "Provider-native charts may omit display codes; account_id remains authoritative."
+    },
+    {
+      "id": "ambiguous_currency_history",
+      "reason": "A legacy EUR journal can lack functional currency and exchange-rate proof."
+    },
+    {
+      "id": "partially_processed_version",
+      "reason": "A canonical version may be pending after a worker interruption."
+    }
+  ],
+  "expected": {
+    "tenant_count": 1,
+    "account_count": 1,
+    "missing_account_code_count": 1,
+    "canonical_version_count": 1,
+    "journal_entry_count": 1,
+    "ambiguous_currency_count": 1
+  },
+  "supersedes": "legacy_dirty_upgrade",
+  "description": "Preserves the legacy accounting baseline without the retired MCP tenant setting."
+}

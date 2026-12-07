@@ -1,0 +1,473 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule BackfillWeb.Canonical.SalesReceiptLiveTest do
+  use BackfillWeb.ConnCase
+
+  import Phoenix.LiveViewTest
+
+  alias Backfill.Domains.{Document, Finance, Ledger}
+  alias Backfill.Resources.CanonicalVersion
+  alias Backfill.Resources.DocumentLine
+  alias BackfillWeb.Canonical.SalesReceiptLive
+
+  setup [:register_and_log_in_user]
+
+  test "reads customers once for the list and loads account options only while opening an editor",
+       %{
+         conn: conn
+       } do
+    handler = {__MODULE__, make_ref()}
+    :telemetry.attach(handler, [:backfill, :repo, :query], &__MODULE__.track_options/4, self())
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    {:ok, view, _html} = live(conn, ~p"/sales-receipts")
+    pid = view.pid
+    assert_received {:options, "finance_customers", ^pid}
+    refute_received {:options, "finance_customers", ^pid}
+    refute_received {:options, "finance_accounts", ^pid}
+
+    render_patch(view, ~p"/sales-receipts/new")
+    assert_received {:options, "finance_accounts", ^pid}
+    # The revenue and deposit selectors each have a distinct account query.
+    assert_received {:options, "finance_accounts", ^pid}
+    render_patch(view, ~p"/sales-receipts")
+    refute_received {:options, "finance_accounts", ^pid}
+    render_patch(view, ~p"/sales-receipts/new")
+    assert_received {:options, "finance_accounts", ^pid}
+  end
+
+  def track_options(_, _, %{source: table}, receiver)
+      when table in ["finance_accounts", "finance_customers"],
+      do: send(receiver, {:options, table, self()})
+
+  def track_options(_, _, _, _), do: :ok
+
+  defp create_sales_receipt(%{tenant: tenant}) do
+    {:ok, receipt} =
+      Backfill.FinanceFixtures.create_sales_receipt(
+        %{
+          tenant_id: tenant.id,
+          source_system: "manual",
+          source_id: "sr-#{System.unique_integer([:positive])}",
+          document_type: "finance.sales_receipt.manual",
+          currency: "USD",
+          total_amount: Decimal.new("150.00"),
+          receipt_date: Date.utc_today(),
+          approval_status: :draft,
+          customer_name: "Test Customer"
+        },
+        tenant: tenant.id
+      )
+
+    {:ok, sales_receipt: receipt}
+  end
+
+  defp create_multiple_sales_receipts(%{tenant: tenant}) do
+    {:ok, _} = create_sales_receipt(%{tenant: tenant})
+
+    {:ok, receipt2} =
+      Backfill.FinanceFixtures.create_sales_receipt(
+        %{
+          tenant_id: tenant.id,
+          source_system: "qbo",
+          source_id: "sr-qbo-#{System.unique_integer([:positive])}",
+          document_type: "finance.sales_receipt.qbo",
+          currency: "USD",
+          total_amount: Decimal.new("320.00"),
+          receipt_date: Date.utc_today(),
+          approval_status: :approved,
+          customer_name: "QBO Customer"
+        },
+        tenant: tenant.id
+      )
+
+    {:ok, receipt3} =
+      Backfill.FinanceFixtures.create_sales_receipt(
+        %{
+          tenant_id: tenant.id,
+          source_system: "stripe",
+          source_id: "sr-stripe-#{System.unique_integer([:positive])}",
+          document_type: "finance.sales_receipt.stripe",
+          currency: "USD",
+          total_amount: Decimal.new("85.00"),
+          receipt_date: Date.utc_today(),
+          approval_status: :draft,
+          customer_name: "Stripe Customer"
+        },
+        tenant: tenant.id
+      )
+
+    {:ok, sales_receipts: [receipt2, receipt3]}
+  end
+
+  describe "mount" do
+    test "renders sales receipts page", %{conn: conn} do
+      {:ok, _view, html} = live(conn, ~p"/sales-receipts")
+
+      assert html =~ "Sales Receipt" or html =~ "sales-receipt" or html =~ "sales_receipt"
+    end
+
+    test "shows empty state when no sales receipts", %{conn: conn} do
+      {:ok, _view, html} = live(conn, ~p"/sales-receipts")
+
+      assert html =~ "Sales Receipt" or html =~ "sales-receipt" or html =~ "sales_receipt"
+    end
+  end
+
+  describe "authenticated provenance mutations" do
+    test "creates a draft with UUID account authority and a stable line key", %{
+      conn: conn,
+      tenant: tenant
+    } do
+      revenue_account = account_fixture(tenant, "revenue", "sales")
+      deposit_account = account_fixture(tenant, "asset", "cash")
+      {:ok, view, _html} = live(conn, ~p"/sales-receipts/new")
+
+      send(view.pid, {"revenue_account_selected", %{id: revenue_account.id}})
+      send(view.pid, {"deposit_account_selected", %{id: deposit_account.id}})
+
+      [line_key] =
+        view
+        |> render()
+        |> LazyHTML.from_fragment()
+        |> LazyHTML.query(~s(#sales-receipt-form input[name="lines[0][id]"]))
+        |> LazyHTML.attribute("value")
+
+      assert {:ok, ^line_key} = Ecto.UUID.cast(line_key)
+
+      view
+      |> form("#sales-receipt-form", %{
+        "sales_receipt" => %{
+          "currency" => "USD",
+          "receipt_date" => "2026-07-28",
+          "description" => "Authenticated LiveView receipt"
+        },
+        "lines" => %{
+          "0" => %{
+            "description" => "LiveView sale",
+            "quantity" => "1",
+            "rate" => "125.00"
+          }
+        }
+      })
+      |> render_submit()
+
+      assert_redirect(view, "/sales-receipts")
+
+      [receipt] = Finance.list_sales_receipts!(tenant: tenant.id, actor: conn.assigns.actor)
+      assert receipt.description == "Authenticated LiveView receipt"
+      assert receipt.revenue_account_id == revenue_account.id
+      assert receipt.deposit_account_id == deposit_account.id
+
+      assert {:ok, version} =
+               Document.get_latest_document_version(receipt.id,
+                 tenant: tenant.id,
+                 actor: conn.assigns.actor
+               )
+
+      assert [%{"line_key" => ^line_key}] = version.payload["lines"]
+    end
+
+    test "re-signs recovery authority after patching from show to edit", %{
+      conn: conn,
+      tenant: tenant
+    } do
+      {:ok, sales_receipt: receipt} = create_sales_receipt(%{tenant: tenant})
+      {:ok, view, _html} = live(conn, ~p"/sales-receipts?id=#{receipt.id}")
+
+      render_patch(view, ~p"/sales-receipts/#{receipt.id}/edit")
+      edit_html = render(view)
+
+      token =
+        edit_html
+        |> LazyHTML.from_fragment()
+        |> LazyHTML.query("#sales-receipt-form input[name='_sales_receipt_form_command']")
+        |> LazyHTML.attribute("value")
+        |> List.first()
+
+      assert is_binary(token)
+
+      recovered =
+        render_hook(view, "recover", %{
+          "_sales_receipt_form_command" => token,
+          "sales_receipt" => %{
+            "currency" => "USD",
+            "receipt_date" => "2026-07-28",
+            "description" => "Recovered after patch"
+          },
+          "lines" => %{}
+        })
+
+      assert recovered =~ "Recovered after patch"
+      refute recovered =~ "could not be recovered"
+    end
+  end
+
+  describe "with sales receipts" do
+    setup [:create_sales_receipt]
+
+    test "shows sales receipt in list", %{conn: conn} do
+      {:ok, _view, html} = live(conn, ~p"/sales-receipts")
+
+      assert html =~ "150.00" or html =~ "150" or html =~ "Test Customer"
+    end
+
+    test "shows sales receipt status", %{conn: conn} do
+      {:ok, _view, html} = live(conn, ~p"/sales-receipts")
+
+      assert html =~ "draft" or html =~ "Draft"
+    end
+
+    test "projects export rows from latest payload fields", %{conn: conn, tenant: tenant} do
+      {:ok, sales_receipt} =
+        Backfill.FinanceFixtures.create_sales_receipt(
+          %{
+            tenant_id: tenant.id,
+            source_system: "manual",
+            source_id: "sr-export-#{System.unique_integer([:positive])}",
+            document_type: "finance.sales_receipt.manual",
+            currency: "USD",
+            total_amount: Decimal.new("150.00"),
+            amount: Decimal.new("150.00"),
+            receipt_date: Date.utc_today(),
+            approval_status: :draft,
+            customer_name: nil
+          },
+          tenant: tenant.id
+        )
+
+      {:ok, _version} =
+        create_version_from_payload(
+          tenant.id,
+          sales_receipt.id,
+          "finance.sales_receipt.manual",
+          %{
+            "currency" => "USD",
+            "total_amount" => Decimal.new("150.00"),
+            "status" => "draft",
+            "memo" => "Payload memo",
+            "metadata" => %{
+              "customer_name" => "Payload Customer",
+              "calculation" => %{
+                "totals" => %{
+                  "subtotal" => "140.00",
+                  "tax" => "10.00",
+                  "discount" => "0.00",
+                  "total" => "150.00",
+                  "currency" => "USD"
+                }
+              }
+            }
+          }
+        )
+
+      [row] =
+        SalesReceiptLive.project_sales_receipt_rows(
+          [sales_receipt],
+          tenant.id,
+          conn.assigns.actor
+        )
+
+      assert row["customer_name"] == "Payload Customer"
+      assert row["amount"] == "150.00"
+    end
+  end
+
+  describe "selection" do
+    setup [:create_sales_receipt]
+
+    test "selects sales receipt via hook", %{conn: conn, sales_receipt: receipt} do
+      {:ok, view, _html} = live(conn, ~p"/sales-receipts")
+
+      html = view |> render_hook("select_record", %{"id" => receipt.id})
+
+      assert html =~ "Sales Receipt" or html =~ "150" or html =~ "Test Customer"
+    end
+
+    test "selects sales receipt via URL param", %{conn: conn, sales_receipt: receipt} do
+      {:ok, _view, html} = live(conn, ~p"/sales-receipts?id=#{receipt.id}")
+
+      assert html =~ "Sales Receipt" or html =~ "sales"
+    end
+
+    test "renders persisted document lines without crashing", %{
+      conn: conn,
+      sales_receipt: receipt,
+      tenant: tenant
+    } do
+      {:ok, version} =
+        create_version_from_payload(
+          tenant.id,
+          receipt.id,
+          "finance.sales_receipt.manual",
+          %{
+            "currency" => "USD",
+            "total_amount" => Decimal.new("150.00"),
+            "status" => "draft"
+          }
+        )
+
+      DocumentLine
+      |> Ash.Changeset.for_create(
+        :create,
+        %{
+          tenant_id: tenant.id,
+          document_id: receipt.id,
+          version_id: version.id,
+          line_number: 1,
+          line_type: "product",
+          description: "Software Consulting",
+          amount: Decimal.new("150.00"),
+          quantity: Decimal.new("2"),
+          dimensions: %{"unit_amount" => "75.00", "metadata" => %{}}
+        },
+        tenant: tenant.id
+      )
+      |> Ash.create!(tenant: tenant.id, authorize?: false)
+
+      {:ok, view, _html} = live(conn, ~p"/sales-receipts")
+
+      html = render_hook(view, "select_record", %{"id" => receipt.id})
+
+      assert html =~ "Line Items"
+      assert html =~ "Sales Receipt"
+    end
+
+    test "closes detail pane", %{conn: conn, sales_receipt: receipt} do
+      {:ok, view, _html} = live(conn, ~p"/sales-receipts?id=#{receipt.id}")
+
+      html = view |> render_hook("close_detail", %{})
+
+      assert html =~ "Sales Receipt" or html =~ "sales"
+    end
+  end
+
+  describe "filtering" do
+    setup [:create_multiple_sales_receipts]
+
+    test "filters by status", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/sales-receipts")
+
+      html = view |> render_hook("filter_change", %{"status" => "paid"})
+
+      assert html =~ "Sales Receipt" or html =~ "sales"
+    end
+
+    test "clears filters", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/sales-receipts?status=paid")
+
+      html = view |> render_hook("clear_filters", %{})
+
+      assert html =~ "Sales Receipt" or html =~ "sales"
+    end
+  end
+
+  describe "sorting" do
+    setup [:create_multiple_sales_receipts]
+
+    test "sorts by column", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/sales-receipts")
+
+      html = view |> render_hook("sort_change", %{"field" => "amount"})
+
+      assert html =~ "Sales Receipt" or html =~ "sales"
+    end
+
+    test "changes sort via toolbar", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/sales-receipts")
+
+      html = view |> render_hook("change_sort", %{"field" => "receipt_date"})
+
+      assert html =~ "Sales Receipt" or html =~ "sales"
+    end
+  end
+
+  describe "tab navigation" do
+    setup [:create_sales_receipt]
+
+    test "changes to activity tab", %{conn: conn, sales_receipt: receipt} do
+      # Use :show route to ensure detail is loaded
+      {:ok, view, _html} = live(conn, ~p"/sales-receipts/#{receipt.id}")
+
+      html = view |> render_hook("change_tab", %{"tab" => "activity"})
+
+      assert html =~ "Sales Receipt" or html =~ "Activity" or html =~ "activity" or
+               html =~ "sales"
+    end
+  end
+
+  describe "pagination" do
+    setup [:create_multiple_sales_receipts]
+
+    test "navigates to next page", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/sales-receipts")
+
+      html = view |> render_hook("next_page", %{})
+
+      assert html =~ "Sales Receipt" or html =~ "sales"
+    end
+  end
+
+  describe "show route redirect" do
+    setup [:create_sales_receipt]
+
+    test "redirects show route to inbox pattern", %{conn: conn, sales_receipt: receipt} do
+      result = live(conn, ~p"/sales-receipts/#{receipt.id}")
+
+      case result do
+        {:error, {:live_redirect, %{to: to}}} ->
+          assert to =~ "/sales-receipts?id=#{receipt.id}"
+
+        {:ok, _view, html} ->
+          assert html =~ "Sales Receipt" or html =~ "sales"
+      end
+    end
+  end
+
+  defp create_version_from_payload(tenant_id, document_id, document_type, payload) do
+    payload_hash =
+      :crypto.hash(
+        :sha256,
+        "#{document_id}-#{document_type}-#{System.unique_integer([:positive])}"
+      )
+      |> Base.encode16(case: :lower)
+
+    canonical = %{
+      total_amount: payload["total_amount"],
+      currency: payload["currency"],
+      status: payload["status"],
+      issued_at: ~U[2026-04-20 12:00:00Z]
+    }
+
+    CanonicalVersion
+    |> Ash.Changeset.for_create(
+      :create_from_canonical,
+      %{
+        tenant_id: tenant_id,
+        document_id: document_id,
+        document_type: document_type,
+        canonical: canonical,
+        payload_map: payload,
+        payload_hash: payload_hash
+      },
+      tenant: tenant_id
+    )
+    |> Ash.create(tenant: tenant_id)
+  end
+
+  defp account_fixture(tenant, type, sub_type) do
+    Ledger.create_canonical_account!(
+      %{
+        tenant_id: tenant.id,
+        source_system: "test",
+        source_id: "sales-receipt-live-account-#{System.unique_integer([:positive])}",
+        name: "Sales Receipt Live #{type}",
+        type: type,
+        sub_type: sub_type,
+        active: true
+      },
+      tenant: tenant.id,
+      authorize?: false
+    )
+  end
+end

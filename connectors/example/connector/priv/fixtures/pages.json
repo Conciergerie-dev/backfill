@@ -1,0 +1,20 @@
+{
+  "initial": {
+    "records": [
+      {"kind": "account", "id": "credit-1", "name": "Synthetic Credit", "currency": "USD"},
+      {"kind": "transaction", "id": "charge-1", "account_id": "credit-1", "amount": "-12.34", "currency": "USD", "posted_at": "2026-09-01T12:00:00Z", "description": "Synthetic stationery"}
+    ],
+    "next_checkpoint": "page-1",
+    "done": true
+  },
+  "page-1": {
+    "records": [
+      {"kind": "transaction", "id": "charge-1", "account_id": "credit-1", "amount": "-12.34", "currency": "USD", "posted_at": "2026-09-01T12:00:00Z", "description": "Synthetic stationery"},
+      {"kind": "transaction", "id": "charge-2", "account_id": "credit-1", "amount": "-56.78", "currency": "USD", "posted_at": "2026-09-02T12:00:00Z", "description": "Synthetic supplies"},
+      {"kind": "pending", "id": "pending-1"}
+    ],
+    "next_checkpoint": "page-2",
+    "done": true
+  },
+  "page-2": {"records": [], "next_checkpoint": "page-2", "done": true}
+}

@@ -1,0 +1,314 @@
+{
+  "$id": "urn:backfill:schema:payment:v1",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "allocations": {
+      "description": "Allocations",
+      "items": {
+        "properties": {
+          "allocated_at": {
+            "description": "Allocated At",
+            "format": "date-time",
+            "type": "string"
+          },
+          "allocation_id": {
+            "description": "Identifier for the related allocation record.",
+            "type": "string"
+          },
+          "amount": {
+            "description": "Amount",
+            "type": "string"
+          },
+          "document_amount": {
+            "description": "Applied Document Amount",
+            "type": "string"
+          },
+          "document_currency": {
+            "description": "Document Currency",
+            "type": "string"
+          },
+          "final_allocation": {
+            "description": "Final Allocation",
+            "type": "boolean"
+          },
+          "historical_rate": {
+            "description": "Historical Rate",
+            "type": "string"
+          },
+          "historical_rate_date": {
+            "description": "Historical Rate Date",
+            "format": "date",
+            "type": "string"
+          },
+          "historical_rate_metadata": {
+            "description": "Historical Rate Metadata",
+            "type": "object"
+          },
+          "historical_rate_source": {
+            "description": "Historical Rate Source",
+            "type": "string"
+          },
+          "invoice_id": {
+            "description": "Identifier for the related invoice record.",
+            "type": "string"
+          },
+          "operational_adjustments": {
+            "description": "Operational Adjustments",
+            "items": {
+              "properties": {
+                "account_id": {
+                  "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+                  "type": "string"
+                },
+                "exchange_rate": {
+                  "description": "Exchange Rate",
+                  "type": "string"
+                },
+                "exchange_rate_date": {
+                  "description": "Exchange Rate Date",
+                  "format": "date",
+                  "type": "string"
+                },
+                "exchange_rate_metadata": {
+                  "description": "Exchange Rate Metadata",
+                  "type": "object"
+                },
+                "exchange_rate_source": {
+                  "description": "Exchange Rate Source",
+                  "type": "string"
+                },
+                "functional_amount": {
+                  "description": "Functional Amount",
+                  "type": "string"
+                },
+                "side": {
+                  "description": "Side",
+                  "enum": [
+                    "debit",
+                    "credit"
+                  ],
+                  "type": "string"
+                },
+                "transaction_amount": {
+                  "description": "Transaction Amount",
+                  "type": "string"
+                },
+                "transaction_currency": {
+                  "description": "Transaction Currency",
+                  "type": "string"
+                },
+                "type": {
+                  "description": "Adjustment Type",
+                  "enum": [
+                    "fee",
+                    "discount",
+                    "write_off",
+                    "refund",
+                    "overpayment"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "account_id",
+                "side",
+                "transaction_amount",
+                "transaction_currency",
+                "functional_amount",
+                "exchange_rate",
+                "exchange_rate_date",
+                "exchange_rate_source"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "original_document_amount": {
+            "description": "Original Document Amount",
+            "type": "string"
+          },
+          "original_functional_carrying_amount": {
+            "description": "Original Functional Carrying Amount",
+            "type": "string"
+          },
+          "previously_applied_document_amount": {
+            "description": "Previously Applied Document Amount",
+            "type": "string"
+          },
+          "previously_relieved_functional_amount": {
+            "description": "Previously Relieved Functional Amount",
+            "type": "string"
+          },
+          "settlement_amount": {
+            "description": "Applied Settlement Amount",
+            "type": "string"
+          },
+          "settlement_currency": {
+            "description": "Settlement Currency",
+            "type": "string"
+          }
+        },
+        "required": [
+          "invoice_id",
+          "amount"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "amount": {
+      "description": "Amount",
+      "type": "string"
+    },
+    "balance_transaction_id": {
+      "description": "Identifier for the related balance transaction record.",
+      "type": "string"
+    },
+    "connection_id": {
+      "description": "Backfill tenant connection ID that scopes records to a specific external account, store, realm, or integration instance. It may participate in source identity without being required on every create payload.",
+      "type": "string"
+    },
+    "currency": {
+      "description": "Currency",
+      "type": "string"
+    },
+    "customer_id": {
+      "description": "Identifier for the related customer record.",
+      "type": "string"
+    },
+    "deposit_to_account_code": {
+      "description": "Deposit Account Code",
+      "type": "string"
+    },
+    "deposit_to_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "dimensions": {
+      "description": "Dimensions",
+      "type": "object"
+    },
+    "exchange_rate": {
+      "description": "Exchange Rate",
+      "type": "string"
+    },
+    "fee_amount": {
+      "description": "Fee Amount",
+      "type": "string"
+    },
+    "fee_details": {
+      "description": "Fee Details",
+      "items": {
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "fees": {
+      "description": "Fees",
+      "type": "string"
+    },
+    "invoice_id": {
+      "description": "Identifier for the related invoice record.",
+      "type": "string"
+    },
+    "memo": {
+      "description": "Memo",
+      "type": "string"
+    },
+    "metadata": {
+      "description": "Metadata",
+      "type": "object"
+    },
+    "net_amount": {
+      "description": "Net Amount",
+      "type": "string"
+    },
+    "occurred_at": {
+      "description": "Occurred At",
+      "format": "date-time",
+      "type": "string"
+    },
+    "payment_method": {
+      "description": "Payment Method",
+      "type": "string"
+    },
+    "payment_method_details": {
+      "description": "Payment Method Details",
+      "type": "object"
+    },
+    "payment_method_type": {
+      "description": "Payment Method Type",
+      "enum": [
+        "check",
+        "credit_card",
+        "ach",
+        "cash",
+        "wire",
+        "other"
+      ],
+      "type": "string"
+    },
+    "reference_number": {
+      "description": "Reference Number",
+      "type": "string"
+    },
+    "settled_at": {
+      "description": "Settled At",
+      "format": "date-time",
+      "type": "string"
+    },
+    "settlement_currency": {
+      "description": "Settlement Currency",
+      "type": "string"
+    },
+    "settlement_payout_id": {
+      "description": "Identifier for the related settlement payout record.",
+      "type": "string"
+    },
+    "source_currency": {
+      "description": "Source Currency",
+      "type": "string"
+    },
+    "source_id": {
+      "description": "Stable external record ID from the source system. Backfill uses this with source_system and, when present, connection_id for idempotent imports and upserts.",
+      "type": "string"
+    },
+    "source_metadata": {
+      "description": "Source Metadata",
+      "type": "object"
+    },
+    "source_system": {
+      "description": "Connector or provider that supplied the record, such as stripe, shopify, qbo, csv_upload, or manual.",
+      "type": "string"
+    },
+    "status": {
+      "description": "Status",
+      "enum": [
+        "pending",
+        "completed",
+        "failed",
+        "refunded",
+        "void"
+      ],
+      "type": "string"
+    },
+    "subsidiary_id": {
+      "description": "Business entity or subsidiary identifier for multi-entity accounting. Leave blank when the tenant does not use subsidiaries.",
+      "type": "string"
+    },
+    "tax_amount": {
+      "description": "Tax Amount",
+      "type": "string"
+    }
+  },
+  "required": [
+    "source_id",
+    "source_system",
+    "amount",
+    "currency",
+    "status"
+  ],
+  "title": "Payment",
+  "type": "object"
+}

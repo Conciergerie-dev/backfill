@@ -1,0 +1,25 @@
+name: Request contribution rights review
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  statuses: write
+
+jobs:
+  request-review:
+    runs-on: ubuntu-24.04
+    steps:
+      # Run only the base workflow. The PR supplies no executable input.
+      - name: Mark this head pending maintainer verification
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GUIDE_URL: ${{ github.server_url }}/${{ github.repository }}/blob/${{ github.event.pull_request.base.sha }}/CONTRIBUTING.md#contributor-license-agreement
+        run: |
+          gh api --method POST "repos/$REPOSITORY/statuses/$HEAD_SHA" \
+            -f context=contribution/cla -f state=pending \
+            -f description='Awaiting maintainer verification of contribution rights' \
+            -f target_url="$GUIDE_URL" --silent

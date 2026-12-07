@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# Local-storage recovery. Backup and restore leave application workers stopped.
+set -euo pipefail
+umask 077
+tools_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+installation=${BACKFILL_HOME:-$tools_dir}
+if [[ ${BACKFILL_LOCK_HELD:-} != 1 ]]; then
+  mkdir -p "$installation/.backfill"
+  exec 9>"$installation/.backfill/lock"
+  flock -n 9 || { echo 'Another maintenance command is running.' >&2; exit 1; }
+fi
+active=${BACKFILL_ACTIVE_DIR:-}
+project=${COMPOSE_PROJECT_NAME:-}
+engine=${CONTAINER_ENGINE:-docker}
+if [[ -z $active && -f "$installation/.backfill/state.json" ]]; then
+  # Resolve saved deployment identity only after acquiring its maintenance lock.
+  active=$(python3 -c 'import json,sys; state=json.load(open(sys.argv[1])); assert state["format_version"] == 1, "Unsupported installation state"; print(state["active"]["directory"])' "$installation/.backfill/state.json")
+  project=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["active"]["project"])' "$installation/.backfill/state.json")
+  engine=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["active"]["engine"])' "$installation/.backfill/state.json")
+fi
+cd -- "${active:-$installation}"
+[[ $engine == docker || $engine == podman ]] || { echo 'CONTAINER_ENGINE must be docker or podman.' >&2; exit 1; }
+unset COMPOSE_FILE COMPOSE_PROFILES COMPOSE_PROJECT_NAME
+compose=("$engine" compose --profile operations --env-file .env -f docker-compose.prod.yml)
+if [[ -n $project ]]; then compose+=(--project-name "$project"); fi
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+use_saved_environment() {
+  local line name
+  while IFS= read -r line || [[ -n $line ]]; do
+    if [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*= ]]; then
+      name=${BASH_REMATCH[2]}
+      if [[ $name =~ ^(BACKFILL_|POSTGRES_PASSWORD$|POOL_SIZE$|SECRET_KEY_BASE$|CREDENTIALS_KEY$|POSTMARK_|SMTP_|ANTHROPIC_|STRIPE_|SENTRY_) ]]; then
+        unset "$name"
+      fi
+    fi
+  done < .env
+}
+
+snapshot() {
+  "${compose[@]}" run --rm -T -e BACKFILL_RECOVERY_REPORT=/data/recovery-report.json maintenance bin/backfill eval 'Backfill.Release.recovery_snapshot()'
+  "${compose[@]}" run --rm -T --no-deps app cat /data/recovery-report.json > "$1"
+  "${compose[@]}" run --rm -T --no-deps app rm /data/recovery-report.json
+}
+
+verify_archive() {
+  local archive=$1 identity=$2
+  age -d -i "$identity" -o "$work/archive.tar" "$archive"
+  python3 "$tools_dir/backfill.py" archive-extract "$work/archive.tar" "$work/content"
+  (
+    cd "$work/content"
+    for required in database.dump database.json roles.sql files.tar.gz release.sha256 .env docker-compose.prod.yml SHA256SUMS; do
+      [[ -f $required ]] || { echo "Checkpoint is missing $required." >&2; exit 1; }
+    done
+    python3 - <<'PY'
+from pathlib import Path, PurePosixPath
+import tarfile
+required = {"database.dump", "database.json", "roles.sql", "files.tar.gz", "release.sha256", ".env", "docker-compose.prod.yml"}
+seen = set()
+for line in Path("SHA256SUMS").read_text().splitlines():
+    digest, separator, name = line.partition("  ")
+    if not separator or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise SystemExit("Invalid checkpoint checksum manifest.")
+    path = PurePosixPath(name)
+    if path.is_absolute() or ".." in path.parts or not Path(name).is_file() or name in seen:
+        raise SystemExit("Unsafe checkpoint checksum path.")
+    seen.add(name)
+if not required <= seen:
+    raise SystemExit("Checkpoint checksums are incomplete.")
+# The encrypted outer archive contains another archive later extracted in /data.
+# Validate that layer too before restoring configuration, the database, or files.
+entries = set()
+files = set()
+directories = set()
+with tarfile.open("files.tar.gz", "r:gz") as archive:
+    for member in archive:
+        path = PurePosixPath(member.name)
+        if path.is_absolute() or ".." in path.parts or not (member.isfile() or member.isdir()):
+            raise SystemExit("Unsafe stored-file archive entry.")
+        if (not path.parts and not member.isdir()) or path in entries:
+            raise SystemExit("Invalid or duplicate stored-file archive entry.")
+        if any(parent in files for parent in path.parents):
+            raise SystemExit("Stored-file archive contains a file used as a directory.")
+        if member.isfile():
+            if path in directories:
+                raise SystemExit("Stored-file archive replaces a directory with a file.")
+            files.add(path)
+        else:
+            directories.add(path)
+        directories.update(path.parents)
+        entries.add(path)
+PY
+    sha256sum --check --status SHA256SUMS
+  )
+}
+
+case "${1:-help}" in
+  backup)
+    output=${2:?Usage: ./recovery backup /absolute/backup.age AGE_RECIPIENT}
+    recipient=${3:?Supply an age recipient; keep its private identity elsewhere}
+    [[ $output == /* && ! -e $output && ! -L $output && ! -e $output.partial && ! -L $output.partial ]] || { echo 'Use a new absolute output path.' >&2; exit 1; }
+    command -v age >/dev/null || { echo 'Install age on the operator machine.' >&2; exit 1; }
+    operations=${BACKFILL_OPERATIONS_DIR:-}
+    use_saved_environment
+    "${compose[@]}" stop app
+    [[ -z $("${compose[@]}" ps -q app) ]] || { echo 'Application is still running.' >&2; exit 1; }
+    clients=$("${compose[@]}" exec -T db psql -U postgres -d backfill -Atc "SELECT count(*) FROM pg_stat_activity WHERE datname=current_database() AND backend_type='client backend' AND pid <> pg_backend_pid()")
+    [[ $clients == 0 ]] || { echo 'Other database clients remain; stop every writer before backup.' >&2; exit 1; }
+    snapshot "$work/database.json"
+    "${compose[@]}" exec -T db pg_dump -U postgres -d backfill -Fc > "$work/database.dump"
+    "${compose[@]}" exec -T db pg_dumpall -U postgres --roles-only > "$work/roles.sql"
+    "${compose[@]}" run --rm -T --no-deps app tar czf - -C /data . > "$work/files.tar.gz"
+    "${compose[@]}" run --rm -T --no-deps app cat /app/release.sha256 > "$work/release.sha256"
+    cp .env docker-compose.prod.yml "$work/"
+    if [[ -n $operations ]]; then cp -R -- "$operations" "$work/operations"; fi
+    (cd "$work" && find . -type f ! -name SHA256SUMS -printf '%P\0' | sort -z | xargs -0 sha256sum > SHA256SUMS)
+    tar -C "$work" -cf - . | age -r "$recipient" -o "$output.partial"
+    mv -- "$output.partial" "$output"
+    python3 - "$output" <<'PY'
+from pathlib import Path
+import os
+import sys
+path = Path(sys.argv[1])
+with path.open("rb") as archive:
+    os.fsync(archive.fileno())
+directory = os.open(path.parent, os.O_DIRECTORY)
+try:
+    os.fsync(directory)
+finally:
+    os.close(directory)
+PY
+    echo 'Encrypted backup complete. App remains stopped.'
+    ;;
+  verify)
+    verify_archive "${2:?Supply archive}" "${3:?Supply identity}"
+    echo 'Encrypted checkpoint and checksums verified.'
+    ;;
+  restore)
+    archive=${2:?Usage: ./recovery restore /absolute/backup.age /absolute/identity}
+    identity=${3:?Supply the age identity file}
+    [[ ! -e .env ]] || { echo 'Restore requires a fresh directory with no .env.' >&2; exit 1; }
+    [[ -n $project ]] || { echo 'Set a new unused COMPOSE_PROJECT_NAME.' >&2; exit 1; }
+    existing=$("$engine" ps -aq --filter "label=com.docker.compose.project=$project")
+    [[ -z $existing ]] || { echo 'Compose project already exists; refusing restore.' >&2; exit 1; }
+    volumes=$("$engine" volume ls -q --filter "label=com.docker.compose.project=$project")
+    [[ -z $volumes ]] || { echo 'Compose project already has volumes; refusing restore.' >&2; exit 1; }
+    verify_archive "$archive" "$identity"
+    cp "$work/content/.env" .env
+    cp "$work/content/docker-compose.prod.yml" docker-compose.prod.yml
+    use_saved_environment
+    "${compose[@]}" up -d db
+    ready=false
+    for _ in {1..90}; do
+      if "${compose[@]}" exec -T db pg_isready -h 127.0.0.1 -U postgres -d backfill >/dev/null; then ready=true; break; fi
+      sleep 1
+    done
+    [[ $ready == true ]] || { echo 'Restored database did not become ready.' >&2; exit 1; }
+    tables=$("${compose[@]}" exec -T db psql -U postgres -d backfill -Atc "SELECT count(*) FROM pg_tables WHERE schemaname='public'")
+    [[ $tables == 0 ]] || { echo 'Destination database is not empty; refusing restore.' >&2; exit 1; }
+    "${compose[@]}" run --rm -T --no-deps app sh -c 'test -z "$(find /data -type f -o -type l)"'
+    sed '/^CREATE ROLE postgres;$/d' "$work/content/roles.sql" | "${compose[@]}" exec -T db psql -U postgres -d backfill -v ON_ERROR_STOP=1
+    "${compose[@]}" exec -T db pg_restore -U postgres -d backfill --exit-on-error < "$work/content/database.dump"
+    "${compose[@]}" run --rm -T --no-deps app tar xzf - -C /data < "$work/content/files.tar.gz"
+    "${compose[@]}" run --rm -T --no-deps app cat /app/release.sha256 > "$work/actual-release.sha256"
+    cmp "$work/content/release.sha256" "$work/actual-release.sha256"
+    "${compose[@]}" run --rm -T --no-deps app tar dzf - -C /data < "$work/content/files.tar.gz"
+    snapshot "$work/restored.json"
+    cmp "$work/content/database.json" "$work/restored.json"
+    echo 'Restore verified: release, files, all database tables and encrypted values. App and workers remain stopped.'
+    ;;
+  *) echo 'Usage: ./recovery backup PATH RECIPIENT | verify PATH IDENTITY | restore PATH IDENTITY'; exit 1 ;;
+esac

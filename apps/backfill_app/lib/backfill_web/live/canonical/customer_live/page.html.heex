@@ -1,0 +1,173 @@
+<%!-- Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only --%>
+
+<Layouts.app {assigns}>
+  <ListPageLayout.assistant_context type="customer" id={@selected_customer && @selected_customer.id} />
+  <ListPageLayout.list_page_layout
+    title="Customers"
+    total_count={@total_count}
+    selected_count={MapSet.size(@selected_ids)}
+    actions={CustomerListConfig.bulk_actions()}
+    show_detail={@selected_customer != nil || @form_mode != nil}
+    page={@page}
+    total_pages={@total_pages}
+    per_page={@per_page}
+    record_name="customers"
+  >
+    <:primary_action>
+      <ListPageLayout.new_record_link patch={~p"/customers/new"} label="New Customer" />
+    </:primary_action>
+
+    <:toolbar>
+      <ListPageLayout.list_toolbar
+        config={CustomerListConfig}
+        scope={:customers}
+        columns={CustomerListConfig.columns()}
+        visible_columns={@visible_columns}
+        group_by={@group_by}
+        sort_field={@sort_field}
+        sort_dir={@sort_dir}
+        saved_views={@saved_views}
+        selected_view_id={@selected_view_id}
+        show_save_modal={@show_save_modal}
+      />
+    </:toolbar>
+
+    <:filters>
+      <TableFilters.table_filters
+        filters={@filters}
+        filter_config={CustomerListConfig.filter_config()}
+      />
+    </:filters>
+
+    <:table>
+      <div class={["flex-1 flex flex-col min-h-0", @import_job_id && "pt-3 px-3"]}>
+        <ListPageLayout.import_job_filter_banner :if={@import_job_id} path="/customers" />
+        <DataTable.data_table
+          id="customers-table"
+        records={if @group_by, do: @grouped_customers || %{}, else: @customers}
+        columns={ListViewConfig.get_visible_columns(CustomerListConfig, @visible_columns)}
+        selected_ids={@selected_ids}
+        selected_id={@selected_id}
+        sort_field={@sort_field}
+        sort_dir={@sort_dir}
+        group_by={@group_by}
+        collapsed_groups={@collapsed_groups}
+        show_detail={@selected_customer != nil}
+        empty_icon="hero-user-group"
+        empty_title="No customers found"
+        empty_subtitle="Try adjusting your filters or add a new customer"
+      >
+        <:row :let={customer}>
+          <.customer_cells customer={customer} visible_columns={@visible_columns} />
+        </:row>
+        <:group_header :let={%{group_key: group_key}}>
+          <.group_label group_by={@group_by} group_key={group_key} />
+        </:group_header>
+      </DataTable.data_table>
+      </div>
+    </:table>
+
+    <:detail>
+      <%= if @form_mode do %>
+        <DetailPane.detail_pane
+          title={if @form_mode == :new, do: "New Customer", else: "Edit #{@selected_customer && @selected_customer.name}"}
+          breadcrumbs={[{"Customers", ~p"/customers"}]}
+          expanded={@detail_expanded}
+          on_toggle_expand="toggle_detail_expand"
+        >
+          <:actions></:actions>
+          <EditorForm.customer_form form={@form} form_mode={@form_mode} tenant={@tenant} selected_customer={@selected_customer} actor={@actor} />
+          <:footer>
+            <DetailPaneFooter.detail_pane_footer
+              form_id="customer-form"
+              submitting={@submitting}
+              cancel_path={~p"/customers"}
+            />
+          </:footer>
+        </DetailPane.detail_pane>
+      <% else %>
+        <%= if @selected_customer do %>
+          <DetailPane.detail_pane
+            title={@selected_customer.name}
+            breadcrumbs={[{"Customers", ~p"/customers"}]}
+            expanded={@detail_expanded}
+            on_toggle_expand="toggle_detail_expand"
+          >
+            <:actions>
+            </:actions>
+
+            <div id="customer-show" class="h-full">
+              <RecordPage.record_page
+                tenant={@tenant}
+                record={@selected_customer}
+                resource_type={:customer}
+                display_id={@selected_customer.name}
+                status="active"
+                source={@selected_customer.source_system}
+                active_tab={@active_tab}
+              actor={@actor}
+              >
+                <:header_subtitle>
+                  <%= if @selected_customer.email do %>
+                    {@selected_customer.email}
+                  <% end %>
+                </:header_subtitle>
+
+                <:core_actions>
+                  <.link patch={~p"/customers/#{@selected_customer.id}/edit"} class="btn btn-ghost btn-sm gap-1">
+                    <.icon name="hero-pencil-square" class="size-4" />
+                    Edit
+                  </.link>
+                </:core_actions>
+
+                <:overview_content>
+                  <.overview_tab
+                    tenant={@tenant}
+                    actor={@actor}
+                    customer={@selected_customer}
+                    invoices={@customer_invoices}
+                    payments={@customer_payments}
+                    credit_memos={@customer_credit_memos}
+                    sales_receipts={@customer_sales_receipts}
+                    refund_receipts={@customer_refund_receipts}
+                    invoice_count={@customer_invoice_count}
+                    payment_count={@customer_payment_count}
+                    credit_memo_count={@customer_credit_memo_count}
+                    sales_receipt_count={@customer_sales_receipt_count}
+                    refund_receipt_count={@customer_refund_receipt_count}
+                  />
+                </:overview_content>
+
+                <:activity_content>
+                  <.live_component module={ActivityTab} id="activity-tab" timeline={@activity_timeline} tenant={@tenant} actor={@actor} />
+                </:activity_content>
+
+                <:right_rail_core>
+                  <CounterpartyBalancePanel.balance_panel
+                    id="ar-balance"
+                    title="Accounts Receivable"
+                    balance={@ar_balance}
+                    open_count={@open_invoice_count}
+                    open_label="Open Invoices"
+                    default_currency={@selected_customer.currency}
+                  />
+                  <.customer_summary_panel customer={@selected_customer} />
+                </:right_rail_core>
+              </RecordPage.record_page>
+            </div>
+          </DetailPane.detail_pane>
+        <% end %>
+      <% end %>
+    </:detail>
+  </ListPageLayout.list_page_layout>
+
+  <%= if @show_bulk_modal do %>
+    <BulkActionModal.bulk_action_modal
+      action={@pending_bulk_action}
+      selected_records={@selected_records_for_modal}
+      on_confirm="confirm_bulk_action"
+      on_cancel="cancel_bulk_action"
+      record_display_fn={&customer_display/1}
+    />
+  <% end %>
+</Layouts.app>

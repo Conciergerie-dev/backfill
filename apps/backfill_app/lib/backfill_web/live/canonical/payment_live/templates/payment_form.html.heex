@@ -1,0 +1,263 @@
+<%!-- Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only --%>
+
+<div class="p-4">
+  <.form
+    for={@form}
+    id="payment-form"
+    phx-change="validate"
+    phx-submit="save"
+    phx-auto-recover="recover"
+    class="space-y-6"
+  >
+    <input
+      type="hidden"
+      name="_payment_form_command"
+      value={@payment_form_command_token}
+    />
+    <TransactionTotalsPanel.totals_form_layout>
+      <:main>
+        <%!-- Customer Selection --%>
+        <div class="bg-base-200/30 rounded-lg border border-neutral p-4">
+          <h3 class="text-sm font-medium text-base-content mb-4">Customer</h3>
+          <div>
+            <label class="block text-sm font-medium text-base-content/70 mb-1">
+              Customer
+            </label>
+            <.live_component
+              module={SearchableSelect}
+              id="customer-select"
+              name="payment[customer_id]"
+              value={@selected_customer_id}
+              options={Enum.map(@customers, fn c ->
+                %{id: c.id, name: c.name || c.email || truncate_id(c.source_id), secondary: c.email}
+              end)}
+              placeholder="Search customers..."
+              on_select="customer_selected"
+              add_new_label="Add new customer"
+              add_new_event="open_party_creator"
+              add_new_payload={%{party_type: :customer, target: :payment_customer}}
+            />
+          </div>
+        </div>
+
+        <%!-- Payment Details --%>
+        <div class="bg-base-200/30 rounded-lg border border-neutral p-4">
+          <h3 class="text-sm font-medium text-base-content mb-4">Payment Details</h3>
+          <div class="grid grid-cols-2 gap-4">
+            <div>
+              <label class="block text-sm font-medium text-base-content/70 mb-1">
+                Amount <span class="text-error">*</span>
+              </label>
+              <input
+                type="number"
+                name="payment[amount]"
+                value={@form[:amount].value}
+                step="0.01"
+                min="0"
+                required
+                class="w-full px-3 py-2 text-sm border border-neutral rounded-lg bg-base-100 focus:ring-2 focus:ring-primary"
+              />
+            </div>
+
+            <div>
+              <label class="block text-sm font-medium text-base-content/70 mb-1">
+                Currency
+              </label>
+              <.styled_select
+                name="payment[currency]"
+                value={@form[:currency].value}
+                options={BackfillWeb.Live.Canonical.DocumentFormHelpers.currency_options(assigns, @form[:currency].value)}
+              />
+            </div>
+
+            <div>
+              <label class="block text-sm font-medium text-base-content/70 mb-1">
+                Payment Method
+              </label>
+              <.styled_select
+                name="payment[payment_method]"
+                value={@form[:payment_method].value}
+                options={[
+                  {"Check", "check"},
+                  {"ACH / Bank Transfer", "ach"},
+                  {"Wire Transfer", "wire"},
+                  {"Credit/Debit Card", "card"},
+                  {"Cash", "cash"},
+                  {"Other", "other"}
+                ]}
+                prompt="Select method..."
+              />
+            </div>
+
+            <div>
+              <label class="block text-sm font-medium text-base-content/70 mb-1">
+                Payment Date
+              </label>
+              <input
+                type="date"
+                name="payment[occurred_at]"
+                value={@form[:occurred_at].value}
+                class="w-full px-3 py-2 text-sm border border-neutral rounded-lg bg-base-100 focus:ring-2 focus:ring-primary"
+              />
+            </div>
+          </div>
+        </div>
+
+        <%!-- Deposit Account --%>
+        <div class="bg-base-200/30 rounded-lg border border-neutral p-4">
+          <h3 class="text-sm font-medium text-base-content mb-4">Deposit Account</h3>
+          <div>
+            <label class="block text-sm font-medium text-base-content/70 mb-1">
+              Deposit To <span class="text-error">*</span>
+            </label>
+            <.live_component
+              module={SearchableSelect}
+              id="deposit-account-select"
+              name="payment[deposit_account_id]"
+              value={@deposit_account_id}
+              options={@deposit_account_options}
+              placeholder="Select deposit account..."
+              on_select="deposit_account_selected"
+            />
+            <p class="mt-1 text-xs text-base-content/50">
+              Which bank account receives this payment
+            </p>
+          </div>
+        </div>
+
+        <%!-- Invoice Allocation --%>
+        <%= if @selected_customer_id && @selected_customer_id != "" do %>
+          <div class="bg-base-200/30 rounded-lg border border-neutral p-4">
+            <div class="flex items-center justify-between mb-4">
+              <h3 class="text-sm font-medium text-base-content">Apply to Invoices</h3>
+              <%= if Enum.any?(@customer_invoices) do %>
+                <button
+                  type="button"
+                  phx-click="auto_apply"
+                  class="text-xs text-primary hover:underline"
+                >
+                  Auto-apply to oldest first
+                </button>
+              <% end %>
+            </div>
+
+            <p class="text-xs text-base-content/60 mb-3">
+              Automatic invoice allocation supports payments and invoices in the company currency.
+            </p>
+
+            <%= if Enum.empty?(@customer_invoices) do %>
+              <div class="text-center py-6 text-base-content/60">
+                <.icon name="hero-document-text" class="size-8 mx-auto mb-2" />
+                <p class="text-sm">No eligible open invoices for this customer and currency</p>
+                <p class="text-xs mt-1">Payment will be recorded as unapplied credit</p>
+              </div>
+            <% else %>
+              <div class="overflow-x-auto">
+                <table class="w-full text-sm">
+                  <thead>
+                    <tr class="text-xs text-base-content/60 uppercase tracking-wider border-b border-neutral">
+                      <th class="text-center pb-2 w-10">Pay</th>
+                      <th class="text-left pb-2">Invoice</th>
+                      <th class="text-left pb-2">Date</th>
+                      <th class="text-right pb-2 pr-4">Due</th>
+                      <th class="text-right pb-2 w-28">Payment</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-neutral/50">
+                    <%= for invoice <- @customer_invoices do %>
+                      <% allocation_value = Map.get(@allocations, invoice.id, "") %>
+                      <% is_checked = allocation_value != "" && allocation_value != "0" && allocation_value != "0.00" %>
+                      <% balance_due = Map.get(invoice, :balance_due) || invoice.total_amount %>
+                      <tr class="hover:bg-base-200/50">
+                        <td
+                          class="py-2 text-center cursor-pointer"
+                          phx-click="toggle_invoice"
+                          phx-value-invoice-id={invoice.id}
+                          phx-value-amount={Decimal.to_string(balance_due)}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={is_checked}
+                            class="checkbox checkbox-sm checkbox-primary pointer-events-none"
+                            tabindex="-1"
+                          />
+                        </td>
+                        <td class="py-2">
+                          <span class="font-medium">
+                            <%= invoice.document_number || truncate_id(invoice.source_id) %>
+                          </span>
+                        </td>
+                        <td class="py-2 text-base-content/70">
+                          <%= format_date(invoice.document_date) %>
+                        </td>
+                        <td class="py-2 text-right pr-4">
+                          <%= format_amount(balance_due, invoice.currency) %>
+                        </td>
+                        <td class="py-2 text-right">
+                          <input
+                            type="number"
+                            name={"allocation_#{invoice.id}"}
+                            value={allocation_value}
+                            phx-blur="update_allocation"
+                            phx-value-invoice-id={invoice.id}
+                            step="0.01"
+                            min="0"
+                            max={Decimal.to_string(balance_due)}
+                            placeholder="0.00"
+                            class="w-full px-2 py-1 text-sm text-right border border-neutral rounded bg-base-100 focus:ring-2 focus:ring-primary"
+                          />
+                        </td>
+                      </tr>
+                    <% end %>
+                  </tbody>
+                  <tfoot>
+                    <tr class="border-t-2 border-neutral font-medium">
+                      <td colspan="4" class="pt-3 text-right">Total Applied:</td>
+                      <td class="pt-3 text-right">
+                        <span class={Form.allocation_status_class(@allocations, @form[:amount].value)}>
+                          <%= format_amount(Form.total_allocated(@allocations), @form[:currency].value) %>
+                        </span>
+                      </td>
+                    </tr>
+                    <tr class="text-base-content/60">
+                      <td colspan="4" class="pt-1 text-right text-xs">Unapplied:</td>
+                      <td class="pt-1 text-right text-xs">
+                        <%= format_amount(Form.unapplied_amount(@allocations, @form[:amount].value), @form[:currency].value) %>
+                      </td>
+                    </tr>
+                  </tfoot>
+                </table>
+              </div>
+            <% end %>
+          </div>
+        <% end %>
+
+        <%!-- Reference --%>
+        <div class="bg-base-200/30 rounded-lg border border-neutral p-4">
+          <h3 class="text-sm font-medium text-base-content mb-4">Reference</h3>
+          <div>
+            <label class="block text-sm font-medium text-base-content/70 mb-1">
+              Reference Number / Check #
+            </label>
+            <input
+              type="text"
+              name="payment[reference_number]"
+              value={@form[:reference_number].value}
+              placeholder="e.g., Check #1234"
+              class="w-full px-3 py-2 text-sm border border-neutral rounded-lg bg-base-100 focus:ring-2 focus:ring-primary"
+            />
+          </div>
+        </div>
+      </:main>
+
+      <:rail>
+        <.payment_totals_panel
+          form={@form}
+          allocations={@allocations}
+          selected_customer_id={@selected_customer_id}
+          customer_invoices={@customer_invoices}
+        />
+      </:rail>
+    </TransactionTotalsPanel.totals_form_layout>
+  </.form>
+</div>

@@ -1,0 +1,429 @@
+<%!-- Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only --%>
+
+<FullscreenEditor.fullscreen_editor
+  title={@page_title}
+  on_close="close"
+  hook="UnsavedChanges"
+>
+  <:actions>
+    <.action_buttons
+      invoice={@invoice}
+      save_blocked?={TransactionCalculation.save_blocked?(assigns)}
+    />
+  </:actions>
+
+  <:form>
+    <form
+      id="invoice-form"
+      phx-change="validate"
+      phx-submit="save"
+      phx-auto-recover="recover"
+      class="space-y-6"
+    >
+      <input
+        type="hidden"
+        name="_invoice_form_command"
+        value={@invoice_command_token}
+      />
+      <%= if @errors != %{} do %>
+        <div class="bg-error/10 border border-error/30 rounded-lg p-4">
+          <div class="flex items-start gap-2">
+            <span class="hero-exclamation-triangle size-5 text-error shrink-0 mt-0.5" />
+            <div class="text-sm text-error">
+              <p class="font-medium">Please fix the following errors:</p>
+              <ul class="mt-1 list-disc list-inside">
+                <%= for {_field, message} <- @errors do %>
+                  <li>{message}</li>
+                <% end %>
+              </ul>
+            </div>
+          </div>
+        </div>
+      <% end %>
+
+      <%!-- Customer Section --%>
+      <div class="bg-base-100 rounded-lg border border-neutral p-6">
+        <h2 class="text-lg font-medium text-base-content mb-4">Customer</h2>
+
+        <%!-- Customer Dropdown --%>
+        <div class="mb-4">
+          <label class="block text-sm font-medium text-base-content mb-1">
+            Customer <span class="text-error">*</span>
+          </label>
+          <.live_component
+            module={SearchableSelect}
+            id="customer-select"
+            name="invoice[customer_id]"
+            value={@form_data["customer_id"]}
+            options={
+              Enum.map(@customers, fn c ->
+                %{id: c.id, name: c.name, secondary: c.company_name || c.email}
+              end)
+            }
+            placeholder="Search customers..."
+            on_select="customer_selected"
+            add_new_label="Add new customer"
+            add_new_event="open_party_creator"
+            add_new_payload={%{party_type: :customer, target: :invoice_customer}}
+          />
+          <.error_message field="customer_id" errors={@errors} />
+        </div>
+
+        <%!-- Bill To Address Preview --%>
+        <%= if @selected_customer do %>
+          <div class="bg-base-200/50 rounded-lg p-4">
+            <h3 class="text-xs font-medium text-base-content/60 uppercase tracking-wider mb-2">
+              Bill To
+            </h3>
+            <div class="text-sm space-y-0.5">
+              <p class="font-medium">{@selected_customer.name}</p>
+              <%= if @selected_customer.company_name do %>
+                <p>{@selected_customer.company_name}</p>
+              <% end %>
+              <.address_display address={
+                Backfill.Addresses.CalculatorInput.default_billing(@selected_customer)
+              } />
+              <%= if @selected_customer.email do %>
+                <p class="text-base-content/60">{@selected_customer.email}</p>
+              <% end %>
+            </div>
+          </div>
+        <% end %>
+      </div>
+
+      <%!-- Invoice Details Section --%>
+      <div class="bg-base-100 rounded-lg border border-neutral p-6">
+        <h2 class="text-lg font-medium text-base-content mb-4">Invoice Details</h2>
+
+        <div class="grid grid-cols-2 gap-4">
+          <div>
+            <label class="block text-sm font-medium text-base-content mb-1">
+              Invoice Number
+            </label>
+            <input
+              type="text"
+              name="invoice[document_number]"
+              value={@form_data["document_number"]}
+              placeholder="INV-001"
+              class="w-full px-3 py-2 text-sm border border-neutral rounded-lg bg-base-100 focus:ring-2 focus:ring-primary"
+            />
+            <.error_message field="document_number" errors={@errors} />
+          </div>
+
+          <div>
+            <label class="block text-sm font-medium text-base-content mb-1">
+              Status <span class="text-error">*</span>
+            </label>
+            <.styled_select
+              name="invoice[status]"
+              value={@form_data["status"]}
+              options={[{"Draft", "draft"}, {"Open", "open"}, {"Void", "void"}]}
+            />
+          </div>
+
+          <div>
+            <label class="block text-sm font-medium text-base-content mb-1">
+              Invoice Date <span class="text-error">*</span>
+            </label>
+            <input
+              type="date"
+              name="invoice[issued_at]"
+              value={@form_data["issued_at"]}
+              phx-change="update_due_date"
+              class="w-full px-3 py-2 text-sm border border-neutral rounded-lg bg-base-100 focus:ring-2 focus:ring-primary"
+            />
+            <.error_message field="issued_at" errors={@errors} />
+          </div>
+
+          <div>
+            <label class="block text-sm font-medium text-base-content mb-1">
+              Terms
+            </label>
+            <.styled_select
+              name="invoice[terms]"
+              value={@form_data["terms"]}
+              options={
+                Enum.map(Form.terms_options(), fn {value, label, _days} -> {label, value} end)
+              }
+              phx-change="update_due_date"
+            />
+          </div>
+
+          <div>
+            <label class="block text-sm font-medium text-base-content mb-1">
+              Due Date
+            </label>
+            <input
+              type="date"
+              name="invoice[due_at]"
+              value={@form_data["due_at"]}
+              class="w-full px-3 py-2 text-sm border border-neutral rounded-lg bg-base-100 focus:ring-2 focus:ring-primary"
+            />
+          </div>
+
+          <div>
+            <label class="block text-sm font-medium text-base-content mb-1">
+              Currency <span class="text-error">*</span>
+            </label>
+            <.styled_select
+              name="invoice[currency]"
+              value={@form_data["currency"]}
+              options={
+                BackfillWeb.Live.Canonical.DocumentFormHelpers.currency_options(
+                  assigns,
+                  @form_data["currency"]
+                )
+              }
+            />
+            <.error_message field="currency" errors={@errors} />
+          </div>
+        </div>
+      </div>
+
+      <%!-- Dimensions --%>
+      <%= if @classes != [] or @locations != [] do %>
+        <div class="bg-base-100 rounded-lg border border-neutral p-6">
+          <h2 class="text-lg font-medium text-base-content mb-4">Dimensions</h2>
+          <DocumentDimensions.fields classes={@classes} locations={@locations} dimension_class={@dimension_class} dimension_location={@dimension_location} />
+        </div>
+      <% end %>
+
+      <%!-- Line Items (Variant B spreadsheet grid) --%>
+      <LineItemsGrid.grid
+        id="invoice-lines-grid"
+        line_items={@line_items}
+        columns={
+          LineItemsColumns.editor_columns(&LineItemsColumns.invoice_columns/1, @dimensions_per_line,
+            items: @items,
+            classes: @classes,
+            locations: @locations
+          )
+        }
+        visible_columns={@visible_columns}
+        picker_open={@picker_open}
+        currency={@form_data["currency"]}
+        field_prefix="lines"
+        add_item_label="Add new item"
+        add_item_event="show_item_panel"
+        removed_line_notice={@removed_line && "Line #{@removed_line.index + 1} removed"}
+        undo_remove_event="undo_remove_line"
+      />
+      <.error_message field="lines" errors={@errors} />
+
+      <TransactionTotalsPanel.transaction_totals_panel
+        id="invoice-totals-panel"
+        title="Draft totals"
+        variant={:form}
+        calculation={@calculation}
+        currency={@form_data["currency"]}
+        line_items={@line_items}
+        status={@calculation_status}
+        stale={@calculation_stale?}
+        show_recalculate={true}
+        show_recalculate_button={false}
+        recalculate_event="recalculate"
+      />
+
+      <%!-- Attachment --%>
+      <div class="bg-base-100 rounded-lg border border-neutral p-6">
+        <h2 class="text-lg font-medium text-base-content mb-4">Attachment</h2>
+
+        <%!-- Existing Attachment --%>
+        <%= if @existing_attachment do %>
+          <div class="flex items-center gap-3 p-3 bg-base-200/50 rounded-lg mb-4">
+            <span class="hero-document size-5 text-base-content/60" />
+            <span class="text-sm flex-1">{@existing_attachment.filename}</span>
+            <button
+              type="button"
+              phx-click="remove_existing_attachment"
+              class="text-error/60 hover:text-error"
+            >
+              <span class="hero-x-mark size-4" />
+            </button>
+          </div>
+        <% end %>
+
+        <%!-- Upload Area --%>
+        <div
+          class="border-2 border-dashed border-neutral rounded-lg p-6 text-center"
+          phx-drop-target={@uploads.attachment.ref}
+        >
+          <.live_file_input upload={@uploads.attachment} class="hidden" />
+
+          <%= if Enum.empty?(@uploads.attachment.entries) do %>
+            <div class="space-y-2">
+              <span class="hero-arrow-up-tray size-8 text-base-content/40 mx-auto" />
+              <p class="text-sm text-base-content/60">
+                Drag and drop a file, or
+                <label
+                  for={@uploads.attachment.ref}
+                  class="text-primary cursor-pointer hover:underline"
+                >
+                  browse
+                </label>
+              </p>
+              <p class="text-xs text-base-content/40">
+                PDF, images, or documents up to 10MB
+              </p>
+            </div>
+          <% else %>
+            <%= for entry <- @uploads.attachment.entries do %>
+              <div class="flex items-center gap-3">
+                <span class="hero-document size-5 text-base-content/60" />
+                <span class="text-sm flex-1 text-left">{entry.client_name}</span>
+                <span class="text-xs text-base-content/40">
+                  {Float.round(entry.client_size / 1_000_000, 2)} MB
+                </span>
+                <button
+                  type="button"
+                  phx-click="cancel_upload"
+                  phx-value-ref={entry.ref}
+                  class="text-error/60 hover:text-error"
+                >
+                  <span class="hero-x-mark size-4" />
+                </button>
+              </div>
+
+              <%= for err <- upload_errors(@uploads.attachment, entry) do %>
+                <p class="text-xs text-error mt-2">{upload_error_to_string(err)}</p>
+              <% end %>
+            <% end %>
+          <% end %>
+        </div>
+      </div>
+    </form>
+  </:form>
+
+  <:preview>
+    <InvoicePreview.invoice_preview
+      form_data={@form_data}
+      customer={@selected_customer}
+      line_items={@line_items}
+      tenant={@tenant}
+      calculation={@calculation}
+      calculation_stale?={@calculation_stale?}
+    />
+  </:preview>
+</FullscreenEditor.fullscreen_editor>
+
+<.live_component
+  module={PartyCreatorPane}
+  id={PartyCreatorPane.component_id()}
+  tenant={@tenant}
+  actor={@actor}
+/>
+
+<%!-- Add Item Side Panel --%>
+<%= if @show_item_panel do %>
+  <SlideOutPanel.slide_out_panel
+    title="Add Item"
+    subtitle="Create a new product or service"
+    on_close="close_item_panel"
+    size="md"
+  >
+    <.live_component
+      module={BackfillWeb.Components.ItemFormPanel}
+      id="invoice-item-form"
+      tenant={@tenant}
+      actor={@actor}
+      initial_name={@item_panel_prefill_name}
+      on_cancel="close_item_panel"
+    />
+  </SlideOutPanel.slide_out_panel>
+<% end %>
+
+<%!-- Add Account Nested Panel --%>
+<%= if @show_account_panel do %>
+  <SlideOutPanel.slide_out_panel
+    title="Add Account"
+    subtitle={"New #{account_type_label(@account_panel_field)} account"}
+    on_close="close_account_panel"
+    size="md"
+    z_index="75"
+    id="account-panel"
+  >
+    <div class="p-6 space-y-4">
+      <%= if @account_error do %>
+        <div class="bg-error/10 border border-error/30 rounded-lg px-4 py-3 flex items-start gap-2">
+          <span class="hero-exclamation-triangle size-5 text-error shrink-0 mt-0.5" />
+          <p class="text-sm text-error">{@account_error}</p>
+        </div>
+      <% end %>
+
+      <div>
+        <label class="block text-sm font-medium text-base-content/70 mb-1">
+          Account Name <span class="text-error">*</span>
+        </label>
+        <input
+          type="text"
+          phx-blur="update_account_form"
+          phx-value-field="name"
+          value={@account_form["name"]}
+          placeholder="e.g., Consulting Revenue"
+          class="w-full px-3 py-2 text-sm border border-neutral rounded-lg bg-base-100 focus:ring-2 focus:ring-primary"
+        />
+      </div>
+
+      <div>
+        <label class="block text-sm font-medium text-base-content/70 mb-1">
+          Account Code
+        </label>
+        <input
+          type="text"
+          phx-blur="update_account_form"
+          phx-value-field="code"
+          value={@account_form["code"]}
+          placeholder="Auto-generated if blank"
+          class="w-full px-3 py-2 text-sm border border-neutral rounded-lg bg-base-100 focus:ring-2 focus:ring-primary"
+        />
+      </div>
+
+      <div>
+        <label class="block text-sm font-medium text-base-content/70 mb-1">
+          Sub-type
+        </label>
+        <.styled_select
+          name="account_sub_type"
+          value={@account_form["sub_type"]}
+          options={@account_sub_type_options}
+          phx-change="update_account_sub_type"
+        />
+      </div>
+
+      <div>
+        <label class="block text-sm font-medium text-base-content/70 mb-1">
+          Parent Account
+        </label>
+        <.live_component
+          module={SearchableSelect}
+          id="account-parent-select"
+          name="account_parent"
+          value={@account_form["parent_account_id"]}
+          options={@account_parent_options}
+          placeholder="None (top-level)"
+          on_select="account_parent_selected"
+          allow_clear={true}
+          class="text-sm"
+        />
+      </div>
+    </div>
+
+    <:footer>
+      <button
+        type="button"
+        phx-click="close_account_panel"
+        class="px-4 py-2 text-sm font-medium rounded-full bg-base-300 hover:bg-base-200 transition"
+      >
+        Cancel
+      </button>
+      <button
+        type="button"
+        phx-click="save_account"
+        disabled={@account_submitting}
+        class="px-4 py-2 text-sm font-medium rounded-full bg-primary text-primary-content hover:bg-primary/90 transition disabled:opacity-50"
+      >
+        {if @account_submitting, do: "Saving...", else: "Add Account"}
+      </button>
+    </:footer>
+  </SlideOutPanel.slide_out_panel>
+<% end %>

@@ -1,0 +1,63 @@
+<%!-- Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only --%>
+
+<.slide_out_panel
+  title="Bulk Categorize"
+  on_close="close_bulk_categorize"
+  id="bulk-categorize-panel"
+>
+  <:header_extra>
+    <div class="px-6 py-4 bg-primary/10 border-b border-neutral">
+      <div class="flex items-center gap-2">
+        <.icon name="hero-check-circle" class="size-5 text-primary" />
+        <span class="font-medium text-base-content">
+          {@selected_count} transactions selected
+        </span>
+      </div>
+      <p class="text-sm text-base-content/60 mt-1">
+        Apply the same category and account to all selected transactions.
+      </p>
+    </div>
+  </:header_extra>
+
+  <form
+    id="bulk-categorize-form"
+    phx-submit="save_bulk_categorization"
+    phx-change="update_categorize_form"
+    class="px-6 py-4 space-y-4"
+  >
+    <!-- Transaction Type Selector -->
+    <.transaction_type_selector form={@form} />
+
+<!-- Searchable Account Selector -->
+    <div>
+      <label class="label">
+        <span class="label-text font-medium">{@account_label}</span>
+      </label>
+      <.live_component
+        module={SearchableSelect}
+        id="bulk-account-select"
+        name="account_code"
+        value={@current_account_value}
+        options={@filtered_accounts}
+        placeholder="Search accounts..."
+        on_select="bulk_account_selected"
+      />
+    </div>
+
+<!-- Category Input -->
+    <.category_input form={@form} />
+  </form>
+
+  <:footer>
+    <button type="button" phx-click="close_bulk_categorize" class="btn btn-ghost">
+      Cancel
+    </button>
+    <button
+      type="button"
+      phx-click="save_bulk_categorization"
+      class="btn btn-primary"
+    >
+      <.icon name="hero-check" class="size-4 mr-1" /> Categorize {@selected_count} Transactions
+    </button>
+  </:footer>
+</.slide_out_panel>

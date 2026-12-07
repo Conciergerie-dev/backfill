@@ -1,0 +1,65 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "urn:backfill:schema:contribution:v1",
+  "title": "Contribution",
+  "description": "Stripe Climate and other contribution donations",
+  "type": "object",
+  "required": ["source_id", "connection_id", "amount", "currency", "program"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "description": "Schema version for this document"
+    },
+    "id": {
+      "type": ["string", "null"],
+      "description": "Canonical prefixed ID (e.g., con_abc123...), generated if not provided"
+    },
+    "source_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Original ID from source system"
+    },
+    "source_system": { "type": "string" },
+    "connection_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Required connection ID for multi-instance support"
+    },
+    "amount": { "type": "string", "pattern": "^-?\\d+(\\.\\d+)?$" },
+    "currency": { "type": "string", "minLength": 3, "maxLength": 3 },
+    "program": {
+      "type": "string",
+      "description": "Contribution program: climate, frontier, other"
+    },
+    "status": { "type": ["string", "null"], "default": "completed" },
+    "description": { "type": ["string", "null"] },
+    "metric_tons": {
+      "type": ["string", "null"],
+      "pattern": "^-?\\d+(\\.\\d+)?$",
+      "description": "Carbon offset metric tons for climate contributions"
+    },
+    "delivery_year": {
+      "type": ["integer", "null"],
+      "description": "Expected delivery year for carbon removal"
+    },
+    "balance_transaction_id": { "type": ["string", "null"] },
+    "payout_id": { "type": ["string", "null"] },
+    "source_currency": {
+      "type": ["string", "null"],
+      "minLength": 3,
+      "maxLength": 3
+    },
+    "settlement_currency": {
+      "type": ["string", "null"],
+      "minLength": 3,
+      "maxLength": 3
+    },
+    "exchange_rate": {
+      "type": ["string", "null"],
+      "pattern": "^-?\\d+(\\.\\d+)?$"
+    },
+    "created_at": { "type": "string", "format": "date-time" },
+    "source_metadata": { "type": "object" },
+    "metadata": { "type": "object" }
+  }
+}

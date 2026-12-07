@@ -1,0 +1,46 @@
+{
+  "name": "@backfill-io/api-client",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Generated TypeScript client for the Backfill REST API",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/backfill-io/backfill.git",
+    "directory": "packages/api-client"
+  },
+  "homepage": "https://github.com/backfill-io/backfill/tree/main/packages/api-client#readme",
+  "bugs": {
+    "url": "https://github.com/backfill-io/backfill/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./generated": {
+      "types": "./dist/generated/openapi.d.ts",
+      "default": "./dist/generated/openapi.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "generate": "node scripts/generate-openapi-client.mjs",
+    "check:generated": "node scripts/generate-openapi-client.mjs --check",
+    "build": "tsc",
+    "prepublishOnly": "pnpm run check:generated && pnpm build",
+    "prepack": "node ../../scripts/prepare_api_client.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.4"
+  },
+  "license": "AGPL-3.0-only"
+}

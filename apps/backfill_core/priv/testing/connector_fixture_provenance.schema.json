@@ -1,0 +1,76 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/backfill-io/backfill/main/apps/backfill_core/priv/testing/connector_fixture_provenance.schema.json",
+  "title": "Connector fixture provenance v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "fixtureId", "provider", "environment", "sourceKind", "sourceUrl", "capturedOn", "freshnessDays", "requestSha256", "redaction", "amountUnit", "currencies", "currencyCapabilities", "expected"],
+  "properties": {
+    "version": { "const": 1 },
+    "fixtureId": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_/-]*$" },
+    "provider": { "type": "string" },
+    "environment": { "type": "string", "enum": ["synthetic", "sandbox", "documentation"] },
+    "sourceKind": { "type": "string", "enum": ["synthetic", "sandbox-captured", "documentation-derived"] },
+    "sourceUrl": { "type": "string", "format": "uri" },
+    "capturedOn": { "type": "string", "format": "date" },
+    "freshnessDays": { "type": "integer", "minimum": 1 },
+    "requestSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "redaction": {
+      "type": "object",
+      "required": ["policy", "verified"],
+      "properties": {
+        "policy": { "const": "allowlist-v1" },
+        "verified": { "const": true }
+      }
+    },
+    "amountUnit": { "type": "string", "enum": ["major", "minor", "provider-native"] },
+    "currencies": { "type": "array", "minItems": 1, "items": { "type": "string", "pattern": "^[A-Z]{3}$" } },
+    "currencyCapabilities": { "type": "object" },
+    "expected": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["documentTypes", "posting", "responseStatus", "canonicalPayloadSha256"],
+      "properties": {
+        "documentTypes": { "type": "array", "items": { "type": "string" } },
+        "posting": { "type": "string", "enum": ["posted", "not-applicable", "expected-quarantine"] },
+        "responseStatus": { "type": "integer", "minimum": 100, "maximum": 599 },
+        "canonicalPayloadSha256": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+        },
+        "skippedRecords": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["documentType", "sourceId", "reason"],
+            "properties": {
+              "documentType": { "type": "string", "minLength": 1 },
+              "sourceId": { "type": "string", "minLength": 1 },
+              "reason": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "auditWarnings": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string" }
+        },
+        "auditWarningReasons": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "documentTypes": { "maxItems": 0 } } },
+          "then": {
+            "required": ["skippedRecords"],
+            "properties": { "skippedRecords": { "minItems": 1 } }
+          }
+        }
+      ]
+    }
+  }
+}

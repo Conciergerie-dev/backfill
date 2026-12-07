@@ -1,0 +1,13 @@
+<%!-- Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only --%>
+
+<Layouts.app
+  flash={@flash}
+  current_page={@current_page}
+  mode={assigns[:mode] || :build}
+  current_user={@current_user}
+  company={assigns[:selected_tenant]}
+  fullscreen={assigns[:fullscreen] || false}
+  impersonating_as={assigns[:impersonating_as]}
+>
+  {@inner_content}
+</Layouts.app>

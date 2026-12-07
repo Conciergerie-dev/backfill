@@ -1,0 +1,65 @@
+<%!-- Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only --%>
+
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="csrf-token" content={get_csrf_token()} />
+    <.head_icons />
+    <.live_title default="Backfill" suffix=" • Backfill">
+      {assigns[:page_title]}
+    </.live_title>
+    <script nonce={@conn.assigns[:csp_nonce]} phx-no-curly-interpolation>
+      (() => {
+        const getSystemTheme = () =>
+          window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark"
+
+        try {
+          const themeChoice = localStorage.getItem("phx:theme") || "system"
+          const theme = themeChoice === "system" ? getSystemTheme() : themeChoice
+
+          document.documentElement.setAttribute("data-theme-choice", themeChoice)
+          document.documentElement.setAttribute("data-theme", theme)
+        } catch (_error) {
+          document.documentElement.setAttribute("data-theme-choice", "system")
+          document.documentElement.setAttribute("data-theme", getSystemTheme())
+        }
+      })()
+    </script>
+    <link phx-track-static rel="stylesheet" href={~p"/assets/css/app.css"} />
+    <script defer phx-track-static type="text/javascript" src={~p"/assets/js/app.js"}>
+    </script>
+  </head>
+  <body class="h-screen">
+    {@inner_content}
+    <%!-- Global Command Palette (⌘K) - persists across navigation --%>
+    <%= if assigns[:current_user] && Plug.Conn.get_session(@conn, :user_token) do %>
+      {live_render(@conn, BackfillWeb.CommandPaletteLive,
+        id: "command-palette",
+        sticky: true,
+        session: %{
+          "user_token" => Plug.Conn.get_session(@conn, :user_token),
+          "current_tenant_id" => assigns[:current_tenant_id]
+        }
+      )}
+    <% end %>
+    <%= if assigns[:current_user] && assigns[:actor] && (is_nil(@conn.status) || @conn.status < 400) do %>
+      {live_render(@conn, BackfillWeb.ChatPanelLive,
+        id: "assistant-chat", sticky: true,
+        session: Plug.Conn.get_session(@conn) |> Map.take(["user_token", "current_user_id", "current_tenant_id"])
+      )}
+    <% end %>
+    <%!-- Sticky Upload Panel - persists across navigation --%>
+    <%= if assigns[:current_user] && Plug.Conn.get_session(@conn, :user_token) && Backfill.Permissions.has_permission?(assigns[:actor], "finance:write") do %>
+      {live_render(@conn, BackfillWeb.UploadPanelLive,
+        id: "upload-panel",
+        sticky: true,
+        session: %{
+          "user_token" => Plug.Conn.get_session(@conn, :user_token),
+          "current_tenant_id" => assigns[:current_tenant_id]
+        }
+      )}
+    <% end %>
+  </body>
+</html>

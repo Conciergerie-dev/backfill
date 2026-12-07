@@ -1,0 +1,274 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule BackfillWeb.Api.Customers.ControllerTest do
+  use BackfillWeb.ConnCase, async: true
+
+  import Backfill.ApiClientsFixtures
+
+  alias Backfill.Domains.Finance
+
+  describe "GET /v1/customers" do
+    test "returns empty list when no customers", %{conn: conn} do
+      client = api_client_fixture()
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> get("/v1/customers")
+
+      assert %{
+               "object" => "list",
+               "data" => [],
+               "pagination" => %{"page" => 1, "limit" => 50}
+             } = json_response(conn, 200)
+    end
+
+    test "returns customers list", %{conn: conn} do
+      client = api_client_fixture()
+      _customer = customer_fixture(client.tenant)
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> get("/v1/customers")
+
+      assert %{
+               "object" => "list",
+               "data" => [customer],
+               "pagination" => _
+             } = json_response(conn, 200)
+
+      assert customer["object"] == "customer"
+      assert customer["data"]["name"] == "Test Customer"
+    end
+
+    test "filters by name", %{conn: conn} do
+      client = api_client_fixture()
+      _alice = customer_fixture(client.tenant, %{"name" => "Alice Smith"})
+      _bob = customer_fixture(client.tenant, %{"name" => "Bob Jones"})
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> get("/v1/customers?name=Alice")
+
+      assert %{"data" => customers} = json_response(conn, 200)
+      assert length(customers) == 1
+      assert hd(customers)["data"]["name"] == "Alice Smith"
+    end
+
+    test "respects pagination params", %{conn: conn} do
+      client = api_client_fixture()
+
+      for i <- 1..3 do
+        customer_fixture(client.tenant, %{"name" => "Customer #{i}"})
+      end
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> get("/v1/customers?limit=2&page=1")
+
+      assert %{
+               "data" => customers,
+               "pagination" => %{"page" => 1, "limit" => 2}
+             } = json_response(conn, 200)
+
+      assert length(customers) == 2
+    end
+
+    test "rejects malformed pagination params", %{conn: conn} do
+      client = api_client_fixture()
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> get("/v1/customers?limit=abc&page=0")
+
+      assert %{
+               "status" => "error",
+               "code" => "validation_error",
+               "details" => %{
+                 "limit" => "must be an integer",
+                 "page" => "must be greater than or equal to 1"
+               }
+             } = json_response(conn, 422)
+    end
+
+    test "returns 401 without valid auth", %{conn: conn} do
+      conn = get(conn, "/v1/customers")
+      assert json_response(conn, 401)
+    end
+  end
+
+  describe "GET /v1/customers/:id" do
+    test "returns a single customer", %{conn: conn} do
+      client = api_client_fixture()
+      customer = customer_fixture(client.tenant)
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> get("/v1/customers/#{customer.id}")
+
+      response = json_response(conn, 200)
+      assert response["object"] == "customer"
+      assert response["id"] == customer.id
+      assert response["data"]["name"] == "Test Customer"
+    end
+
+    test "returns 404 for non-existent customer", %{conn: conn} do
+      client = api_client_fixture()
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> get("/v1/customers/#{Ecto.UUID.generate()}")
+
+      assert %{"status" => "error", "code" => "not_found"} = json_response(conn, 404)
+    end
+  end
+
+  describe "POST /v1/customers" do
+    test "requires finance write scope", %{conn: conn} do
+      client = api_client_fixture(%{scopes: ["finance:read"]})
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> post("/v1/customers", %{})
+
+      assert %{
+               "status" => "error",
+               "code" => "forbidden",
+               "message" => "This endpoint requires the 'finance:write' scope"
+             } = json_response(conn, 403)
+    end
+  end
+
+  describe "PUT /v1/customers/:id" do
+    test "requires finance write scope", %{conn: conn} do
+      client = api_client_fixture(%{scopes: ["finance:read"]})
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> put("/v1/customers/#{Ecto.UUID.generate()}", %{})
+
+      assert %{
+               "status" => "error",
+               "code" => "forbidden",
+               "message" => "This endpoint requires the 'finance:write' scope"
+             } = json_response(conn, 403)
+    end
+
+    test "updates customer billing and shipping addresses in the update action", %{conn: conn} do
+      client = api_client_fixture()
+      customer = customer_fixture(client.tenant)
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> put("/v1/customers/#{customer.id}", %{
+          "billing_address" => %{
+            "line1" => "100 Billing Way",
+            "city" => "Austin",
+            "state" => "TX"
+          },
+          "shipping_address" => %{
+            "line1" => "200 Shipping St",
+            "city" => "Dallas",
+            "state" => "TX"
+          }
+        })
+
+      assert %{"object" => "customer"} = json_response(conn, 200)
+
+      assert {:ok, [billing]} =
+               Finance.get_default_billing_address("customer", customer.id,
+                 tenant: client.tenant.id
+               )
+
+      assert {:ok, [shipping]} =
+               Finance.get_default_shipping_address("customer", customer.id,
+                 tenant: client.tenant.id
+               )
+
+      assert billing.line1 == "100 Billing Way"
+      assert billing.city == "Austin"
+      assert shipping.line1 == "200 Shipping St"
+      assert shipping.city == "Dallas"
+    end
+  end
+
+  describe "DELETE /v1/customers/:id" do
+    test "requires finance write scope", %{conn: conn} do
+      client = api_client_fixture(%{scopes: ["finance:read"]})
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> delete("/v1/customers/#{Ecto.UUID.generate()}")
+
+      assert %{
+               "status" => "error",
+               "code" => "forbidden",
+               "message" => "This endpoint requires the 'finance:write' scope"
+             } = json_response(conn, 403)
+    end
+
+    test "deletes a customer", %{conn: conn} do
+      client = api_client_fixture()
+      customer = customer_fixture(client.tenant)
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> delete("/v1/customers/#{customer.id}")
+
+      response = json_response(conn, 200)
+      assert response["object"] == "customer"
+      assert response["deleted"] == true
+    end
+
+    test "returns 404 for non-existent customer", %{conn: conn} do
+      client = api_client_fixture()
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> delete("/v1/customers/#{Ecto.UUID.generate()}")
+
+      assert %{"status" => "error", "code" => "not_found"} = json_response(conn, 404)
+    end
+  end
+
+  defp customer_fixture(tenant, attrs \\ %{}) do
+    {:ok, customer} =
+      Finance.create_canonical_customer(
+        %{
+          tenant_id: tenant.id,
+          canonical:
+            Map.merge(
+              %{
+                "source_id" => "test-cust-#{System.unique_integer([:positive])}",
+                "source_system" => "test",
+                "name" => "Test Customer",
+                "currency" => "USD"
+              },
+              attrs
+            )
+        },
+        tenant: tenant.id,
+        authorize?: false
+      )
+
+    customer
+  end
+
+  defp bearer_auth(conn, client) do
+    conn
+    |> put_req_header("authorization", "Bearer #{client.token}")
+    |> put_req_header("content-type", "application/json")
+  end
+end

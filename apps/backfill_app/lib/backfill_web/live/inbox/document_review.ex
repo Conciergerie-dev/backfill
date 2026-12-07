@@ -1,0 +1,665 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule BackfillWeb.InboxLive.DocumentReview do
+  @moduledoc """
+  Pure function components for document review UI in the inbox.
+
+  Renders form variants for invoice, receipt, bank statement, and extraction-failed
+  document types, plus a sticky footer with action buttons.
+  """
+  use Phoenix.Component
+
+  import BackfillWeb.Components.AddressDisplay
+  import BackfillWeb.CoreComponents, only: [icon: 1]
+
+  alias Backfill.DocumentExtractionEvidence
+  alias BackfillWeb.Components.LineItemsColumns
+  alias BackfillWeb.Components.LineItemsEditor
+  alias BackfillWeb.Components.LineItemsGrid
+  alias BackfillWeb.Components.PartyCreatorPane
+  alias BackfillWeb.Components.SearchableSelect
+  alias BackfillWeb.Components.TransactionTotalsPanel
+  alias BackfillWeb.Helpers.Formatting
+  alias BackfillWeb.Live.Canonical.DocumentFormHelpers
+
+  @default_line_visible_columns LineItemsColumns.default_visible(:invoice)
+
+  # ============================================================================
+  # Public Components
+  # ============================================================================
+
+  @doc """
+  Dispatcher component — renders the correct form based on `metadata["document_type"]`.
+  """
+  attr(:task, :map, required: true)
+  attr(:document_form, :map, default: %{})
+  attr(:selected_transaction_ids, :any, default: MapSet.new())
+  attr(:bank_accounts, :list, default: [])
+  attr(:selected_bank_account_id, :string, default: nil)
+  attr(:line_items, :list, default: [])
+  attr(:customers, :list, default: [])
+  attr(:items, :list, default: [])
+  attr(:line_visible_columns, :list, default: @default_line_visible_columns)
+  attr(:line_column_picker_open, :boolean, default: false)
+  attr(:selected_customer, :any, default: nil)
+  attr(:revenue_accounts, :list, default: [])
+
+  def document_review_form(assigns) do
+    metadata = assigns.task.metadata || %{}
+    document_type = metadata["document_type"] || "unknown"
+    historical_currency = assigns.document_form["currency"] || metadata["currency"]
+    assigns = assign(assigns, :metadata, metadata)
+    assigns = assign(assigns, :document_type, document_type)
+    assigns = assign(assigns, :historical_currency, historical_currency)
+
+    assigns =
+      assign(
+        assigns,
+        :currency_options,
+        DocumentFormHelpers.currency_options(assigns, historical_currency)
+      )
+
+    case document_type do
+      "invoice" -> invoice_form(assigns)
+      "receipt" -> receipt_form(assigns)
+      "bank_statement" -> bank_statement_form(assigns)
+      _ -> extraction_failed_form(assigns)
+    end
+  end
+
+  @doc """
+  Footer actions for document review tasks — rendered in the detail pane footer slot.
+  """
+  attr(:task, :map, required: true)
+  attr(:selected_transaction_ids, :any, default: MapSet.new())
+
+  def footer_actions(assigns) do
+    metadata = assigns.task.metadata || %{}
+    document_type = metadata["document_type"] || "unknown"
+    assigns = assign(assigns, :document_type, document_type)
+
+    ~H"""
+    <div class="flex items-center justify-end gap-2">
+      <button type="button" phx-click="dismiss" phx-value-id={@task.id} class="btn btn-ghost btn-sm">
+        Dismiss
+      </button>
+      <%= case @document_type do %>
+        <% "invoice" -> %>
+          <button type="submit" form="doc-review-form" class="btn btn-primary btn-sm">
+            <.icon name="hero-check" class="size-4" /> Create Invoice
+          </button>
+        <% "receipt" -> %>
+          <button type="submit" form="doc-review-form" class="btn btn-primary btn-sm">
+            <.icon name="hero-check" class="size-4" /> Create Expense
+          </button>
+        <% "bank_statement" -> %>
+          <button type="submit" form="doc-review-form" class="btn btn-primary btn-sm">
+            <.icon name="hero-check" class="size-4" />
+            Import {MapSet.size(@selected_transaction_ids)} Selected
+          </button>
+        <% _ -> %>
+          <%= if (@task.metadata || %{})["extraction_failed"] do %>
+            <button phx-click="retry_extraction" phx-value-id={@task.id} class="btn btn-primary btn-sm">
+              <.icon name="hero-arrow-path" class="size-4" /> Retry Extraction
+            </button>
+          <% else %>
+            <button phx-click="resolve" phx-value-id={@task.id} class="btn btn-success btn-sm btn-outline">
+              <.icon name="hero-check" class="size-4" /> Resolve
+            </button>
+          <% end %>
+      <% end %>
+    </div>
+    """
+  end
+
+  @doc """
+  Confidence badge component.
+  """
+  attr(:confidence, :string, default: nil)
+
+  def confidence_badge(assigns) do
+    ~H"""
+    <%= if @confidence do %>
+      <span class={[
+        "px-2 py-0.5 text-xs font-medium rounded-full",
+        @confidence == "high" && "bg-success/20 text-success",
+        @confidence == "medium" && "bg-warning/20 text-warning",
+        @confidence == "low" && "bg-error/20 text-error"
+      ]}>
+        {@confidence} confidence
+      </span>
+    <% end %>
+    """
+  end
+
+  # ============================================================================
+  # Form Variants
+  # ============================================================================
+
+  defp invoice_form(assigns) do
+    # line_items are already normalized in init_document_state and kept
+    # in sync by handle_form_change — don't re-normalize here or we
+    # lose item_id selections.
+
+    terms_value =
+      assigns.document_form["terms"] ||
+        normalize_terms(assigns.metadata["terms"])
+
+    # With no extracted currency the select submits its first option, so the
+    # totals are formatted in that currency too.
+    totals_currency =
+      assigns.historical_currency ||
+        case assigns.currency_options do
+          [{_label, code} | _rest] -> code
+          [] -> nil
+        end
+
+    # Approval saves the lines total, so flag an extracted document total
+    # (e.g. one including tax) that the reviewed lines don't add up to.
+    lines_total = LineItemsEditor.calculate_total(assigns.line_items)
+
+    extracted_total_mismatch =
+      case Decimal.cast(assigns.metadata["total_amount"]) do
+        {:ok, extracted_total} ->
+          if Decimal.eq?(extracted_total, lines_total),
+            do: nil,
+            else: %{extracted: extracted_total, lines: lines_total}
+
+        :error ->
+          nil
+      end
+
+    assigns =
+      assigns
+      |> assign(:terms_value, terms_value)
+      |> assign(:totals_currency, totals_currency)
+      |> assign(:extracted_total_mismatch, extracted_total_mismatch)
+
+    ~H"""
+    <div class="space-y-5">
+      <div class="flex items-center gap-2">
+        <.icon name="hero-document-magnifying-glass" class="size-5 text-teal-600" />
+        <h3 class="text-sm font-semibold text-base-content">Invoice Extraction</h3>
+        <.confidence_badge confidence={@metadata["confidence"]} />
+        <span class="text-xs text-base-content/40 ml-auto">{@metadata["filename"]}</span>
+      </div>
+
+      <form id="doc-review-form" phx-submit="approve_document" phx-change="document_form_change" class="space-y-5">
+        <input type="hidden" name="action" value="create_invoice" />
+        <input type="hidden" name="task_id" value={@task.id} />
+
+        <%!-- Customer Card --%>
+        <div class="bg-base-100 rounded-lg border border-neutral p-4">
+          <h4 class="text-xs font-semibold text-base-content/60 uppercase tracking-wide mb-3">Customer</h4>
+          <div class="mb-3">
+            <.live_component
+              module={SearchableSelect}
+              id="doc-review-customer-select"
+              name="customer_id"
+              value={@document_form["customer_id"]}
+              options={Enum.map(@customers, fn c ->
+                %{id: c.id, name: c.name, secondary: c.company_name || c.email}
+              end)}
+              placeholder="Search customers..."
+              on_select="customer_selected"
+              add_new_label="Add new customer"
+              add_new_event="open_party_creator"
+              add_new_payload={%{
+                party_type: :customer,
+                target: :inbox_document_customer,
+                component_id: PartyCreatorPane.component_id()
+              }}
+            />
+          </div>
+
+          <%!-- Bill To Address Preview --%>
+          <%= if @selected_customer do %>
+            <div class="bg-base-200/50 rounded-lg p-3">
+              <h5 class="text-xs font-medium text-base-content/60 uppercase tracking-wider mb-1">Bill To</h5>
+              <div class="text-sm space-y-0.5">
+                <p class="font-medium">{@selected_customer.name}</p>
+                <%= if @selected_customer.company_name do %>
+                  <p>{@selected_customer.company_name}</p>
+                <% end %>
+                <.address_display address={Backfill.Addresses.CalculatorInput.default_billing(@selected_customer)} />
+                <%= if @selected_customer.email do %>
+                  <p class="text-base-content/60">{@selected_customer.email}</p>
+                <% end %>
+              </div>
+            </div>
+          <% else %>
+            <%!-- Fallback: show extracted name if no customer selected --%>
+            <%= if extracted = (@metadata["customer_name"] || @metadata["vendor_name"]) do %>
+              <p class="text-sm text-base-content/50">
+                Extracted: <span class="font-medium text-base-content/70">{extracted}</span>
+              </p>
+            <% end %>
+          <% end %>
+        </div>
+
+        <%!-- Invoice Details Card --%>
+        <div class="bg-base-100 rounded-lg border border-neutral p-4">
+          <h4 class="text-xs font-semibold text-base-content/60 uppercase tracking-wide mb-3">Invoice Details</h4>
+          <div class="grid grid-cols-3 gap-4">
+            <div>
+              <label class="block text-sm font-medium text-base-content mb-1">Invoice #</label>
+              <input
+                type="text"
+                name="invoice_number"
+                value={@document_form["invoice_number"] || @metadata["invoice_number"]}
+                class="input input-bordered input-sm w-full"
+              />
+            </div>
+            <div>
+              <label class="block text-sm font-medium text-base-content mb-1">Invoice Date</label>
+              <input
+                type="date"
+                name="invoice_date"
+                value={@document_form["invoice_date"] || @metadata["invoice_date"]}
+                class="input input-bordered input-sm w-full"
+              />
+            </div>
+            <div>
+              <label class="block text-sm font-medium text-base-content mb-1">Due Date</label>
+              <input
+                type="date"
+                name="due_date"
+                value={@document_form["due_date"] || @metadata["due_date"]}
+                class="input input-bordered input-sm w-full"
+              />
+            </div>
+          </div>
+          <div class="grid grid-cols-3 gap-4 mt-4">
+            <div>
+              <label class="block text-sm font-medium text-base-content mb-1">Terms</label>
+              <select name="terms" class="select select-bordered select-sm w-full">
+                <option value="">—</option>
+                <option value="due_on_receipt" selected={@terms_value == "due_on_receipt"}>Due on Receipt</option>
+                <option value="net_15" selected={@terms_value == "net_15"}>Net 15</option>
+                <option value="net_30" selected={@terms_value == "net_30"}>Net 30</option>
+                <option value="net_60" selected={@terms_value == "net_60"}>Net 60</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-sm font-medium text-base-content mb-1">Currency</label>
+              <select name="currency" class="select select-bordered select-sm w-full">
+                <%= for {label, code} <- @currency_options do %>
+                  <option value={code} selected={@historical_currency == code}>
+                    {label}
+                  </option>
+                <% end %>
+              </select>
+            </div>
+            <div></div>
+          </div>
+        </div>
+
+        <%!-- Line Items --%>
+        <LineItemsGrid.grid
+          id="inbox-document-review-line-items-grid"
+          line_items={@line_items}
+          columns={LineItemsColumns.invoice_columns(items: @items)}
+          visible_columns={@line_visible_columns}
+          currency={@historical_currency}
+          field_prefix="lines"
+          picker_open={@line_column_picker_open}
+          toggle_column_event="toggle_line_column"
+          toggle_column_picker_event="toggle_line_column_picker"
+          close_column_picker_event="close_line_column_picker"
+        />
+
+        <%!-- Totals --%>
+        <TransactionTotalsPanel.transaction_totals_panel
+          id="inbox-document-review-totals-panel"
+          title="Draft totals"
+          variant={:form}
+          currency={@totals_currency}
+          line_items={@line_items}
+        />
+        <p
+          :if={@extracted_total_mismatch}
+          id="inbox-document-review-total-mismatch"
+          class="flex items-start gap-1.5 text-xs text-warning"
+        >
+          <.icon name="hero-exclamation-triangle" class="size-4 shrink-0" />
+          <span>
+            The document total is {Formatting.format_currency(@extracted_total_mismatch.extracted, @totals_currency)},
+            but the lines add up to {Formatting.format_currency(@extracted_total_mismatch.lines, @totals_currency)}.
+            The invoice is created for the lines total, so add or adjust lines to match.
+          </span>
+        </p>
+
+        <%!-- Notes Card --%>
+        <div class="bg-base-100 rounded-lg border border-neutral p-4">
+          <h4 class="text-xs font-semibold text-base-content/60 uppercase tracking-wide mb-3">Notes</h4>
+          <textarea
+            name="notes"
+            rows="2"
+            class="textarea textarea-bordered textarea-sm w-full"
+            placeholder="Additional notes..."
+          >{@document_form["notes"] || @metadata["notes"] || ""}</textarea>
+        </div>
+
+        <.source_attachment metadata={@metadata} record_label="invoice" />
+      </form>
+    </div>
+    """
+  end
+
+  defp receipt_form(assigns) do
+    ~H"""
+    <div class="space-y-6">
+      <div class="flex items-center gap-2 mb-2">
+        <.icon name="hero-document-magnifying-glass" class="size-5 text-teal-600" />
+        <h3 class="text-sm font-semibold text-base-content">Receipt / Expense Extraction</h3>
+        <.confidence_badge confidence={@metadata["confidence"]} />
+      </div>
+
+      <div class="text-xs text-base-content/50 mb-3">
+        Source: {@metadata["filename"]}
+      </div>
+
+      <form id="doc-review-form" phx-submit="approve_document" phx-change="document_form_change" class="space-y-4">
+        <input type="hidden" name="action" value="create_expense" />
+        <input type="hidden" name="task_id" value={@task.id} />
+
+        <div class="grid grid-cols-2 gap-4">
+          <div>
+            <label class="block text-sm font-medium text-base-content mb-1">Merchant Name</label>
+            <input
+              type="text"
+              name="merchant_name"
+              value={@document_form["merchant_name"] || @metadata["merchant_name"]}
+              class="input input-bordered input-sm w-full"
+            />
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-base-content mb-1">Date</label>
+            <input
+              type="date"
+              name="receipt_date"
+              value={@document_form["receipt_date"] || @metadata["receipt_date"]}
+              class="input input-bordered input-sm w-full"
+            />
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-base-content mb-1">Total Amount</label>
+            <input
+              type="number"
+              step="0.01"
+              name="receipt_total"
+              value={@document_form["receipt_total"] || @metadata["receipt_total"]}
+              class="input input-bordered input-sm w-full"
+            />
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-base-content mb-1">Category</label>
+            <input
+              type="text"
+              name="category"
+              value={@document_form["category"] || @metadata["category"]}
+              placeholder="e.g., Office Supplies"
+              class="input input-bordered input-sm w-full"
+            />
+          </div>
+          <div>
+            <label class="block text-sm font-medium text-base-content mb-1">Payment Method</label>
+            <input
+              type="text"
+              name="payment_method"
+              value={@document_form["payment_method"] || @metadata["payment_method"]}
+              class="input input-bordered input-sm w-full"
+            />
+          </div>
+        </div>
+
+        <.source_attachment metadata={@metadata} record_label="expense" />
+      </form>
+    </div>
+    """
+  end
+
+  defp bank_statement_form(assigns) do
+    transactions = assigns.metadata["transactions"] || []
+    assigns = assign(assigns, :transactions, transactions)
+
+    ~H"""
+    <div class="space-y-6">
+      <div class="flex items-center gap-2 mb-2">
+        <.icon name="hero-document-magnifying-glass" class="size-5 text-teal-600" />
+        <h3 class="text-sm font-semibold text-base-content">Bank Statement Extraction</h3>
+        <.confidence_badge confidence={@metadata["confidence"]} />
+      </div>
+
+      <div class="text-xs text-base-content/50 mb-3">
+        Source: {@metadata["filename"]}
+      </div>
+
+      <%!-- Statement Info --%>
+      <div class="bg-base-200/50 rounded-lg p-4">
+        <div class="grid grid-cols-2 gap-4 text-sm">
+          <div>
+            <span class="text-base-content/50">Account</span>
+            <p class="font-medium">{@metadata["account_name"] || "—"}</p>
+          </div>
+          <div>
+            <span class="text-base-content/50">Period</span>
+            <p>{@metadata["statement_period_start"]} to {@metadata["statement_period_end"]}</p>
+          </div>
+          <div>
+            <span class="text-base-content/50">Beginning Balance</span>
+            <p class="font-mono">{format_amount(@metadata["beginning_balance"])}</p>
+          </div>
+          <div>
+            <span class="text-base-content/50">Ending Balance</span>
+            <p class="font-mono">{format_amount(@metadata["ending_balance"])}</p>
+          </div>
+        </div>
+      </div>
+
+      <form id="doc-review-form" phx-submit="approve_document" phx-change="document_form_change">
+        <input type="hidden" name="action" value="import_transactions" />
+        <input type="hidden" name="task_id" value={@task.id} />
+
+        <%!-- Bank Account Selection --%>
+        <div class="mb-4">
+          <label class="block text-sm font-medium text-base-content mb-1">Map to Bank Account</label>
+          <select name="bank_account_id" class="select select-bordered select-sm w-full">
+            <option value="">Select a bank account...</option>
+            <%= for acct <- @bank_accounts do %>
+              <option
+                value={acct.id}
+                selected={@selected_bank_account_id == acct.id}
+              >
+                {acct.name} ({acct.institution_name})
+              </option>
+            <% end %>
+          </select>
+        </div>
+
+        <%!-- Transactions Table --%>
+        <%= if length(@transactions) > 0 do %>
+          <div>
+            <div class="flex items-center justify-between mb-2">
+              <h4 class="text-sm font-medium text-base-content">{length(@transactions)} Transactions</h4>
+              <div class="flex gap-2">
+                <button type="button" phx-click="select_all_stmt_txns" class="btn btn-xs btn-ghost">
+                  Select All
+                </button>
+                <button type="button" phx-click="deselect_all_stmt_txns" class="btn btn-xs btn-ghost">
+                  Deselect All
+                </button>
+              </div>
+            </div>
+            <div class="overflow-x-auto max-h-64 overflow-y-auto">
+              <table class="table table-xs">
+                <thead class="sticky top-0 bg-base-100">
+                  <tr class="text-base-content/50">
+                    <th class="w-8"></th>
+                    <th>Date</th>
+                    <th>Description</th>
+                    <th class="text-right">Amount</th>
+                    <th>Type</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <%= for {txn, idx} <- Enum.with_index(@transactions) do %>
+                    <tr class={[MapSet.member?(@selected_transaction_ids, idx) && "bg-primary/5"]}>
+                      <td>
+                        <input
+                          type="checkbox"
+                          name={"selected_txns[#{idx}]"}
+                          value="true"
+                          checked={MapSet.member?(@selected_transaction_ids, idx)}
+                          phx-click="toggle_stmt_txn"
+                          phx-value-idx={idx}
+                          class="checkbox checkbox-xs"
+                        />
+                      </td>
+                      <td class="text-sm">{txn["date"]}</td>
+                      <td class="text-sm max-w-48 truncate">{txn["description"]}</td>
+                      <td class={["text-right text-sm font-mono",
+                        txn["type"] == "credit" && "text-success",
+                        txn["type"] == "debit" && "text-error"
+                      ]}>
+                        {format_amount(txn["amount"])}
+                      </td>
+                      <td class="text-xs text-base-content/60">{txn["type"]}</td>
+                    </tr>
+                  <% end %>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        <% end %>
+      </form>
+    </div>
+    """
+  end
+
+  # Approval attaches the reviewed upload to the created record
+  # (`Backfill.Inbox.DocumentApproval`); this card tells the reviewer so.
+  attr(:metadata, :map, required: true)
+  attr(:record_label, :string, required: true)
+
+  defp source_attachment(assigns) do
+    byte_size =
+      get_in(assigns.metadata, [DocumentExtractionEvidence.metadata_key(), "file", "byte_size"])
+
+    assigns =
+      assign(
+        assigns,
+        :size_mb,
+        if(is_integer(byte_size), do: Float.round(byte_size / 1_000_000, 2))
+      )
+
+    ~H"""
+    <div id="doc-review-source-attachment" class="bg-base-100 rounded-lg border border-neutral p-4">
+      <h4 class="text-xs font-semibold text-base-content/60 uppercase tracking-wide mb-3">Attachment</h4>
+      <div class="flex items-center gap-3 p-3 bg-base-200/50 rounded-lg">
+        <.icon name="hero-document" class="size-5 shrink-0 text-base-content/60" />
+        <span class="text-sm flex-1 truncate">{@metadata["filename"] || "Uploaded document"}</span>
+        <span :if={@size_mb} class="text-xs text-base-content/40">{@size_mb} MB</span>
+      </div>
+      <p class="mt-2 flex items-center gap-1.5 text-xs text-base-content/60">
+        <.icon name="hero-paper-clip" class="size-3.5 shrink-0" />
+        This file will be attached to the new {@record_label}.
+      </p>
+    </div>
+    """
+  end
+
+  defp extraction_failed_form(assigns) do
+    ~H"""
+    <div class="space-y-6">
+      <%= if @metadata["extraction_failed"] do %>
+        <div class="bg-error/5 border border-error/20 rounded-lg p-4">
+          <div class="flex items-center gap-2 mb-2">
+            <.icon name="hero-exclamation-triangle" class="size-5 text-error" />
+            <h3 class="text-sm font-medium text-error">Extraction Failed</h3>
+          </div>
+          <p class="text-sm text-base-content/70">
+            {@metadata["error"] || "Could not extract data from this document."}
+          </p>
+        </div>
+      <% else %>
+        <div class="bg-warning/10 border border-warning/20 rounded-lg p-4">
+          <div class="flex items-center gap-2 mb-2">
+            <.icon name="hero-question-mark-circle" class="size-5 text-warning" />
+            <h3 class="text-sm font-medium text-warning">Unknown Document Type</h3>
+          </div>
+          <p class="text-sm text-base-content/70">
+            Could not determine the document type. Source: {@metadata["filename"]}
+          </p>
+        </div>
+
+        <%= if @metadata && map_size(@metadata) > 2 do %>
+          <div class="bg-base-200/50 rounded-lg p-4">
+            <h3 class="text-sm font-medium text-base-content mb-2">Extracted Data</h3>
+            <div class="overflow-auto max-h-48">
+              <pre class="text-xs font-mono">{Jason.encode!(@metadata, pretty: true)}</pre>
+            </div>
+          </div>
+        <% end %>
+      <% end %>
+    </div>
+    """
+  end
+
+  # ============================================================================
+  # Private Helpers
+  # ============================================================================
+
+  @doc false
+  def normalize_terms(nil), do: ""
+
+  def normalize_terms(terms) when is_binary(terms) do
+    case String.downcase(String.trim(terms)) do
+      "due on receipt" -> "due_on_receipt"
+      "due upon receipt" -> "due_on_receipt"
+      t when t in ["15", "net 15", "net15", "net_15"] -> "net_15"
+      t when t in ["30", "net 30", "net30", "net_30"] -> "net_30"
+      t when t in ["60", "net 60", "net60", "net_60"] -> "net_60"
+      _ -> ""
+    end
+  end
+
+  def normalize_terms(_), do: ""
+
+  defp format_amount(nil), do: "—"
+
+  defp format_amount(amount) when is_number(amount),
+    do: "$#{:erlang.float_to_binary(amount / 1, decimals: 2)}"
+
+  defp format_amount(amount) when is_binary(amount), do: "$#{amount}"
+  defp format_amount(_), do: "—"
+
+  @doc """
+  Normalize a raw extracted line item into the grid/save-path line shape.
+  Converts `unit_price` -> `rate`, ensures all values are strings.
+  """
+  def normalize_line_item(item) do
+    %{
+      "description" => to_string(item["description"] || ""),
+      "quantity" => to_string(item["quantity"] || "1"),
+      "rate" => to_string(item["rate"] || item["unit_price"] || ""),
+      "amount" => to_string(item["amount"] || ""),
+      "item_id" => item["item_id"],
+      "account_id" => item["account_id"]
+    }
+  end
+
+  @doc """
+  Normalize a list of extracted line items to the grid/save-path line shape.
+  """
+  def normalize_line_items(items) when is_list(items) do
+    items
+    |> Enum.map(&normalize_line_item/1)
+    |> case do
+      [] -> [LineItemsEditor.initial_line_item()]
+      normalized -> normalized
+    end
+  end
+
+  def normalize_line_items(_), do: [LineItemsEditor.initial_line_item()]
+end

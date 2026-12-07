@@ -1,0 +1,272 @@
+{
+  "$id": "urn:backfill:schema:bill_payment:v1",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "allocations": {
+      "description": "Allocations",
+      "items": {
+        "properties": {
+          "allocated_on": {
+            "description": "Allocated On",
+            "format": "date",
+            "type": "string"
+          },
+          "allocation_id": {
+            "description": "Identifier for the related allocation record.",
+            "type": "string"
+          },
+          "amount": {
+            "description": "Amount",
+            "type": "string"
+          },
+          "bill_id": {
+            "description": "Identifier for the related bill record.",
+            "type": "string"
+          },
+          "document_amount": {
+            "description": "Applied Document Amount",
+            "type": "string"
+          },
+          "document_currency": {
+            "description": "Document Currency",
+            "type": "string"
+          },
+          "final_allocation": {
+            "description": "Final Allocation",
+            "type": "boolean"
+          },
+          "historical_rate": {
+            "description": "Historical Rate",
+            "type": "string"
+          },
+          "historical_rate_date": {
+            "description": "Historical Rate Date",
+            "format": "date",
+            "type": "string"
+          },
+          "historical_rate_metadata": {
+            "description": "Historical Rate Metadata",
+            "type": "object"
+          },
+          "historical_rate_source": {
+            "description": "Historical Rate Source",
+            "type": "string"
+          },
+          "operational_adjustments": {
+            "description": "Operational Adjustments",
+            "items": {
+              "properties": {
+                "account_id": {
+                  "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+                  "type": "string"
+                },
+                "exchange_rate": {
+                  "description": "Exchange Rate",
+                  "type": "string"
+                },
+                "exchange_rate_date": {
+                  "description": "Exchange Rate Date",
+                  "format": "date",
+                  "type": "string"
+                },
+                "exchange_rate_metadata": {
+                  "description": "Exchange Rate Metadata",
+                  "type": "object"
+                },
+                "exchange_rate_source": {
+                  "description": "Exchange Rate Source",
+                  "type": "string"
+                },
+                "functional_amount": {
+                  "description": "Functional Amount",
+                  "type": "string"
+                },
+                "side": {
+                  "description": "Side",
+                  "enum": [
+                    "debit",
+                    "credit"
+                  ],
+                  "type": "string"
+                },
+                "transaction_amount": {
+                  "description": "Transaction Amount",
+                  "type": "string"
+                },
+                "transaction_currency": {
+                  "description": "Transaction Currency",
+                  "type": "string"
+                },
+                "type": {
+                  "description": "Adjustment Type",
+                  "enum": [
+                    "fee",
+                    "discount",
+                    "write_off",
+                    "refund",
+                    "overpayment"
+                  ],
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "account_id",
+                "side",
+                "transaction_amount",
+                "transaction_currency",
+                "functional_amount",
+                "exchange_rate",
+                "exchange_rate_date",
+                "exchange_rate_source"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "original_document_amount": {
+            "description": "Original Document Amount",
+            "type": "string"
+          },
+          "original_functional_carrying_amount": {
+            "description": "Original Functional Carrying Amount",
+            "type": "string"
+          },
+          "previously_applied_document_amount": {
+            "description": "Previously Applied Document Amount",
+            "type": "string"
+          },
+          "previously_relieved_functional_amount": {
+            "description": "Previously Relieved Functional Amount",
+            "type": "string"
+          },
+          "settlement_amount": {
+            "description": "Applied Settlement Amount",
+            "type": "string"
+          },
+          "settlement_currency": {
+            "description": "Settlement Currency",
+            "type": "string"
+          }
+        },
+        "required": [
+          "bill_id",
+          "amount"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "amount": {
+      "description": "Amount",
+      "type": "string"
+    },
+    "approval_status": {
+      "description": "Approval Status",
+      "enum": [
+        "draft",
+        "pending_approval",
+        "approved",
+        "rejected",
+        "void"
+      ],
+      "type": "string"
+    },
+    "bill_id": {
+      "description": "Identifier for the related bill record.",
+      "type": "string"
+    },
+    "connection_id": {
+      "description": "Backfill tenant connection ID that scopes records to a specific external account, store, realm, or integration instance. It may participate in source identity without being required on every create payload.",
+      "type": "string"
+    },
+    "currency": {
+      "description": "Currency",
+      "type": "string"
+    },
+    "form_1099_type": {
+      "description": "1099 Form Type",
+      "type": "string"
+    },
+    "is_1099_eligible": {
+      "description": "1099 Eligible",
+      "type": "boolean"
+    },
+    "memo": {
+      "description": "Memo",
+      "type": "string"
+    },
+    "metadata": {
+      "description": "Metadata",
+      "type": "object"
+    },
+    "payment_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "payment_date": {
+      "description": "Payment Date",
+      "format": "date",
+      "type": "string"
+    },
+    "payment_method": {
+      "description": "Payment Method",
+      "type": "string"
+    },
+    "payment_method_details": {
+      "description": "Payment Method Details",
+      "type": "object"
+    },
+    "payment_method_type": {
+      "description": "Payment Method Type",
+      "enum": [
+        "check",
+        "credit_card",
+        "ach",
+        "cash",
+        "wire",
+        "other"
+      ],
+      "type": "string"
+    },
+    "payment_number": {
+      "description": "Payment Number",
+      "type": "string"
+    },
+    "source_id": {
+      "description": "Stable external record ID from the source system. Backfill uses this with source_system and, when present, connection_id for idempotent imports and upserts.",
+      "type": "string"
+    },
+    "source_system": {
+      "description": "Connector or provider that supplied the record, such as stripe, shopify, qbo, csv_upload, or manual.",
+      "type": "string"
+    },
+    "status": {
+      "description": "Status",
+      "enum": [
+        "pending",
+        "completed",
+        "void"
+      ],
+      "type": "string"
+    },
+    "subsidiary_id": {
+      "description": "Business entity or subsidiary identifier for multi-entity accounting. Leave blank when the tenant does not use subsidiaries.",
+      "type": "string"
+    },
+    "vendor_id": {
+      "description": "Identifier for the related vendor record.",
+      "type": "string"
+    }
+  },
+  "required": [
+    "source_id",
+    "source_system",
+    "vendor_id",
+    "amount",
+    "currency",
+    "status"
+  ],
+  "title": "Bill Payment",
+  "type": "object"
+}

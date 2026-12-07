@@ -1,0 +1,68 @@
+name: Prepare isolated CI database
+description: Create the restricted login and load the migrated PostgreSQL 16 schema
+inputs:
+  postgres-container:
+    description: PostgreSQL service container ID for version-matched dump and restore tools
+    required: false
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: schema
+      with:
+        lookup-only: ${{ inputs.postgres-container == '' }}
+        path: tmp/ci-schema/structure.sql
+        key: ubuntu24-pg16-ci-schema-v2-${{ hashFiles('apps/backfill_core/priv/repo/migrations/**') }}
+    # Prime the cache once on a cold revision. On a warm hit the build job
+    # needs neither the dump nor a running PostgreSQL service.
+    - name: Start schema builder on cache miss
+      if: inputs.postgres-container == '' && steps.schema.outputs.cache-hit != 'true'
+      id: builder
+      shell: bash
+      run: |
+        id=$(docker run -d --name ci-schema-builder -p 127.0.0.1:5432:5432 --tmpfs /var/lib/postgresql/data:rw,size=2g -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=backfill_test postgres:16)
+        echo "container=$id" >> "$GITHUB_OUTPUT"
+        for attempt in {1..60}; do
+          if PGPASSWORD=postgres psql -h localhost -U postgres -d backfill_test -qc 'SELECT 1'; then exit 0; fi
+          sleep 1
+        done
+        exit 1
+    - name: Configure CI database
+      if: inputs.postgres-container != '' || steps.schema.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        PGPASSWORD: postgres
+      run: |
+        password="Aa1!$(openssl rand -base64 32)"
+        echo "::add-mask::$password"
+        echo "BACKFILL_APP_DATABASE_PASSWORD=$password" >> "$GITHUB_ENV"
+        psql -h localhost -U postgres -d backfill_test -v ON_ERROR_STOP=1 -v app_password="$password" <<'SQL'
+          CREATE EXTENSION IF NOT EXISTS citext;
+          CREATE EXTENSION IF NOT EXISTS pgcrypto;
+          CREATE ROLE backfill_app LOGIN PASSWORD :'app_password' NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE;
+          GRANT backfill_app TO postgres;
+          ALTER DATABASE backfill_test SET synchronous_commit = off;
+        SQL
+    - name: Load cached database or replay migrations
+      if: inputs.postgres-container != '' || steps.schema.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        PGPASSWORD: postgres
+        POSTGRES_CONTAINER: ${{ inputs.postgres-container || steps.builder.outputs.container }}
+        DB_USER: postgres
+        DB_PASSWORD: postgres
+      run: |
+        schema=tmp/ci-schema/structure.sql
+        if [[ ! -s "$schema" ]] || ! docker exec -i "$POSTGRES_CONTAINER" psql -U postgres -d backfill_test --single-transaction -v ON_ERROR_STOP=1 -q < "$schema"; then
+          # Cache the baseline before the next migration seeds the encrypted Vault canary.
+          mix ecto.migrate --repo Backfill.Repo --to 20261204010200
+          mkdir -p tmp/ci-schema
+          docker exec "$POSTGRES_CONTAINER" pg_dump -U postgres -d backfill_test --no-owner > "$schema"
+        fi
+        mix ecto.migrate --repo Backfill.Repo
+    - name: Release the schema builder
+      if: always() && steps.builder.outputs.container != ''
+      shell: bash
+      env:
+        POSTGRES_CONTAINER: ${{ steps.builder.outputs.container }}
+      run: docker rm -fv "$POSTGRES_CONTAINER"

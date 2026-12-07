@@ -1,0 +1,124 @@
+<%!-- Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only --%>
+
+<div class="bg-base-200/30 rounded-lg border border-neutral p-4 space-y-4">
+  <h3 class="text-sm font-medium text-base-content">Categorize</h3>
+
+  <form phx-change="update_categorize_form" class="space-y-4">
+    <div>
+      <label class="block text-sm font-medium text-base-content/70 mb-1">
+        Transaction Type
+      </label>
+      <select name="transaction_type" class="select select-bordered w-full">
+        <option value="expense" selected={@form["transaction_type"] == "expense"}>
+          Expense
+        </option>
+        <option value="deposit" selected={@form["transaction_type"] == "deposit"}>
+          Deposit / Income
+        </option>
+        <option value="transfer_out" selected={@form["transaction_type"] == "transfer_out"}>
+          Transfer Out
+        </option>
+        <option value="transfer_in" selected={@form["transaction_type"] == "transfer_in"}>
+          Transfer In
+        </option>
+        <option
+          value="credit_card_payment"
+          selected={@form["transaction_type"] == "credit_card_payment"}
+        >
+          Credit Card Payment
+        </option>
+        <option value="bank_fee" selected={@form["transaction_type"] == "bank_fee"}>
+          Bank Fee
+        </option>
+        <option value="credit_card_charge" selected={@form["transaction_type"] == "credit_card_charge"}>
+          Credit Card Charge
+        </option>
+        <option value="credit_card_credit" selected={@form["transaction_type"] == "credit_card_credit"}>
+          Credit Card Credit
+        </option>
+        <option value="refund" selected={@form["transaction_type"] == "refund"}>
+          Refund
+        </option>
+        <option value="invoice_payment" selected={@form["transaction_type"] == "invoice_payment"}>
+          Invoice Payment
+        </option>
+        <option value="bill_payment" selected={@form["transaction_type"] == "bill_payment"}>
+          Bill Payment
+        </option>
+      </select>
+    </div>
+
+    <%= cond do %>
+      <% @form["transaction_type"] == "invoice_payment" -> %>
+        <.invoice_allocation_panel
+          transaction={@transaction}
+          matching_invoices={@matching_invoices}
+          selected_invoices={@selected_invoices}
+          invoice_allocations={@invoice_allocations}
+        />
+      <% @form["transaction_type"] == "bill_payment" -> %>
+        <.bill_match_panel
+          transaction={@transaction}
+          matching_bills={@matching_bills}
+          selected_bills={@selected_bills}
+          bill_allocations={@bill_allocations}
+        />
+      <% true -> %>
+        <div>
+          <label class="block text-sm font-medium text-base-content/70 mb-1">
+            {@account_label} <span class="text-error">*</span>
+          </label>
+          <.live_component
+            module={SearchableSelect}
+            id="detail-account-select"
+            name="account_id"
+            value={@current_account}
+            options={@accounts}
+            placeholder="Select account..."
+            on_select="select_account"
+          />
+        </div>
+
+        <div>
+          <label class="block text-sm font-medium text-base-content/70 mb-1">
+            Customer / Vendor
+          </label>
+          <.live_component
+            module={SearchableSelect}
+            id="detail-party-select"
+            name="party"
+            value={@current_party}
+            options={@party_options}
+            placeholder="Select customer or vendor..."
+            on_select="select_party"
+            add_new_label="Add customer or vendor"
+            add_new_event="open_party_creator"
+            add_new_payload={%{party_type: :party, target: :bank_transaction_party}}
+          />
+        </div>
+    <% end %>
+
+    <div>
+      <label class="block text-sm font-medium text-base-content/70 mb-1">
+        Memo
+      </label>
+      <textarea
+        name="category"
+        rows="3"
+        class="textarea textarea-bordered w-full"
+        placeholder="Add a memo..."
+      >{@form["category"]}</textarea>
+    </div>
+
+    <.save_as_rule_checkbox
+      form={@form}
+      merchant_name={@transaction.merchant_name}
+      description={@transaction.description}
+      account_label={@account_label}
+      accounts={@accounts}
+      current_account={@current_account}
+      party_options={@party_options}
+      current_party={@current_party}
+    />
+  </form>
+</div>

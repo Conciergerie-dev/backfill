@@ -1,0 +1,341 @@
+{
+  "$id": "urn:backfill:schema:customer:v1",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "address": {
+      "description": "Address",
+      "properties": {
+        "address_type": {
+          "description": "Address Type",
+          "enum": [
+            "billing",
+            "shipping",
+            "mailing"
+          ],
+          "type": "string"
+        },
+        "city": {
+          "description": "City",
+          "type": "string"
+        },
+        "country": {
+          "description": "Country",
+          "type": "string"
+        },
+        "country_code": {
+          "description": "Country Code",
+          "type": "string"
+        },
+        "line1": {
+          "description": "Line 1",
+          "type": "string"
+        },
+        "line2": {
+          "description": "Line 2",
+          "type": "string"
+        },
+        "metadata": {
+          "description": "Metadata",
+          "type": "object"
+        },
+        "postal_code": {
+          "description": "Postal Code",
+          "type": "string"
+        },
+        "state": {
+          "description": "State",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "billing_address": {
+      "description": "Billing Address",
+      "properties": {
+        "address_type": {
+          "description": "Address Type",
+          "enum": [
+            "billing",
+            "shipping",
+            "mailing"
+          ],
+          "type": "string"
+        },
+        "city": {
+          "description": "City",
+          "type": "string"
+        },
+        "country": {
+          "description": "Country",
+          "type": "string"
+        },
+        "country_code": {
+          "description": "Country Code",
+          "type": "string"
+        },
+        "line1": {
+          "description": "Line 1",
+          "type": "string"
+        },
+        "line2": {
+          "description": "Line 2",
+          "type": "string"
+        },
+        "metadata": {
+          "description": "Metadata",
+          "type": "object"
+        },
+        "postal_code": {
+          "description": "Postal Code",
+          "type": "string"
+        },
+        "state": {
+          "description": "State",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "category_ids": {
+      "description": "Category IDs",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "company_name": {
+      "description": "Company Name",
+      "type": "string"
+    },
+    "connection_id": {
+      "description": "Backfill tenant connection ID that scopes records to a specific external account, store, realm, or integration instance. It may participate in source identity without being required on every create payload.",
+      "type": "string"
+    },
+    "contacts": {
+      "description": "Contacts",
+      "items": {
+        "properties": {
+          "email": {
+            "description": "Email",
+            "type": "string"
+          },
+          "is_primary": {
+            "description": "Primary",
+            "type": "boolean"
+          },
+          "metadata": {
+            "description": "Metadata",
+            "type": "object"
+          },
+          "name": {
+            "description": "Name",
+            "type": "string"
+          },
+          "phone": {
+            "description": "Phone",
+            "type": "string"
+          },
+          "role": {
+            "description": "Role",
+            "type": "string"
+          },
+          "title": {
+            "description": "Title",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "credit_limit": {
+      "description": "Credit Limit",
+      "type": "string"
+    },
+    "currency": {
+      "description": "Currency",
+      "type": "string"
+    },
+    "description": {
+      "description": "Description",
+      "type": "string"
+    },
+    "dimensions": {
+      "description": "Dimensions",
+      "type": "object"
+    },
+    "email": {
+      "description": "Email",
+      "type": "string"
+    },
+    "entity_type": {
+      "description": "Entity Type",
+      "enum": [
+        "individual",
+        "company"
+      ],
+      "type": "string"
+    },
+    "id": {
+      "description": "Backfill canonical record ID assigned after persistence. This is distinct from the source-system ID.",
+      "type": "string"
+    },
+    "metadata": {
+      "description": "Metadata",
+      "type": "object"
+    },
+    "name": {
+      "description": "Name",
+      "type": "string"
+    },
+    "parent_id": {
+      "description": "Source-system ID of another customer record that this record rolls up to (e.g. a parent company or master account). Leave blank for top-level customers.",
+      "type": "string"
+    },
+    "payment_terms": {
+      "description": "Payment Terms",
+      "type": "string"
+    },
+    "phone": {
+      "description": "Phone",
+      "type": "string"
+    },
+    "price_level_id": {
+      "description": "Identifier for the related price level record.",
+      "type": "string"
+    },
+    "sales_rep_id": {
+      "description": "Identifier for the related sales rep record.",
+      "type": "string"
+    },
+    "shipping_address": {
+      "description": "Shipping Address",
+      "properties": {
+        "address_type": {
+          "description": "Address Type",
+          "enum": [
+            "billing",
+            "shipping",
+            "mailing"
+          ],
+          "type": "string"
+        },
+        "city": {
+          "description": "City",
+          "type": "string"
+        },
+        "country": {
+          "description": "Country",
+          "type": "string"
+        },
+        "country_code": {
+          "description": "Country Code",
+          "type": "string"
+        },
+        "line1": {
+          "description": "Line 1",
+          "type": "string"
+        },
+        "line2": {
+          "description": "Line 2",
+          "type": "string"
+        },
+        "metadata": {
+          "description": "Metadata",
+          "type": "object"
+        },
+        "postal_code": {
+          "description": "Postal Code",
+          "type": "string"
+        },
+        "state": {
+          "description": "State",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "source_id": {
+      "description": "Stable external record ID from the source system. Backfill uses this with source_system and, when present, connection_id for idempotent imports and upserts.",
+      "type": "string"
+    },
+    "source_system": {
+      "description": "Connector or provider that supplied the record, such as stripe, shopify, qbo, csv_upload, or manual.",
+      "type": "string"
+    },
+    "subsidiary_of_id": {
+      "description": "Source-system ID of the parent business entity or subsidiary that this customer belongs to in multi-entity accounting setups. Leave blank when the tenant does not use subsidiaries.",
+      "type": "string"
+    },
+    "tax_exempt": {
+      "description": "Tax Exempt",
+      "type": "boolean"
+    },
+    "tax_exempt_reason": {
+      "description": "Tax Exempt Reason",
+      "type": "string"
+    },
+    "tax_exempt_status": {
+      "description": "Tax Exempt Status",
+      "enum": [
+        "none",
+        "exempt",
+        "pending",
+        "reverse_charge"
+      ],
+      "type": "string"
+    },
+    "tax_exemption_certificate": {
+      "description": "Tax Exemption Certificate",
+      "properties": {
+        "expires_on": {
+          "description": "Expires On",
+          "format": "date",
+          "type": "string"
+        },
+        "issuing_authority": {
+          "description": "Issuing Authority",
+          "type": "string"
+        },
+        "number": {
+          "description": "Certificate Number",
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "tax_ids": {
+      "description": "Government-issued tax identifiers for the customer, such as US EIN, SSN, or ITIN, or country-specific VAT, GST, or ABN registrations.",
+      "items": {
+        "properties": {
+          "country": {
+            "description": "ISO 3166-1 alpha-2 country code of the issuing authority, such as US for an EIN or GB for a UK VAT number.",
+            "type": "string"
+          },
+          "type": {
+            "description": "Tax ID kind, such as ein, ssn, itin, vat, gst, abn, or another country-specific identifier.",
+            "type": "string"
+          },
+          "value": {
+            "description": "Tax identifier value as registered with the issuing authority, for example 12-3456789 for a US EIN.",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "source_id",
+    "name"
+  ],
+  "title": "Customer",
+  "type": "object"
+}

@@ -1,0 +1,10 @@
+Backfill
+Copyright 2026 Backfill, Inc.
+
+The Backfill application and REST API client are licensed under the GNU Affero General Public License, version 3
+(AGPL-3.0-only). See LICENSE for the full terms.
+
+The Backfill Connector SDK in packages/connector-sdk is licensed under the
+Apache License, Version 2.0. See the LICENSE accompanying that SDK.
+
+Third-party dependencies and bundled assets retain their respective licenses.

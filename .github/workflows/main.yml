@@ -1,0 +1,352 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/*.md'
+      - 'docs/**/*.md'
+  pull_request:
+    paths-ignore:
+      - 'docs/*.md'
+      - 'docs/**/*.md'
+
+permissions:
+  contents: read
+
+# One run per PR (or per branch for pushes). PR runs cancel superseded
+# in-progress runs — only the latest commit matters. Pushes to main never
+# cancel a running build, but a burst of merges collapses in the queue:
+# GitHub keeps only the newest pending run per group.
+concurrency:
+  group: tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  MIX_ENV: test
+  CI: true
+  ELIXIR_VERSION: "1.19.7"
+  OTP_VERSION: "28.5.0.8"
+  NODE_VERSION: "24.22.3"
+  # Database configuration for CI
+  DB_PASSWORD: "backfill"
+
+jobs:
+  compile:
+    name: Compile test build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/ci-beam
+        with:
+          producer: 'true'
+      - uses: ./.github/actions/ci-db
+
+  # ---------------------------------------------------------------------------
+  # Elixir test suite, sharded across N runners with `mix test --partitions`.
+  # Each partition runs ~1/N of the test files. Keep the `--partitions` value in
+  # the test step in sync with the length of strategy.matrix.partition below.
+  # ---------------------------------------------------------------------------
+  elixir-test:
+    needs: compile
+    name: Elixir tests (${{ matrix.partition }}/4)
+    runs-on: ubuntu-24.04
+    # Backstop against hung tests — the GitHub default is 360 min, all billable.
+    timeout-minutes: 40
+
+    strategy:
+      # Don't cancel the other partitions when one fails — we want the full
+      # picture of what's broken, not just the first shard to trip.
+      fail-fast: false
+      matrix:
+        partition: [1, 2, 3, 4]
+
+    env:
+      MIX_TEST_PARTITION: ${{ matrix.partition }}
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: backfill_test
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=2g
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: ./.github/actions/ci-beam
+      - uses: ./.github/actions/ci-db
+        with:
+          postgres-container: ${{ job.services.postgres.id }}
+
+      # The fourth shard has the shortest measured test pass. Run the PR-only
+      # migration rehearsal there so it overlaps the longer first shard.
+      - name: Restore merge-base migration cache
+        if: matrix.partition == 4 && github.event_name == 'pull_request'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tmp/migration-rehearsal/cache
+          key: ${{ runner.os }}-migration-base-${{ github.event.pull_request.base.sha }}-${{ hashFiles('apps/backfill_core/priv/repo/migrations/**') }}
+
+      - name: Rehearse fresh and merge-base migration paths
+        if: matrix.partition == 4 && github.event_name == 'pull_request'
+        env:
+          MIGRATION_DB_USER: postgres
+          MIGRATION_DB_PASSWORD: postgres
+          BASE_REF: origin/${{ github.base_ref }}
+        # Use Ubuntu 24.04's PostgreSQL 16 client with the PostgreSQL 16 service.
+        run: |
+          export PATH="/usr/lib/postgresql/16/bin:$PATH"
+          mix backfill.migration.rehearse --base "$BASE_REF" --evidence tmp/migration-evidence --json
+
+      - name: Upload migration rehearsal evidence
+        if: always() && matrix.partition == 4 && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: migration-rehearsal
+          path: tmp/migration-evidence
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Run owner tests on main (partition ${{ matrix.partition }})
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          DB_USER: postgres
+          DB_PASSWORD: postgres
+        run: mix test --no-compile --warnings-as-errors --partitions 4
+
+      - name: Install shared policy catalog
+        working-directory: apps/backfill_core
+        env:
+          DB_USER: postgres
+          DB_PASSWORD: postgres
+        run: mix run --no-compile -e 'Backfill.Policies.sync_templates!()'
+
+      - name: Run restricted-role tests (partition ${{ matrix.partition }})
+        env:
+          DB_USER: backfill_app
+          DB_PASSWORD: ${{ env.BACKFILL_APP_DATABASE_PASSWORD }}
+          PGPASSWORD: ${{ env.BACKFILL_APP_DATABASE_PASSWORD }}
+          MIGRATION_DB_USER: postgres
+          MIGRATION_DB_PASSWORD: postgres
+        run: |
+          test "$(psql -h localhost -U backfill_app -d backfill_test -Atc 'SELECT rolsuper, rolbypassrls, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = current_user')" = 'f|f|f|f'
+          mix test --no-compile --warnings-as-errors --partitions 4
+
+  # ---------------------------------------------------------------------------
+  # Static quality gates, generated API client, and frontend unit tests.
+  # ---------------------------------------------------------------------------
+  quality:
+    needs: compile
+    name: Quality (Elixir + JS/TS + frontend)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # Depth 2 so HEAD^1 resolves: on PRs, HEAD is the ephemeral merge
+          # commit and HEAD^1 is the main tip — exactly the base `mix credo
+          # diff` should compare against. On pushes to main, HEAD^1 is the
+          # state before the push.
+          fetch-depth: 2
+
+      - uses: ./.github/actions/ci-beam
+
+      - name: Resolve Credo comparison revision
+        id: credo-base
+        run: |
+          # The initial public snapshot has no parent for differential checks.
+          base=$(git rev-parse --verify --quiet HEAD^1 || git rev-parse HEAD)
+          echo "commit=$base" >> "$GITHUB_OUTPUT"
+
+      - name: Cache strict Credo baseline
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: tmp/ci-credo/baseline
+          key: credo-${{ runner.os }}-${{ runner.arch }}-${{ env.OTP_VERSION }}-${{ env.ELIXIR_VERSION }}-${{ steps.credo-base.outputs.commit }}-${{ hashFiles('mix.lock', '.credo.exs', 'scripts/credo_diff.exs') }}
+
+      # This is the same routine quality command used locally. Full strict Credo
+      # still has a pre-existing backlog, so the shared command gates the diff.
+      - name: Run repository quality gate
+        env:
+          BACKFILL_CREDO_BASELINE: tmp/ci-credo/baseline
+          QUALITY_BASE: ${{ steps.credo-base.outputs.commit }}
+        run: mix backfill.check --base "$QUALITY_BASE"
+
+      # --- JS/TS packages and frontend, reusing the compiled Elixir app ---
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: "10.34.9"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "pnpm"
+          cache-dependency-path: |
+            pnpm-lock.yaml
+            apps/backfill_app/assets/pnpm-lock.yaml
+
+      - name: Install pnpm workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Audit JavaScript dependencies
+        run: pnpm audit --audit-level=moderate
+
+      - name: Check generated API client package
+        run: pnpm check:packages
+
+      - name: Build generated API client package
+        run: pnpm build
+
+      - name: Run frontend unit tests (Vitest)
+        working-directory: apps/backfill_app/assets
+        run: pnpm test
+
+  # ---------------------------------------------------------------------------
+  # Production-path scenario, migration, connector, and browser verification.
+  # The checked-in impact map selects conservatively and the command writes the
+  # same evidence locally and in CI. This runs for stacked PRs as well as PRs to
+  # main so review confidence does not disappear between dependent branches.
+  # ---------------------------------------------------------------------------
+  autonomous-review:
+    needs: compile
+    name: Autonomous app review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: backfill_test
+        ports:
+          - 5432:5432
+        options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=2g
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: ./.github/actions/ci-beam
+
+      - name: Select prerequisites using the verification impact map
+        id: plan
+        env:
+          BASE_REF: origin/${{ github.base_ref }}
+        run: |
+          mix run --no-start --no-compile -e '
+            plan = Backfill.Testing.PrVerification.plan(base: System.fetch_env!("BASE_REF"))
+            for suite <- ~w(browser connector) do
+              File.write!(System.fetch_env!("GITHUB_OUTPUT"), "#{suite}=#{suite in plan["suites"]}\n", [:append])
+            end
+          '
+
+      - name: Build the SDK and Mercury Hex packages
+        if: steps.plan.outputs.connector == 'true'
+        env:
+          MIX_ENV: package
+        run: |
+          (cd packages/connector-sdk && mix hex.build --output "$RUNNER_TEMP/sdk.tar")
+          (cd connectors/mercury && mix hex.build --output "$RUNNER_TEMP/mercury.tar")
+
+      # Each job gets a fresh database, qualification project and evidence.
+      # Restore only Mix artifacts at the same absolute paths between runners.
+      - name: Cache standalone Mercury qualification build
+        if: steps.plan.outputs.connector == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ runner.temp }}/mercury-qualification/instance/deps
+            ${{ runner.temp }}/mercury-qualification/instance/_build
+          key: ubuntu24-${{ runner.arch }}-mercury-v2-${{ env.OTP_VERSION }}-${{ env.ELIXIR_VERSION }}-${{ hashFiles('mix.lock', 'apps/backfill_core/mix.exs', 'packages/connector-sdk/mix.exs', 'connectors/mercury/**/mix.exs') }}-${{ github.sha }}
+          restore-keys: |
+            ubuntu24-${{ runner.arch }}-mercury-v2-${{ env.OTP_VERSION }}-${{ env.ELIXIR_VERSION }}-${{ hashFiles('mix.lock', 'apps/backfill_core/mix.exs', 'packages/connector-sdk/mix.exs', 'connectors/mercury/**/mix.exs') }}-
+
+      - name: Set up pnpm
+        if: steps.plan.outputs.browser == 'true'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: "10.34.9"
+
+      - name: Set up Node.js
+        if: steps.plan.outputs.browser == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "pnpm"
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Restore Playwright browser cache
+        if: steps.plan.outputs.browser == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-${{ hashFiles('pnpm-lock.yaml') }}
+
+      - name: Install browser tooling and system libraries
+        if: steps.plan.outputs.browser == 'true'
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --dir apps/backfill_app/assets exec playwright install chromium --with-deps
+      - uses: ./.github/actions/ci-db
+        with:
+          postgres-container: ${{ job.services.postgres.id }}
+
+      - name: Run impact-selected autonomous review
+        env:
+          BACKFILL_PR_PRECOMPILED: "true"
+          BACKFILL_MERCURY_QUALIFICATION_DIR: ${{ runner.temp }}/mercury-qualification
+          BASE_REF: origin/${{ github.base_ref }}
+          DB_USER: postgres
+          DB_PASSWORD: postgres
+          MIGRATION_DB_USER: postgres
+          MIGRATION_DB_PASSWORD: postgres
+        run: >-
+          mix 'do' app.config --no-compile + backfill.pr.verify
+          --base "$BASE_REF"
+          --profile auto
+          --evidence tmp/pr-evidence
+
+      - name: Upload autonomous review evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: autonomous-pr-evidence
+          path: tmp/pr-evidence
+          if-no-files-found: error
+          retention-days: 14

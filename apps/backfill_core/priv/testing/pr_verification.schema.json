@@ -1,0 +1,44 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://raw.githubusercontent.com/backfill-io/backfill/main/apps/backfill_core/priv/testing/pr_verification.schema.json",
+  "title": "Backfill PR verification evidence",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["schema_version", "run_id", "status", "started_at", "finished_at", "base", "head", "selection", "checks", "comparison", "retention"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "run_id": {"type": "string", "minLength": 1},
+    "status": {"enum": ["passed", "failed", "error"]},
+    "started_at": {"type": "string", "format": "date-time"},
+    "finished_at": {"type": "string", "format": "date-time"},
+    "base": {
+      "type": "object",
+      "required": ["ref", "sha"],
+      "properties": {"ref": {"type": "string"}, "sha": {"type": "string"}}
+    },
+    "head": {
+      "type": "object",
+      "required": ["sha"],
+      "properties": {"sha": {"type": "string"}}
+    },
+    "selection": {
+      "type": "object",
+      "required": ["requested_profile", "profiles", "suites", "omitted_suites", "scenarios", "omitted_scenarios", "changed_files", "reasons", "risk_surfaces", "owners"]
+    },
+    "checks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "status", "owner", "command", "suggested_rerun", "duration_ms", "log"],
+        "properties": {
+          "status": {"enum": ["passed", "failed", "error", "quarantined"]}
+        }
+      }
+    },
+    "comparison": {"type": "object"},
+    "retention": {
+      "type": "object",
+      "required": ["class", "days"]
+    }
+  }
+}

@@ -1,0 +1,420 @@
+{
+  "$id": "urn:backfill:schema:expense:v1",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "amount": {
+      "description": "Amount",
+      "type": "string"
+    },
+    "approval_status": {
+      "description": "Approval Status",
+      "enum": [
+        "draft",
+        "pending_approval",
+        "approved",
+        "rejected",
+        "void"
+      ],
+      "type": "string"
+    },
+    "category": {
+      "description": "Category",
+      "type": "string"
+    },
+    "connection_id": {
+      "description": "Backfill tenant connection ID that scopes records to a specific external account, store, realm, or integration instance. It may participate in source identity without being required on every create payload.",
+      "type": "string"
+    },
+    "currency": {
+      "description": "Currency",
+      "type": "string"
+    },
+    "description": {
+      "description": "Description",
+      "type": "string"
+    },
+    "dimensions": {
+      "description": "Dimensions",
+      "type": "object"
+    },
+    "document_date": {
+      "description": "Date on the source document, such as the invoice date. Used for document-period reporting; when omitted, invoice normalization derives it from issued_at when possible.",
+      "format": "date",
+      "type": "string"
+    },
+    "effective_date": {
+      "description": "Accounting effective date for reporting, posting, and period cutoffs. Defaults to document_date when omitted.",
+      "format": "date",
+      "type": "string"
+    },
+    "expense_account_code": {
+      "description": "Expense Account Code",
+      "type": "string"
+    },
+    "expense_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "expense_date": {
+      "description": "Expense Date",
+      "format": "date",
+      "type": "string"
+    },
+    "form_1099_type": {
+      "description": "1099 Form Type",
+      "type": "string"
+    },
+    "id": {
+      "description": "Backfill canonical record ID assigned after persistence. This is distinct from the source-system ID.",
+      "type": "string"
+    },
+    "is_1099_eligible": {
+      "description": "1099 Eligible",
+      "type": "boolean"
+    },
+    "lines": {
+      "description": "Lines",
+      "items": {
+        "properties": {
+          "amount": {
+            "description": "Amount",
+            "type": "string"
+          },
+          "amount_includes_tax": {
+            "description": "Amount Includes Tax",
+            "type": "boolean"
+          },
+          "class_id": {
+            "description": "Identifier for the related class record.",
+            "type": "string"
+          },
+          "description": {
+            "description": "Description",
+            "type": "string"
+          },
+          "detail": {
+            "description": "Typed line-detail payload. It normalizes selected flat line fields into item, discount, subtotal, or description_only shapes so consumers can branch on line kind without inferring from loose fields; the flat line fields remain the canonical compatibility surface.",
+            "properties": {
+              "account_id": {
+                "description": "Account ID",
+                "type": "string"
+              },
+              "basis_amount": {
+                "description": "Basis Amount",
+                "type": "string"
+              },
+              "class_id": {
+                "description": "Class ID",
+                "type": "string"
+              },
+              "discount_amount": {
+                "description": "Discount Amount",
+                "type": "string"
+              },
+              "discount_percent": {
+                "description": "Discount Percent",
+                "type": "string"
+              },
+              "item_id": {
+                "description": "Item ID",
+                "type": "string"
+              },
+              "location_id": {
+                "description": "Location ID",
+                "type": "string"
+              },
+              "metadata": {
+                "description": "Metadata",
+                "type": "object"
+              },
+              "product": {
+                "description": "Product",
+                "type": "object"
+              },
+              "quantity": {
+                "description": "Quantity",
+                "type": "string"
+              },
+              "sku": {
+                "description": "SKU",
+                "type": "string"
+              },
+              "subtotal_amount": {
+                "description": "Subtotal Amount",
+                "type": "string"
+              },
+              "type": {
+                "description": "Line-detail variant. item covers product or service rows; discount, subtotal, and description_only represent non-item rows.",
+                "enum": [
+                  "item",
+                  "discount",
+                  "subtotal",
+                  "description_only"
+                ],
+                "type": "string"
+              },
+              "unit_amount": {
+                "description": "Unit Amount",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "type": "object"
+          },
+          "dimensions": {
+            "description": "Dimensions",
+            "type": "object"
+          },
+          "expense_account_code": {
+            "description": "Expense Account Code",
+            "type": "string"
+          },
+          "expense_account_id": {
+            "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+            "type": "string"
+          },
+          "line_key": {
+            "description": "Backfill-stable key for the line within this document. Use it for line-scoped extension fields or matching when no provider line_ref is available.",
+            "type": "string"
+          },
+          "line_number": {
+            "description": "One-based display order of the line within the document. Use for ordering and presentation, not stable identity.",
+            "type": "integer"
+          },
+          "line_type": {
+            "description": "Normalized kind of line, such as product, service, discount, tax, shipping, subtotal, or description_only. Used for rollups and posting behavior.",
+            "enum": [
+              "product",
+              "service",
+              "discount",
+              "tax",
+              "shipping",
+              "subtotal",
+              "description_only"
+            ],
+            "type": "string"
+          },
+          "location_id": {
+            "description": "Identifier for the related location record.",
+            "type": "string"
+          },
+          "metadata": {
+            "description": "Metadata",
+            "type": "object"
+          },
+          "quantity": {
+            "description": "Quantity",
+            "type": "string"
+          },
+          "tax_amount": {
+            "description": "Tax Amount",
+            "type": "string"
+          },
+          "tax_code": {
+            "description": "Tax Code",
+            "type": "string"
+          },
+          "tax_details": {
+            "description": "Tax Details",
+            "items": {
+              "properties": {
+                "allocation_ref": {
+                  "description": "Allocation Ref",
+                  "type": "string"
+                },
+                "amount_includes_tax": {
+                  "description": "Amount Includes Tax",
+                  "type": "boolean"
+                },
+                "fulfillment_ref": {
+                  "description": "Fulfillment Ref",
+                  "type": "string"
+                },
+                "jurisdiction_code": {
+                  "description": "Jurisdiction Code",
+                  "type": "string"
+                },
+                "jurisdiction_level": {
+                  "description": "Jurisdiction Level",
+                  "type": "string"
+                },
+                "jurisdiction_name": {
+                  "description": "Jurisdiction Name",
+                  "type": "string"
+                },
+                "metadata": {
+                  "description": "Metadata",
+                  "type": "object"
+                },
+                "provider_detail_ref": {
+                  "description": "Provider Detail Ref",
+                  "type": "string"
+                },
+                "provider_key": {
+                  "description": "Provider Key",
+                  "type": "string"
+                },
+                "provider_tax_rate_ref": {
+                  "description": "Provider Tax Rate Ref",
+                  "type": "string"
+                },
+                "rate": {
+                  "description": "Rate",
+                  "type": "string"
+                },
+                "ship_from_ref": {
+                  "description": "Ship From Ref",
+                  "type": "string"
+                },
+                "ship_to_ref": {
+                  "description": "Ship To Ref",
+                  "type": "string"
+                },
+                "tax_amount": {
+                  "description": "Tax Amount",
+                  "type": "string"
+                },
+                "tax_code": {
+                  "description": "Tax Code",
+                  "type": "string"
+                },
+                "tax_detail_ref": {
+                  "description": "Tax Detail Ref",
+                  "type": "string"
+                },
+                "tax_name": {
+                  "description": "Tax Name",
+                  "type": "string"
+                },
+                "tax_type": {
+                  "description": "Tax Type",
+                  "type": "string"
+                },
+                "taxability_reason": {
+                  "description": "Taxability Reason",
+                  "type": "string"
+                },
+                "taxable_amount": {
+                  "description": "Taxable Amount",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "tax_detail_ref",
+                "tax_amount",
+                "amount_includes_tax"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "tax_exempt_reason": {
+            "description": "Tax Exempt Reason",
+            "type": "string"
+          },
+          "tax_rate": {
+            "description": "Tax Rate",
+            "type": "string"
+          },
+          "tax_status": {
+            "description": "Tax Status",
+            "enum": [
+              "taxable",
+              "exempt",
+              "zero_rated",
+              "reverse_charge",
+              "not_applicable"
+            ],
+            "type": "string"
+          },
+          "taxable_amount": {
+            "description": "Taxable Amount",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "memo": {
+      "description": "Memo",
+      "type": "string"
+    },
+    "metadata": {
+      "description": "Metadata",
+      "type": "object"
+    },
+    "payment_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "payment_method": {
+      "description": "Payment Method",
+      "type": "string"
+    },
+    "payment_method_details": {
+      "description": "Payment Method Details",
+      "type": "object"
+    },
+    "payment_method_type": {
+      "description": "Payment Method Type",
+      "enum": [
+        "check",
+        "credit_card",
+        "ach",
+        "cash",
+        "wire",
+        "other"
+      ],
+      "type": "string"
+    },
+    "source_id": {
+      "description": "Stable external record ID from the source system. Backfill uses this with source_system and, when present, connection_id for idempotent imports and upserts.",
+      "type": "string"
+    },
+    "source_system": {
+      "description": "Connector or provider that supplied the record, such as stripe, shopify, qbo, csv_upload, or manual.",
+      "type": "string"
+    },
+    "status": {
+      "description": "Status",
+      "type": "string"
+    },
+    "subsidiary_id": {
+      "description": "Business entity or subsidiary identifier for multi-entity accounting. Leave blank when the tenant does not use subsidiaries.",
+      "type": "string"
+    },
+    "tax_amount": {
+      "description": "Tax Amount",
+      "type": "string"
+    },
+    "transaction_type": {
+      "description": "Transaction Type",
+      "enum": [
+        "expense",
+        "refund"
+      ],
+      "type": "string"
+    },
+    "vendor_id": {
+      "description": "Identifier for the related vendor record.",
+      "type": "string"
+    },
+    "vendor_name": {
+      "description": "Vendor Name",
+      "type": "string"
+    }
+  },
+  "required": [
+    "source_id",
+    "source_system",
+    "amount",
+    "currency",
+    "status"
+  ],
+  "title": "Expense",
+  "type": "object"
+}

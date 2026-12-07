@@ -1,0 +1,303 @@
+<%!-- Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only --%>
+
+<Layouts.app {assigns}>
+  <ListPageLayout.assistant_context type="expense" id={@selected_expense && @selected_expense.id} />
+  <ListPageLayout.list_page_layout
+    title="Expenses"
+    total_count={@total_count}
+    selected_count={MapSet.size(@selected_ids)}
+    actions={ExpenseListConfig.bulk_actions()}
+    show_detail={@selected_expense != nil || @form_mode != nil}
+    page={@page}
+    total_pages={@total_pages}
+    per_page={@per_page}
+    record_name="expenses"
+  >
+    <:secondary_action>
+      <button
+        type="button"
+        phx-click={JS.dispatch("phx:trigger-upload", detail: %{document_type_hint: "receipt"})}
+        class="btn btn-ghost btn-sm gap-2"
+      >
+        <.icon name="hero-document-magnifying-glass" class="size-4" />
+        <span class="hidden sm:inline">Scan</span>
+      </button>
+    </:secondary_action>
+    <:primary_action>
+      <.link
+        navigate={~p"/expenses/new"}
+        class="btn btn-primary btn-sm gap-2"
+      >
+        <.icon name="hero-plus" class="size-4" />
+        <span class="hidden sm:inline">New Expense</span>
+      </.link>
+    </:primary_action>
+
+    <:toolbar>
+      <ListPageLayout.list_toolbar
+        config={ExpenseListConfig}
+        scope={:expenses}
+        columns={@all_columns}
+        visible_columns={@visible_columns}
+        group_by={@group_by}
+        sort_field={@sort_field}
+        sort_dir={@sort_dir}
+        saved_views={@saved_views}
+        selected_view_id={@selected_view_id}
+        show_save_modal={@show_save_modal}
+      />
+    </:toolbar>
+
+    <:filters>
+      <TableFilters.party_table_filters
+        filters={@filters}
+        filter_config={ExpenseListConfig.filter_config()}
+        party="vendor"
+        value={@vendor_filter}
+        options={@filter_vendors}
+      />
+    </:filters>
+
+    <:table>
+      <div class={["flex-1 flex flex-col min-h-0", @import_job_id && "pt-3 px-3"]}>
+        <ListPageLayout.import_job_filter_banner :if={@import_job_id} path="/expenses" />
+        <div
+          id="expenses-table-container"
+          class="flex flex-1 min-h-0"
+          phx-window-keydown="inbox_keydown"
+        >
+          <DataTable.data_table
+            id="expenses-table"
+            records={Data.group_records(@expenses, @group_by)}
+            columns={@visible_cols}
+            selected_ids={@selected_ids}
+            selected_id={@selected_id}
+            sort_field={@sort_field}
+            sort_dir={@sort_dir}
+            group_by={@group_by}
+            collapsed_groups={@collapsed_groups}
+            show_detail={@selected_expense != nil}
+            row_click_event="select_record"
+            empty_icon="hero-receipt-percent"
+            empty_title="No expenses found"
+            empty_subtitle="Try adjusting your filters or create a new expense"
+          >
+            <:row :let={expense}>
+              <.expense_cells expense={expense} visible_columns={@visible_columns} />
+            </:row>
+            <:group_header :let={%{group_key: group_key}}>
+              <span>{group_key || "Ungrouped"}</span>
+            </:group_header>
+          </DataTable.data_table>
+
+          <%= if @form_mode do %>
+            <DetailPane.detail_pane
+              title={if @form_mode == :new, do: "New Expense", else: "Edit Expense"}
+              breadcrumbs={[{"Expenses", ~p"/expenses"}]}
+              expanded={@detail_expanded}
+              on_toggle_expand="toggle_detail_expand"
+            >
+              <:actions></:actions>
+              <EditorForm.expense_form
+                form={@form}
+                form_mode={@form_mode}
+                expense_account_options={@expense_account_options}
+                payment_account_id={@payment_account_id}
+                payment_account_options={@payment_account_options}
+                vendors={@vendors}
+                selected_vendor_id={@selected_vendor_id}
+                line_items={@line_items}
+                currency={@form[:currency].value}
+                classes={@classes}
+                locations={@locations}
+                dimension_class={@dimension_class}
+                dimension_location={@dimension_location}
+                dimensions_per_line={@dimensions_per_line}
+                line_visible_columns={@line_visible_columns}
+                line_column_picker_open={@line_column_picker_open}
+                removed_line={@removed_line}
+              />
+              <:footer>
+                <DetailPaneFooter.detail_pane_footer
+                  form_id="expense-form"
+                  submitting={@submitting}
+                  cancel_event="cancel_form"
+                />
+              </:footer>
+            </DetailPane.detail_pane>
+          <% else %>
+            <%= if @selected_expense do %>
+              <DetailPane.detail_pane
+                title={"Expense • #{@selected_expense.expense_number || truncate_id(@selected_expense.id)}"}
+                breadcrumbs={[{"Expenses", ~p"/expenses"}]}
+                expanded={@detail_expanded}
+                on_toggle_expand="toggle_detail_expand"
+              >
+                <:actions></:actions>
+
+                <RecordPage.record_page
+                  tenant={@tenant}
+                  record={@selected_expense}
+                  resource_type={:expense}
+                  display_id={
+                    @selected_expense.expense_number || truncate_id(@selected_expense.id)
+                  }
+                  status={@selected_expense.approval_status}
+                  source={@selected_expense.source_system}
+                  active_tab={@active_tab}
+                  actor={@actor}
+                  journal_entries={@journal_entries}
+                  related_documents={@related_documents}
+                  activity_timeline={@activity_timeline}
+                >
+                  <:header_subtitle>
+                    <%= if @selected_expense.vendor_name do %>
+                      {@selected_expense.vendor_name}
+                    <% end %>
+                  </:header_subtitle>
+
+                  <:core_actions>
+                    <%= if @selected_expense.approval_status != :void do %>
+                      <.link
+                        patch={~p"/expenses/#{@selected_expense.id}/edit"}
+                        class="btn btn-ghost btn-sm"
+                      >
+                        <.icon name="hero-pencil-square" class="size-4" /> Edit
+                      </.link>
+                    <% end %>
+                    <%= if @selected_expense.approval_status == :draft do %>
+                      <button
+                        type="button"
+                        phx-click="submit_expense"
+                        class="btn btn-primary btn-sm"
+                      >
+                        {if Backfill.ApprovalSettings.requires_approval?(
+                              @tenant,
+                              "finance.expense"
+                            ), do: "Submit Expense", else: "Post Expense"}
+                      </button>
+                    <% end %>
+                    <%= if @selected_expense.approval_status == :pending_approval do %>
+                      <button
+                        type="button"
+                        phx-click="reject_expense"
+                        class="btn btn-outline btn-error btn-sm"
+                      >
+                        Reject
+                      </button>
+                      <button
+                        type="button"
+                        phx-click="approve_expense"
+                        class="btn btn-success btn-sm"
+                      >
+                        Approve
+                      </button>
+                    <% end %>
+                    <%= if @selected_expense.approval_status in [:pending_approval, :approved, :rejected] do %>
+                      <div class="dropdown dropdown-end">
+                        <button type="button" tabindex="0" class="btn btn-ghost btn-sm btn-square">
+                          <.icon name="hero-ellipsis-horizontal" class="size-5" />
+                        </button>
+                        <ul
+                          tabindex="0"
+                          class="dropdown-content menu p-2 shadow-lg bg-base-100 rounded-box w-48 z-30 border border-neutral"
+                        >
+                          <li>
+                            <button
+                              type="button"
+                              phx-click="void_expense"
+                              data-confirm="Are you sure you want to void this expense?"
+                              class="text-warning"
+                            >
+                              <span class="hero-no-symbol size-4" /> Void
+                            </button>
+                          </li>
+                        </ul>
+                      </div>
+                    <% end %>
+                  </:core_actions>
+
+                  <:overview_content>
+                    <.overview_tab
+                      expense={@selected_expense}
+                      detail_line_items={@detail_line_items}
+                    />
+                  </:overview_content>
+
+                  <:right_rail_core>
+                    <div class="space-y-4">
+                      <TransactionTotalsPanel.transaction_totals_panel
+                        id="expense-detail-totals-panel"
+                        title="Totals"
+                        variant={:details}
+                        calculation={@expense_detail_calculation}
+                        currency={@selected_expense.currency}
+                        fallback_totals={DocumentTotalsSource.rollup_totals(@selected_expense)}
+                      />
+                      <.expense_summary_panel expense={@selected_expense} />
+                      <.receipt_panel expense={@selected_expense} uploads={@uploads} />
+                    </div>
+                  </:right_rail_core>
+                </RecordPage.record_page>
+              </DetailPane.detail_pane>
+            <% end %>
+          <% end %>
+        </div>
+      </div>
+    </:table>
+  </ListPageLayout.list_page_layout>
+
+  <%= if @show_bulk_modal && @pending_bulk_action do %>
+    <%= if @pending_bulk_action in ["set_expense_account", "set_payment_account"] do %>
+      <BulkActionModal.input_bulk_action_modal
+        action={@pending_bulk_action}
+        action_label={bulk_action_label(@pending_bulk_action)}
+        selected_records={@selected_records_for_modal}
+        on_confirm="confirm_bulk_action"
+        on_cancel="cancel_bulk_action"
+        confirm_disabled={is_nil(@bulk_action_account_id)}
+        record_display_fn={&expense_display/1}
+      >
+        <div>
+          <label class="block text-sm font-medium text-base-content/70 mb-2">
+            {if @pending_bulk_action == "set_expense_account",
+              do: "Expense Account",
+              else: "Payment Account"}
+          </label>
+          <.live_component
+            module={SearchableSelect}
+            id="bulk-account-select"
+            name="bulk_account_id"
+            value={@bulk_action_account_id}
+            options={
+              if @pending_bulk_action == "set_expense_account",
+                do: @expense_account_options,
+                else: @payment_account_options
+            }
+            placeholder={
+              if @pending_bulk_action == "set_expense_account",
+                do: "Search expense accounts...",
+                else: "Search payment accounts..."
+            }
+            on_select="bulk_account_selected"
+          />
+        </div>
+      </BulkActionModal.input_bulk_action_modal>
+    <% else %>
+      <BulkActionModal.bulk_action_modal
+        action={@pending_bulk_action}
+        selected_records={@selected_records_for_modal}
+        on_confirm="confirm_bulk_action"
+        on_cancel="cancel_bulk_action"
+        record_display_fn={&expense_display/1}
+      />
+    <% end %>
+  <% end %>
+
+  <.live_component
+    module={PartyCreatorPane}
+    id={PartyCreatorPane.component_id()}
+    tenant={@tenant}
+    actor={@actor}
+  />
+</Layouts.app>

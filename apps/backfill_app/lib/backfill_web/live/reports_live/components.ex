@@ -1,0 +1,239 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule BackfillWeb.ReportsLive.Components do
+  @moduledoc """
+  Shared components for the reports pages — tab bar, etc.
+  """
+  use BackfillWeb, :html
+
+  alias Backfill.Ledger.Reports.ReportPeriod
+
+  def node_own_amount(node), do: Map.get(node, :amount, Map.get(node, :balance, Decimal.new(0)))
+
+  def prune_zero_nodes(nodes) do
+    nodes
+    |> Enum.map(fn node ->
+      %{node | children: prune_zero_nodes(Map.get(node, :children, []))}
+    end)
+    |> Enum.reject(fn node ->
+      Map.get(node, :children, []) == [] and
+        Decimal.eq?(node_own_amount(node), Decimal.new(0))
+    end)
+  end
+
+  def indent_class(0), do: ""
+
+  def indent_class(1), do: "pl-10"
+
+  def indent_class(2), do: "pl-16"
+
+  def indent_class(3), do: "pl-22"
+
+  def indent_class(4), do: "pl-28"
+
+  def indent_class(n) when n >= 5, do: "pl-32"
+
+  def preset_options do
+    ReportPeriod.presets()
+    |> Enum.map(fn preset ->
+      %{id: ReportPeriod.preset_to_param(preset), name: ReportPeriod.label(preset)}
+    end)
+  end
+
+  def build_dimensions(assigns) do
+    %{}
+    |> maybe_put_dimension("class", assigns.dimension_class)
+    |> maybe_put_dimension("location", assigns.dimension_location)
+  end
+
+  defp maybe_put_dimension(map, _key, nil), do: map
+
+  defp maybe_put_dimension(map, _key, ""), do: map
+
+  defp maybe_put_dimension(map, key, value), do: Map.put(map, key, value)
+
+  @doc "Keeps legacy cash-basis links explicit about the supported accrual report."
+  def assign_accounting_method(socket, params) do
+    socket = assign(socket, :accounting_method, :accrual)
+
+    if params["method"] in [nil, "accrual"] do
+      socket
+    else
+      Phoenix.LiveView.put_flash(
+        socket,
+        :error,
+        "Cash-basis reports are unavailable. Showing accrual basis."
+      )
+    end
+  end
+
+  def accounting_method_notice(assigns) do
+    ~H"""
+    <div id="accounting-method-notice" class="text-sm text-base-content/70">
+      <span class="font-medium">Accrual basis</span>
+      <span class="block text-xs">Cash-basis financial statements are unavailable.</span>
+    </div>
+    """
+  end
+
+  attr(:report, :map, required: true)
+
+  def aging_history_notice(assigns) do
+    ~H"""
+    <div :if={!@report.historical_complete?} id="aging-history-notice" role="status" class="rounded-lg border border-warning/40 bg-warning/10 p-4 text-sm">
+      Historical records are incomplete for {@report.legacy_document_count} documents.
+      Those documents use current balances and may omit amounts outstanding on the selected date.
+    </div>
+    """
+  end
+
+  attr(:active, :atom, required: true)
+  attr(:preset, :string, default: nil)
+  attr(:method, :string, default: nil)
+  attr(:year, :integer, default: nil)
+
+  def report_tabs(assigns) do
+    params = filter_params(assigns[:preset], assigns[:method], assigns[:year])
+    tab_groups = tab_groups(params, assigns.active)
+    tabs = Enum.flat_map(tab_groups, & &1)
+    active_tab = Enum.find(tabs, & &1.active) || hd(tabs)
+
+    assigns =
+      assigns
+      |> assign(:tab_groups, tab_groups)
+      |> assign(:tabs, tabs)
+      |> assign(:active_label, active_tab.label)
+
+    ~H"""
+    <div class="mt-2 w-[calc(100vw-3rem)] max-w-md md:w-auto md:max-w-none">
+      <details id="report-tab-switcher" class="dropdown w-full md:hidden">
+        <summary class="flex w-full cursor-pointer list-none items-center justify-between rounded-lg border border-neutral bg-base-200 px-4 py-3 text-base font-medium text-base-content">
+          <span class="truncate">{@active_label}</span>
+          <.icon name="hero-chevron-down" class="ml-2 size-4 text-base-content/60" />
+        </summary>
+        <ul class="dropdown-content menu z-30 mt-2 max-h-96 w-full overflow-y-auto rounded-box border border-neutral bg-base-100 p-2 shadow-lg">
+          <li :for={tab <- @tabs}>
+            <.link
+              navigate={tab.to}
+              class={[
+                "justify-between",
+                tab.active && "active font-medium"
+              ]}
+            >
+              {tab.label}
+              <.icon :if={tab.active} name="hero-check" class="size-4" />
+            </.link>
+          </li>
+        </ul>
+      </details>
+
+      <div class="hidden rounded-lg border border-neutral bg-base-200 p-1 md:inline-flex">
+        <%= for {group, index} <- Enum.with_index(@tab_groups) do %>
+          <.tab_divider :if={index > 0} />
+          <%= for tab <- group do %>
+            <.tab_link label={tab.label} to={tab.to} active={tab.active} />
+          <% end %>
+        <% end %>
+      </div>
+    </div>
+    """
+  end
+
+  defp tab_groups(params, active) do
+    [
+      [
+        %{
+          label: "P&L",
+          to: ~p"/reports/profit-and-loss?#{params}",
+          active: active == :profit_and_loss
+        },
+        %{
+          label: "P&L by Class",
+          to: ~p"/reports/profit-and-loss-by-class?#{params}",
+          active: active == :profit_and_loss_by_class
+        },
+        %{
+          label: "P&L by Location",
+          to: ~p"/reports/profit-and-loss-by-location?#{params}",
+          active: active == :profit_and_loss_by_location
+        },
+        %{
+          label: "Balance Sheet",
+          to: ~p"/reports/balance-sheet?#{params}",
+          active: active == :balance_sheet
+        },
+        %{label: "Cash Flow", to: ~p"/reports/cash-flow?#{params}", active: active == :cash_flow},
+        %{
+          label: "Reconciliation",
+          to: ~p"/reports/reconciliation",
+          active: active == :reconciliation
+        }
+      ],
+      [
+        %{label: "AR Aging", to: ~p"/reports/ar-aging?#{params}", active: active == :ar_aging},
+        %{label: "AP Aging", to: ~p"/reports/ap-aging?#{params}", active: active == :ap_aging},
+        %{
+          label: "Sales Tax",
+          to: ~p"/reports/sales-tax-liability?#{params}",
+          active: active == :sales_tax_liability
+        },
+        %{label: "1099", to: ~p"/reports/form-1099?#{params}", active: active == :form_1099}
+      ],
+      [
+        %{
+          label: "Revenue Collection",
+          to: ~p"/reports/revenue-collection?#{params}",
+          active: active == :revenue_collection
+        },
+        %{
+          label: "By Customer",
+          to: ~p"/reports/revenue-by-customer?#{params}",
+          active: active == :revenue_by_customer
+        },
+        %{
+          label: "By Product",
+          to: ~p"/reports/revenue-by-product?#{params}",
+          active: active == :revenue_by_product
+        }
+      ]
+    ]
+  end
+
+  defp filter_params(preset, method, year) do
+    %{}
+    |> then(fn p ->
+      if preset not in [nil, "this_month"], do: Map.put(p, :preset, preset), else: p
+    end)
+    |> then(fn p ->
+      if method not in [nil, "accrual"], do: Map.put(p, :method, method), else: p
+    end)
+    |> then(fn p ->
+      if year, do: Map.put(p, :year, year), else: p
+    end)
+  end
+
+  defp tab_divider(assigns) do
+    ~H"""
+    <div class="mx-1 my-1 w-px bg-neutral"></div>
+    """
+  end
+
+  attr(:label, :string, required: true)
+  attr(:to, :string, required: true)
+  attr(:active, :boolean, required: true)
+
+  defp tab_link(assigns) do
+    ~H"""
+    <.link
+      navigate={@to}
+      class={[
+        "px-4 py-1.5 text-sm rounded-md transition-colors",
+        @active && "bg-base-100 text-base-content shadow-sm",
+        not @active && "text-base-content/70 hover:text-base-content"
+      ]}
+    >
+      {@label}
+    </.link>
+    """
+  end
+end

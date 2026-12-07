@@ -1,0 +1,215 @@
+<%!-- Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only --%>
+
+<ListPageLayout.assistant_context type="payment" id={@selected_payment && @selected_payment.id} />
+<Layouts.app {assigns}>
+  <ListPageLayout.list_page_layout
+    title="Payments"
+    total_count={@total_count}
+    selected_count={MapSet.size(@selected_ids)}
+    actions={PaymentListConfig.bulk_actions()}
+    show_detail={@selected_payment != nil || @form_mode != nil}
+    page={@page}
+    total_pages={@total_pages}
+    per_page={@per_page}
+    record_name="payments"
+  >
+    <:primary_action>
+      <ListPageLayout.new_record_link patch={~p"/payments/new"} label="New Payment" />
+    </:primary_action>
+
+    <:toolbar>
+      <ListPageLayout.list_toolbar
+        config={PaymentListConfig}
+        scope={:payments}
+        columns={PaymentListConfig.columns()}
+        visible_columns={@visible_columns}
+        group_by={@group_by}
+        sort_field={@sort_field}
+        sort_dir={@sort_dir}
+        saved_views={@saved_views}
+        selected_view_id={@selected_view_id}
+        show_save_modal={@show_save_modal}
+      />
+    </:toolbar>
+
+    <:filters>
+      <TableFilters.party_table_filters
+        filters={@filters}
+        filter_config={PaymentListConfig.filter_config()}
+        party="customer"
+        value={@customer_filter}
+        options={@filter_customers}
+      />
+    </:filters>
+
+    <:table>
+      <div class={["flex-1 flex flex-col min-h-0", @import_job_id && "pt-3 px-3"]}>
+        <ListPageLayout.import_job_filter_banner :if={@import_job_id} path="/payments" />
+        <DataTable.data_table
+          id="payments-table"
+        records={if @group_by, do: @grouped_payments || %{}, else: @payments}
+        columns={ListViewConfig.get_visible_columns(PaymentListConfig, @visible_columns)}
+        selected_ids={@selected_ids}
+        selected_id={@selected_id}
+        sort_field={@sort_field}
+        sort_dir={@sort_dir}
+        group_by={@group_by}
+        collapsed_groups={@collapsed_groups}
+        show_detail={@selected_payment != nil}
+        empty_icon="hero-banknotes"
+        empty_title="No payments found"
+        empty_subtitle="Try adjusting your filters or record a new payment"
+      >
+        <:row :let={payment}>
+          <.payment_cells
+            payment={payment}
+            payment_row={Map.get(@payment_rows, payment.id, %{})}
+            visible_columns={@visible_columns}
+          />
+        </:row>
+        <:group_header :let={%{group_key: group_key}}>
+          <.group_label group_by={@group_by} group_key={group_key} />
+        </:group_header>
+      </DataTable.data_table>
+      </div>
+    </:table>
+
+    <:detail>
+      <%= if @form_mode do %>
+        <DetailPane.detail_pane
+          title={if @form_mode == :new, do: "Record Payment", else: "Edit Payment"}
+          breadcrumbs={[{"Payments", ~p"/payments"}]}
+          expanded={@detail_expanded}
+          on_toggle_expand="toggle_detail_expand"
+        >
+          <.payment_form
+            form={@form}
+            form_mode={@form_mode}
+            customers={@customers}
+            selected_customer_id={@selected_customer_id}
+            customer_invoices={@customer_invoices}
+            allocations={@allocations}
+            deposit_account_id={@deposit_account_id}
+            deposit_account_options={@deposit_account_options}
+            payment_form_command_token={@payment_form_command_token}
+          />
+          <:footer>
+            <DetailPaneFooter.detail_pane_footer
+              form_id="payment-form"
+              submitting={@submitting}
+              cancel_path={~p"/payments"}
+            />
+          </:footer>
+        </DetailPane.detail_pane>
+      <% else %>
+        <%= if @selected_payment do %>
+          <DetailPane.detail_pane
+            title={@selected_payment.source_id || truncate_id(@selected_payment.id)}
+            breadcrumbs={[{"Payments", ~p"/payments"}]}
+            expanded={@detail_expanded}
+            on_toggle_expand="toggle_detail_expand"
+          >
+            <:actions>
+            </:actions>
+
+          <div id="payment-show" class="h-full">
+            <RecordPage.record_page
+              tenant={@tenant}
+              record={@selected_payment}
+              resource_type={:payment}
+              display_id={truncate_id(@selected_payment.id)}
+              status={@selected_payment.status}
+              source={@selected_payment.source_system}
+              active_tab={@active_tab}
+            actor={@actor}
+            journal_entries={@journal_entries}
+            related_documents={@related_documents}
+            activity_timeline={@activity_timeline}
+            >
+              <:header_subtitle>
+                <%= if @selected_payment.source_id do %>
+                  Source: {@selected_payment.source_id}
+                <% end %>
+              </:header_subtitle>
+
+              <:core_actions>
+                <.link patch={~p"/payments/#{@selected_payment.id}/edit"} class="btn btn-ghost btn-sm gap-1">
+                  <.icon name="hero-pencil-square" class="size-4" />
+                  Edit
+                </.link>
+                <div class="dropdown dropdown-end">
+                  <button type="button" tabindex="0" class="btn btn-ghost btn-sm btn-square">
+                    <.icon name="hero-ellipsis-horizontal" class="size-5" />
+                  </button>
+                  <ul tabindex="0" class="dropdown-content menu p-2 shadow-lg bg-base-100 rounded-box w-48 z-30 border border-neutral">
+                    <li :if={@selected_payment.status != "void"}>
+                      <button
+                        type="button"
+                        phx-click="void_payment"
+                        phx-value-id={@selected_payment.id}
+                        data-confirm="Void this payment? The record will be retained, its applications withdrawn, and affected invoice balances restored."
+                        class="text-warning"
+                      >
+                        <span class="hero-no-symbol size-4" /> Void
+                      </button>
+                    </li>
+                    <li>
+                      <button
+                        type="button"
+                        phx-click="delete_payment"
+                        phx-value-id={@selected_payment.id}
+                        data-confirm="Delete this payment? This is recorded as a void tombstone; the row is retained and applications are withdrawn."
+                        class="text-error"
+                      >
+                        <span class="hero-trash size-4" /> Delete
+                      </button>
+                    </li>
+                  </ul>
+                </div>
+              </:core_actions>
+
+              <:overview_content>
+                <.overview_tab payment={@selected_payment} allocations={@payment_allocations} />
+              </:overview_content>
+
+              <:right_rail_core>
+                <TransactionTotalsPanel.transaction_totals_panel
+                  id="payment-detail-totals-panel"
+                  title="Totals"
+                  variant={:details}
+                  calculation={@payment_detail_calculation}
+                  currency={@selected_payment.currency}
+                  fallback_totals={DocumentTotalsSource.rollup_totals(@selected_payment)}
+                />
+                <.payment_summary_panel
+                  payment={@selected_payment}
+                  deposit_account_options={@deposit_account_options}
+                />
+              </:right_rail_core>
+            </RecordPage.record_page>
+          </div>
+          </DetailPane.detail_pane>
+        <% end %>
+      <% end %>
+    </:detail>
+  </ListPageLayout.list_page_layout>
+
+  <%= if @show_bulk_modal do %>
+    <BulkActionModal.bulk_action_modal
+      action={@pending_bulk_action}
+      selected_records={@selected_records_for_modal}
+      on_confirm="confirm_bulk_action"
+      on_cancel="cancel_bulk_action"
+      record_display_fn={&payment_display/1}
+    />
+  <% end %>
+
+  <%= if @bulk_assigning_deposit_account do %>
+    <.bulk_deposit_assignment_panel
+      selected_count={MapSet.size(@selected_ids)}
+      deposit_account_options={@deposit_account_options}
+      bulk_deposit_account_id={@bulk_deposit_account_id}
+    />
+  <% end %>
+  <.live_component module={PartyCreatorPane} id={PartyCreatorPane.component_id()} tenant={@tenant} actor={@actor} />
+</Layouts.app>

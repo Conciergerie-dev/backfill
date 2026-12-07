@@ -1,0 +1,129 @@
+{
+  "$id": "urn:backfill:schema:item:v1",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "active": {
+      "description": "Active",
+      "type": "boolean"
+    },
+    "asset_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "class_id": {
+      "description": "Identifier for the related class record.",
+      "type": "string"
+    },
+    "cogs_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "connection_id": {
+      "description": "Backfill tenant connection ID that scopes records to a specific external account, store, realm, or integration instance. It may participate in source identity without being required on every create payload.",
+      "type": "string"
+    },
+    "description": {
+      "description": "Description",
+      "type": "string"
+    },
+    "expense_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "is_purchased": {
+      "description": "Purchased",
+      "type": "boolean"
+    },
+    "is_sold": {
+      "description": "Sold",
+      "type": "boolean"
+    },
+    "locations": {
+      "description": "Locations",
+      "items": {
+        "properties": {
+          "location_id": {
+            "description": "Identifier for the related location record.",
+            "type": "string"
+          },
+          "quantity_on_hand": {
+            "description": "Quantity on Hand",
+            "type": "string"
+          },
+          "reorder_point": {
+            "description": "Reorder Point",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "metadata": {
+      "type": "object"
+    },
+    "name": {
+      "description": "Name",
+      "type": "string"
+    },
+    "preferred_vendor_id": {
+      "description": "Identifier for the related preferred vendor record.",
+      "type": "string"
+    },
+    "product_id": {
+      "description": "Provider-native ID for this resource. Backfill stores this as source_id on the canonical record.",
+      "type": "string"
+    },
+    "purchase_cost": {
+      "description": "Cost",
+      "type": "string"
+    },
+    "quantity_on_hand": {
+      "description": "Qty on Hand",
+      "type": "string"
+    },
+    "reorder_point": {
+      "description": "Reorder Point",
+      "type": "string"
+    },
+    "revenue_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "sku": {
+      "description": "SKU",
+      "type": "string"
+    },
+    "subsidiary_id": {
+      "description": "Business entity or subsidiary identifier for multi-entity accounting. Leave blank when the tenant does not use subsidiaries.",
+      "type": "string"
+    },
+    "track_inventory": {
+      "description": "Track Inventory",
+      "type": "boolean"
+    },
+    "type": {
+      "description": "Type",
+      "enum": [
+        "good",
+        "service"
+      ],
+      "type": "string"
+    },
+    "unit_label": {
+      "description": "Unit",
+      "type": "string"
+    },
+    "unit_price": {
+      "description": "Price",
+      "type": "string"
+    }
+  },
+  "required": [
+    "product_id",
+    "name"
+  ],
+  "title": "Item",
+  "type": "object"
+}

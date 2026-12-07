@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+cd -P -- "$(dirname -- "$0")/../"
+bin/backfill eval "Backfill.Release.prepare_startup()"
+PHX_SERVER=true exec bin/backfill start

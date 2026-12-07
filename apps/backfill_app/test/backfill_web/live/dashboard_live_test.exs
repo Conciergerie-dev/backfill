@@ -1,0 +1,426 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule BackfillWeb.DashboardLiveTest do
+  use BackfillWeb.ConnCase
+
+  @moduletag sandbox_isolation: "REPEATABLE READ"
+
+  import Phoenix.LiveViewTest
+
+  alias Backfill.Domains.{Banking, Ledger}
+  alias Backfill.Platform.ConnectionDefaults
+  alias Backfill.Provenance.BankTransactionMutationAttempt
+  alias Backfill.Repo
+  alias Backfill.Resources.Finance.Account
+  alias Backfill.Resources.Finance.BankAccount
+  alias Backfill.Resources.Finance.BankTransaction
+
+  setup [:register_and_log_in_user]
+
+  describe "mount" do
+    test "recent payments and bills share the activity loader's tenant transaction", context do
+      handler = {__MODULE__, make_ref()}
+
+      :telemetry.attach(
+        handler,
+        [:backfill, :repo, :query],
+        &__MODULE__.track_recent_query/4,
+        {self(), context.tenant.id}
+      )
+
+      on_exit(fn -> :telemetry.detach(handler) end)
+      {:ok, view, _html} = live(context.conn, ~p"/dashboard")
+      render_async(view, 5_000)
+
+      assert_receive {:recent_query, "finance_payments", loader, true}
+      assert_receive {:recent_query, "finance_vendor_bills", ^loader, true}
+    end
+
+    test "renders the shell and resolves async cards", %{conn: conn} do
+      {:ok, view, html} = live(conn, ~p"/dashboard")
+
+      assert html =~ "Welcome"
+
+      html = render_async(view, 1_000)
+
+      # KPI strip
+      assert html =~ "Cash"
+      assert html =~ "Net income"
+      assert html =~ "Receivables"
+      assert html =~ "Payables"
+      assert html =~ "Needs review"
+
+      # Cards
+      assert html =~ "To Approve"
+      assert html =~ "Top Vendors"
+      assert html =~ "Recent Activity"
+      assert html =~ "Bank Accounts"
+      assert html =~ "Inbox"
+      assert html =~ "Cash Flow"
+    end
+
+    test "shows quick action buttons", %{conn: conn} do
+      {:ok, _view, html} = live(conn, ~p"/dashboard")
+
+      assert html =~ "Scan Document"
+      assert html =~ "New Invoice"
+      assert html =~ "New Expense"
+      assert html =~ "Review Inbox"
+    end
+
+    test "shows empty states when the tenant has no data", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/dashboard")
+      html = render_async(view, 1_000)
+
+      assert html =~ "All transactions reviewed"
+      assert html =~ "No vendor spend in this period."
+      assert html =~ "No invoices yet."
+      assert html =~ "No bank accounts yet."
+    end
+
+    test "keeps nonfinancial widgets available when historical currency is unresolved", %{
+      conn: conn,
+      tenant: tenant
+    } do
+      Backfill.TenantsFixtures.create_default_chart(tenant.id)
+      accounts = Ledger.list_canonical_accounts!(tenant: tenant.id)
+      cash = Enum.find(accounts, &(&1.slot == "cash"))
+      equity = Enum.find(accounts, &(&1.slot == "owner_equity"))
+
+      Ledger.create_journal_entry!(
+        %{
+          tenant_id: tenant.id,
+          entry_date: Date.utc_today(),
+          status: :posted,
+          currency: "EUR",
+          currency_schema_version: 0,
+          lines: [
+            %{
+              tenant_id: tenant.id,
+              line_number: 1,
+              account_id: cash.id,
+              debit_amount: Decimal.new("100.00")
+            },
+            %{
+              tenant_id: tenant.id,
+              line_number: 2,
+              account_id: equity.id,
+              credit_amount: Decimal.new("100.00")
+            }
+          ]
+        },
+        tenant: tenant.id
+      )
+
+      {:ok, view, _html} = live(conn, ~p"/dashboard")
+      html = render_async(view, 1_000)
+
+      assert has_element?(view, "#currency-unavailable-banner")
+      assert html =~ "1 journal entry needs currency classification"
+      assert has_element?(view, "#currency-unavailable-banner a[href='/ledger']", "Review ledger")
+      assert html =~ "Receivables"
+      assert html =~ "Payables"
+      assert html =~ "Needs review"
+      assert html =~ "To Approve"
+      assert html =~ "Recent Activity"
+      refute html =~ "Couldn't load"
+      refute has_element?(view, "#cash-trend-chart")
+    end
+  end
+
+  describe "navigation links" do
+    test "links to the pages behind each widget", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/dashboard")
+      html = render_async(view, 1_000)
+
+      for href <- ~w(/invoices /vendor-bills /banking /inbox /reports) do
+        assert html =~ ~s(href="#{href}")
+      end
+    end
+
+    test "needs review tile links to the inbox", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/dashboard")
+      render_async(view, 1_000)
+
+      assert view
+             |> element(~s(a[href="/inbox"]), "Needs review")
+             |> has_element?()
+    end
+  end
+
+  describe "audit log" do
+    test "admins see the audit log tab with recent entries", %{conn: conn, tenant: tenant} do
+      # Audit.log/2 enqueues through Oban; create the entry directly so it is
+      # visible to the dashboard read within the test transaction.
+      Ash.create!(
+        Backfill.Resources.AuditLog,
+        %{
+          tenant_id: tenant.id,
+          actor_type: "user",
+          action: "test.widget_updated",
+          resource_type: "tenant",
+          resource_id: tenant.id,
+          summary: "Updated the test widget"
+        },
+        tenant: tenant.id,
+        authorize?: false
+      )
+
+      {:ok, view, _html} = live(conn, ~p"/dashboard")
+      render_async(view, 1_000)
+
+      # The tab button carries phx-value-tab="audit" — the nav sidebar also
+      # contains an "Audit Log" link, so element checks need a specific marker.
+      assert has_element?(view, ~s(button[phx-value-tab="audit"]))
+
+      view |> element(~s(button[phx-value-tab="audit"])) |> render_click()
+      html = render(view)
+
+      assert html =~ "Updated the test widget"
+      assert html =~ "View full audit log"
+    end
+
+    test "non-admin members do not see the audit log tab", %{tenant: _tenant} do
+      {user, tenant, tenant_user} =
+        Backfill.AccountsFixtures.user_with_tenant_fixture(%{role: :member})
+
+      conn = log_in_user(Phoenix.ConnTest.build_conn(), user, tenant, tenant_user)
+
+      # A direct link to the audit tab must fall back to the default tab.
+      {:ok, view, _html} = live(conn, ~p"/dashboard?activity_tab=audit")
+      html = render_async(view, 1_000)
+
+      refute has_element?(view, ~s(button[phx-value-tab="audit"]))
+      refute html =~ "No activity recorded yet."
+      assert html =~ "No invoices yet."
+    end
+
+    test "audit log tab can be hidden by config", %{conn: conn, tenant: tenant} do
+      {:ok, _tenant} =
+        Backfill.Tenants.update_tenant(
+          tenant,
+          %{dashboard_config: %{"audit_log" => false}},
+          authorize?: false
+        )
+
+      {:ok, view, _html} = live(conn, ~p"/dashboard")
+      render_async(view, 1_000)
+
+      refute has_element?(view, ~s(button[phx-value-tab="audit"]))
+    end
+  end
+
+  describe "cash period switching" do
+    test "patches the URL with the selected period", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/dashboard")
+      render_async(view, 1_000)
+
+      view |> element("button", "6m") |> render_click()
+      assert assert_patch(view) =~ "cash_period=180"
+
+      view |> element("button", "1y") |> render_click()
+      assert assert_patch(view) =~ "cash_period=365"
+    end
+  end
+
+  describe "recent activity tabs" do
+    test "switches tabs via patch params", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/dashboard")
+      render_async(view, 1_000)
+
+      view |> element("button", "Payments") |> render_click()
+      assert assert_patch(view) =~ "activity_tab=payments"
+      assert render_async(view, 1_000) =~ "No payments yet."
+
+      view |> element("button", "Bills") |> render_click()
+      assert assert_patch(view) =~ "activity_tab=bills"
+      assert render_async(view, 1_000) =~ "No bills yet."
+    end
+  end
+
+  describe "top vendors window" do
+    test "patches the URL with the selected window", %{conn: conn} do
+      {:ok, view, _html} = live(conn, ~p"/dashboard")
+      render_async(view, 1_000)
+
+      view |> element("button", "YTD") |> render_click()
+      assert assert_patch(view) =~ "vendor_window=ytd"
+    end
+  end
+
+  describe "to approve queue" do
+    setup %{tenant: tenant} do
+      Backfill.TenantsFixtures.create_default_chart(tenant.id)
+      _api_connection_id = ConnectionDefaults.ensure_api_connection_id!(tenant)
+
+      [bank_gl_account] =
+        Account
+        |> Ash.Query.for_read(:by_slot, %{slot: "bank"})
+        |> Ash.read!(tenant: tenant.id)
+
+      [expense_gl_account] =
+        Account
+        |> Ash.Query.for_read(:by_slot, %{slot: "expense"})
+        |> Ash.read!(tenant: tenant.id)
+
+      bank_account =
+        Ash.create!(
+          BankAccount,
+          %{
+            tenant_id: tenant.id,
+            source_system: "test",
+            source_id: "acc_#{System.unique_integer([:positive])}",
+            institution_name: "Test Bank",
+            name: "Test Checking",
+            account_type: "checking",
+            currency: "USD",
+            gl_account_id: bank_gl_account.id
+          },
+          tenant: tenant.id
+        )
+
+      %{bank_account: bank_account, expense_gl_account: expense_gl_account}
+    end
+
+    test "lists pending transactions with suggestion chips", %{
+      conn: conn,
+      tenant: tenant,
+      bank_account: bank_account,
+      expense_gl_account: expense_gl_account
+    } do
+      _suggested =
+        create_pending_transaction!(tenant, bank_account, "COFFEE ROASTERS",
+          expense_account_id: expense_gl_account.id
+        )
+
+      _unsuggested = create_pending_transaction!(tenant, bank_account, "MYSTERY CHARGE")
+
+      {:ok, view, _html} = live(conn, ~p"/dashboard")
+      html = render_async(view, 1_000)
+
+      assert html =~ "COFFEE ROASTERS"
+      assert html =~ "MYSTERY CHARGE"
+      assert html =~ expense_gl_account.name
+      assert html =~ "Post"
+      assert html =~ "Review"
+    end
+
+    test "posts a fully-suggested transaction in one click", %{
+      conn: conn,
+      tenant: tenant,
+      bank_account: bank_account,
+      expense_gl_account: expense_gl_account,
+      user: user
+    } do
+      txn =
+        create_pending_transaction!(tenant, bank_account, "SAAS SUBSCRIPTION",
+          expense_account_id: expense_gl_account.id
+        )
+
+      {:ok, view, _html} = live(conn, ~p"/dashboard")
+      render_async(view, 1_000)
+
+      view
+      |> element(~s(button[phx-value-id="#{txn.id}"]), "Post")
+      |> render_click()
+
+      assert render(view) =~ "Transaction posted"
+
+      posted = Ash.get!(BankTransaction, txn.id, tenant: tenant.id, authorize?: false)
+      assert posted.status == :posted
+      assert posted.canonical_document_version_id != nil
+
+      attempt =
+        Repo.with_tenant(tenant.id, fn ->
+          Repo.get_by!(BankTransactionMutationAttempt,
+            tenant_id: tenant.id,
+            bank_transaction_id: txn.id,
+            action: :post
+          )
+        end)
+
+      assert attempt.group_kind == :ui
+      assert get_in(attempt.authority, ["state", "group", "actor_id"]) == user.id
+
+      assert get_in(attempt.authority, ["state", "group", "executor_id"]) ==
+               "BackfillWeb.DashboardLive/quick_post"
+
+      refute render_async(view, 1_000) =~ "SAAS SUBSCRIPTION"
+    end
+  end
+
+  describe "widget configurability" do
+    test "hidden widgets do not render", %{conn: conn, tenant: tenant} do
+      {:ok, _tenant} =
+        Backfill.Tenants.update_tenant(
+          tenant,
+          %{dashboard_config: %{"top_vendors" => false, "recent_activity" => false}},
+          authorize?: false
+        )
+
+      {:ok, view, _html} = live(conn, ~p"/dashboard")
+      html = render_async(view, 1_000)
+
+      refute html =~ "Top Vendors"
+      refute html =~ "Recent Activity"
+      assert html =~ "To Approve"
+    end
+
+    test "configured default activity tab is respected", %{conn: conn, tenant: tenant} do
+      {:ok, _tenant} =
+        Backfill.Tenants.update_tenant(
+          tenant,
+          %{dashboard_config: %{"recent_activity_default_tab" => "payments"}},
+          authorize?: false
+        )
+
+      {:ok, view, _html} = live(conn, ~p"/dashboard")
+
+      assert render_async(view, 1_000) =~ "No payments yet."
+    end
+  end
+
+  defp create_pending_transaction!(tenant, bank_account, description, opts \\ []) do
+    txn =
+      Ash.create!(
+        BankTransaction,
+        %{
+          tenant_id: tenant.id,
+          bank_account_id: bank_account.id,
+          source_system: "test",
+          source_id: "txn_#{System.unique_integer([:positive])}",
+          amount: Decimal.new("-42.00"),
+          currency: bank_account.currency,
+          posted_at: DateTime.utc_now(),
+          description: description,
+          transaction_type: "expense"
+        },
+        tenant: tenant.id
+      )
+
+    case Keyword.get(opts, :expense_account_id) do
+      nil ->
+        txn
+
+      expense_account_id ->
+        {:ok, categorized} =
+          Banking.categorize_bank_transaction(
+            txn,
+            %{transaction_type: "expense", expense_account_id: expense_account_id},
+            tenant: tenant.id,
+            authorize?: false
+          )
+
+        categorized
+    end
+  end
+
+  def track_recent_query(_, _, %{source: table, query: query}, {owner, tenant_id})
+      when table in ["finance_payments", "finance_vendor_bills"] do
+    if Backfill.TenantContext.current() == tenant_id and String.contains?(query, "LIMIT") do
+      send(owner, {:recent_query, table, self(), Repo.in_transaction?()})
+    end
+  end
+
+  def track_recent_query(_, _, _, _), do: :ok
+end

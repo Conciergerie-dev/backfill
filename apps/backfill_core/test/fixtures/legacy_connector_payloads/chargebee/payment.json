@@ -1,0 +1,33 @@
+{
+  "payment_id": "txn_1",
+  "source_id": "txn_1",
+  "source_system": "chargebee",
+  "connection_id": "11111111-1111-4111-8111-111111111111",
+  "customer_id": "cust_1",
+  "invoice_id": "inv_1",
+  "amount": "108.00",
+  "currency": "USD",
+  "status": "completed",
+  "allocations": [
+    {
+      "invoice_id": "inv_1",
+      "amount": "108.00"
+    }
+  ],
+  "deposit_to_account_id": "33333333-3333-4333-8333-333333333333",
+  "payment_method": "card",
+  "payment_method_type": "stripe",
+  "reference_number": "cb-ref-1",
+  "occurred_at": "2026-01-01T01:00:00.000Z",
+  "settled_at": "2026-01-02T01:00:00.000Z",
+  "metadata": {
+    "chargebee": {
+      "provenance": {
+        "objectId": "txn_1",
+        "objectType": "transaction",
+        "providerAccountId": "acme",
+        "source": "transactions.poll"
+      }
+    }
+  }
+}

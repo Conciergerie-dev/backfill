@@ -1,0 +1,294 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule Backfill.Resources.Finance.BankReconciliation do
+  @moduledoc """
+  Ash resource for bank account reconciliations.
+
+  Tracks the reconciliation of bank transactions against statement balances.
+  Each reconciliation captures:
+  - Statement period (start/end dates)
+  - Statement ending balance (from bank statement)
+  - Book balance (calculated from posted transactions)
+  - Reconciled transaction IDs
+  - Any adjusting entries created
+
+  ## Reconciliation Flow
+
+  1. User selects statement period and enters statement ending balance
+  2. System calculates book balance from posted transactions
+  3. User reviews unreconciled items and marks them as reconciled
+  4. When statement balance = book balance, reconciliation is complete
+  5. If there's a discrepancy, user can create an adjusting JE
+  """
+  use Ash.Resource,
+    domain: Backfill.Domains.Banking,
+    data_layer: AshPostgres.DataLayer,
+    authorizers: [Ash.Policy.Authorizer]
+
+  use Backfill.ResourceRls
+  use Backfill.ResourcePolicy
+
+  alias Ash.Changeset
+
+  @valid_statuses ~w(in_progress completed)
+
+  postgres do
+    table("finance_bank_reconciliations")
+    repo(Backfill.Repo)
+  end
+
+  multitenancy do
+    strategy(:attribute)
+    attribute(:tenant_id)
+  end
+
+  attributes do
+    uuid_primary_key(:id)
+    attribute(:tenant_id, :uuid, allow_nil?: false)
+    attribute(:bank_account_id, :uuid, allow_nil?: true)
+    attribute(:gl_account_id, :uuid, allow_nil?: true)
+
+    # Statement period
+    attribute(:statement_start_date, :date, allow_nil?: false)
+    attribute(:statement_end_date, :date, allow_nil?: false)
+    attribute(:statement_ending_balance, :decimal, allow_nil?: false)
+    attribute(:statement_currency, :string, allow_nil?: false)
+    attribute(:functional_currency, :string, allow_nil?: false)
+    attribute(:fx_rate, :decimal, allow_nil?: false)
+    attribute(:functional_statement_ending_balance, :decimal, allow_nil?: false)
+    attribute(:functional_ending_book_balance, :decimal, allow_nil?: false)
+    attribute(:functional_difference, :decimal, allow_nil?: false, default: Decimal.new(0))
+    attribute(:fee_amount, :decimal, allow_nil?: false, default: Decimal.new(0))
+    attribute(:functional_fee_amount, :decimal, allow_nil?: false, default: Decimal.new(0))
+    attribute(:fx_residual, :decimal, allow_nil?: false, default: Decimal.new(0))
+    attribute(:statement_tolerance, :decimal, allow_nil?: false, default: Decimal.new(0))
+    attribute(:functional_tolerance, :decimal, allow_nil?: false, default: Decimal.new(0))
+
+    # Book balance at time of reconciliation
+    attribute(:beginning_balance, :decimal, description: "Book balance at statement start")
+
+    attribute(:ending_book_balance, :decimal,
+      description: "Calculated book balance at statement end"
+    )
+
+    # Reconciliation status
+    attribute(:status, :string, default: "in_progress")
+    attribute(:completed_at, :utc_datetime_usec)
+
+    # Difference tracking
+    attribute(:difference, :decimal, default: Decimal.new(0))
+
+    # Adjusting entry if created
+    attribute(:adjustment_je_id, :uuid)
+
+    # Transaction tracking - list of reconciled transaction IDs
+    attribute(:reconciled_transaction_ids, {:array, :uuid}, default: [])
+    attribute(:transaction_count, :integer, default: 0)
+
+    # Audit
+    attribute(:notes, :string)
+
+    timestamps(type: :utc_datetime_usec)
+  end
+
+  def valid_statuses, do: @valid_statuses
+
+  relationships do
+    belongs_to(:tenant, Backfill.Resources.Tenant,
+      attribute_type: :uuid,
+      source_attribute: :tenant_id
+    )
+
+    belongs_to(:bank_account, Backfill.Resources.Finance.BankAccount,
+      attribute_type: :uuid,
+      source_attribute: :bank_account_id
+    )
+
+    belongs_to(:adjustment_je, Backfill.Resources.Finance.JournalEntry,
+      attribute_type: :uuid,
+      source_attribute: :adjustment_je_id
+    )
+
+    belongs_to(:gl_account, Backfill.Resources.Finance.Account,
+      attribute_type: :uuid,
+      source_attribute: :gl_account_id
+    )
+  end
+
+  actions do
+    defaults([:read, :destroy])
+
+    create :create do
+      primary?(true)
+
+      accept([
+        :tenant_id,
+        :bank_account_id,
+        :statement_start_date,
+        :statement_end_date,
+        :statement_ending_balance,
+        :statement_currency,
+        :functional_currency,
+        :fx_rate,
+        :functional_statement_ending_balance,
+        :functional_ending_book_balance,
+        :functional_difference,
+        :fee_amount,
+        :functional_fee_amount,
+        :fx_residual,
+        :statement_tolerance,
+        :functional_tolerance,
+        :beginning_balance,
+        :ending_book_balance,
+        :difference,
+        :notes
+      ])
+
+      change(
+        {Backfill.Money.Changes.NormalizeCurrencyFields,
+         fields: [:statement_currency, :functional_currency]}
+      )
+    end
+
+    update :update do
+      primary?(true)
+      require_atomic?(false)
+
+      accept([
+        :statement_ending_balance,
+        :statement_currency,
+        :functional_currency,
+        :fx_rate,
+        :functional_statement_ending_balance,
+        :functional_ending_book_balance,
+        :functional_difference,
+        :fee_amount,
+        :functional_fee_amount,
+        :fx_residual,
+        :statement_tolerance,
+        :functional_tolerance,
+        :beginning_balance,
+        :ending_book_balance,
+        :difference,
+        :notes,
+        :reconciled_transaction_ids,
+        :transaction_count
+      ])
+
+      change(
+        {Backfill.Money.Changes.NormalizeCurrencyFields,
+         fields: [:statement_currency, :functional_currency]}
+      )
+    end
+
+    update :add_reconciled_transaction do
+      description("Add a transaction to the reconciled list")
+      require_atomic?(false)
+
+      accept([])
+      argument(:transaction_id, :uuid, allow_nil?: false)
+
+      change(fn changeset, _ctx ->
+        txn_id = Changeset.get_argument(changeset, :transaction_id)
+        current_ids = Changeset.get_data(changeset, :reconciled_transaction_ids) || []
+
+        if txn_id in current_ids do
+          changeset
+        else
+          new_ids = [txn_id | current_ids]
+
+          changeset
+          |> Changeset.force_change_attribute(:reconciled_transaction_ids, new_ids)
+          |> Changeset.force_change_attribute(:transaction_count, length(new_ids))
+        end
+      end)
+    end
+
+    update :remove_reconciled_transaction do
+      description("Remove a transaction from the reconciled list")
+      require_atomic?(false)
+
+      accept([])
+      argument(:transaction_id, :uuid, allow_nil?: false)
+
+      change(fn changeset, _ctx ->
+        txn_id = Changeset.get_argument(changeset, :transaction_id)
+        current_ids = Changeset.get_data(changeset, :reconciled_transaction_ids) || []
+        new_ids = List.delete(current_ids, txn_id)
+
+        changeset
+        |> Changeset.force_change_attribute(:reconciled_transaction_ids, new_ids)
+        |> Changeset.force_change_attribute(:transaction_count, length(new_ids))
+      end)
+    end
+
+    update :complete do
+      description("Mark reconciliation as completed")
+      require_atomic?(false)
+
+      accept([])
+      argument(:adjustment_je_id, :uuid)
+
+      change(fn changeset, _ctx ->
+        adjustment_id = Changeset.get_argument(changeset, :adjustment_je_id)
+
+        changeset
+        |> Changeset.force_change_attribute(:status, :completed)
+        |> Changeset.force_change_attribute(:completed_at, DateTime.utc_now())
+        |> then(fn cs ->
+          if adjustment_id do
+            Changeset.force_change_attribute(cs, :adjustment_je_id, adjustment_id)
+          else
+            cs
+          end
+        end)
+      end)
+    end
+
+    create :create_for_gl_account do
+      accept([
+        :tenant_id,
+        :gl_account_id,
+        :statement_start_date,
+        :statement_end_date,
+        :statement_ending_balance,
+        :statement_currency,
+        :functional_currency,
+        :fx_rate,
+        :functional_statement_ending_balance,
+        :functional_ending_book_balance,
+        :functional_difference,
+        :fee_amount,
+        :functional_fee_amount,
+        :fx_residual,
+        :statement_tolerance,
+        :functional_tolerance,
+        :beginning_balance,
+        :ending_book_balance,
+        :difference,
+        :notes
+      ])
+
+      change(
+        {Backfill.Money.Changes.NormalizeCurrencyFields,
+         fields: [:statement_currency, :functional_currency]}
+      )
+    end
+
+    read :for_bank_account do
+      argument(:bank_account_id, :uuid, allow_nil?: false)
+      filter(expr(bank_account_id == ^arg(:bank_account_id)))
+      prepare(build(sort: [statement_end_date: :desc]))
+    end
+
+    read :for_gl_account do
+      argument(:gl_account_id, :uuid, allow_nil?: false)
+      filter(expr(gl_account_id == ^arg(:gl_account_id)))
+      prepare(build(sort: [statement_end_date: :desc]))
+    end
+
+    read :in_progress do
+      filter(expr(status == "in_progress"))
+    end
+  end
+end

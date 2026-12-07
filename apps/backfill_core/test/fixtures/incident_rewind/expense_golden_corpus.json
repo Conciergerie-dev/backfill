@@ -1,0 +1,418 @@
+{
+  "common_base": {
+    "source_system": "quickbooks_online",
+    "connection_id": "10000000-0000-0000-0000-000000000001",
+    "amount": "30.00",
+    "total_amount": "30.00",
+    "currency": "USD",
+    "document_date": "2026-06-15",
+    "effective_date": "2026-06-15",
+    "expense_date": "2026-06-15",
+    "status": "approved",
+    "approval_status": "approved",
+    "category": "travel",
+    "memo": "original",
+    "dimensions": {"department": "operations"},
+    "metadata": {},
+    "lines": [
+      {
+        "line_key": "line-a",
+        "amount": "10.00",
+        "description": "airfare",
+        "expense_account_id": "20000000-0000-0000-0000-000000000001"
+      },
+      {
+        "line_key": "line-b",
+        "amount": "20.00",
+        "description": "hotel",
+        "expense_account_id": "20000000-0000-0000-0000-000000000002"
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "bad_only",
+      "bad_changes": {"amount": "999.00", "total_amount": "999.00"},
+      "expected_status": "reconstructed",
+      "expected_changes": {},
+      "expected_classifications": ["excluded"]
+    },
+    {
+      "name": "independent_user_memo",
+      "bad_changes": {"amount": "999.00", "total_amount": "999.00"},
+      "later": [{"group_kind": "ui", "changes": {"memo": "receipt attached"}}],
+      "expected_status": "reconstructed",
+      "expected_changes": {"memo": "receipt attached"},
+      "expected_classifications": ["excluded", "preserved"]
+    },
+    {
+      "name": "independent_connector_dimension",
+      "bad_changes": {"amount": "999.00", "total_amount": "999.00"},
+      "later": [
+        {
+          "group_kind": "connector",
+          "changes": {"dimensions": {"department": "operations", "location": "west"}}
+        }
+      ],
+      "expected_status": "reconstructed",
+      "expected_changes": {"dimensions": {"department": "operations", "location": "west"}},
+      "expected_classifications": ["excluded", "preserved"]
+    },
+    {
+      "name": "same_header_conflict",
+      "bad_changes": {"category": "wrong-category"},
+      "later": [{"group_kind": "ui", "changes": {"category": "executive-travel"}}],
+      "expected_status": "conflict",
+      "expected_classifications": ["excluded", "conflict"]
+    },
+    {
+      "name": "distinct_line_merge",
+      "bad_changes": {
+        "lines": [
+          {
+            "line_key": "line-a",
+            "amount": "99.00",
+            "description": "airfare",
+            "expense_account_id": "20000000-0000-0000-0000-000000000001"
+          },
+          {
+            "line_key": "line-b",
+            "amount": "20.00",
+            "description": "hotel",
+            "expense_account_id": "20000000-0000-0000-0000-000000000002"
+          }
+        ]
+      },
+      "later": [
+        {
+          "group_kind": "ui",
+          "changes": {
+            "lines": [
+              {
+                "line_key": "line-a",
+                "amount": "99.00",
+                "description": "airfare",
+                "expense_account_id": "20000000-0000-0000-0000-000000000001"
+              },
+              {
+                "line_key": "line-b",
+                "amount": "20.00",
+                "description": "conference hotel",
+                "expense_account_id": "20000000-0000-0000-0000-000000000002"
+              }
+            ]
+          }
+        }
+      ],
+      "expected_status": "reconstructed",
+      "expected_changes": {
+        "lines": [
+          {
+            "line_key": "line-a",
+            "amount": "10.00",
+            "description": "airfare",
+            "expense_account_id": "20000000-0000-0000-0000-000000000001"
+          },
+          {
+            "line_key": "line-b",
+            "amount": "20.00",
+            "description": "conference hotel",
+            "expense_account_id": "20000000-0000-0000-0000-000000000002"
+          }
+        ]
+      },
+      "expected_classifications": ["excluded", "preserved"]
+    },
+    {
+      "name": "same_line_conflict",
+      "bad_changes": {
+        "lines": [
+          {
+            "line_key": "line-a",
+            "amount": "99.00",
+            "description": "airfare",
+            "expense_account_id": "20000000-0000-0000-0000-000000000001"
+          },
+          {
+            "line_key": "line-b",
+            "amount": "20.00",
+            "description": "hotel",
+            "expense_account_id": "20000000-0000-0000-0000-000000000002"
+          }
+        ]
+      },
+      "later": [
+        {
+          "group_kind": "ui",
+          "changes": {
+            "lines": [
+              {
+                "line_key": "line-a",
+                "amount": "88.00",
+                "description": "airfare",
+                "expense_account_id": "20000000-0000-0000-0000-000000000001"
+              },
+              {
+                "line_key": "line-b",
+                "amount": "20.00",
+                "description": "hotel",
+                "expense_account_id": "20000000-0000-0000-0000-000000000002"
+              }
+            ]
+          }
+        }
+      ],
+      "expected_status": "conflict",
+      "expected_classifications": ["excluded", "conflict"]
+    },
+    {
+      "name": "later_distinct_line_add",
+      "bad_changes": {"amount": "999.00", "total_amount": "999.00"},
+      "later": [
+        {
+          "group_kind": "ui",
+          "changes": {
+            "lines": [
+              {
+                "line_key": "line-a",
+                "amount": "10.00",
+                "description": "airfare",
+                "expense_account_id": "20000000-0000-0000-0000-000000000001"
+              },
+              {
+                "line_key": "line-b",
+                "amount": "20.00",
+                "description": "hotel",
+                "expense_account_id": "20000000-0000-0000-0000-000000000002"
+              },
+              {
+                "line_key": "line-c",
+                "amount": "5.00",
+                "description": "taxi",
+                "expense_account_id": "20000000-0000-0000-0000-000000000003"
+              }
+            ]
+          }
+        }
+      ],
+      "expected_status": "reconstructed",
+      "expected_changes": {
+        "lines": [
+          {
+            "line_key": "line-a",
+            "amount": "10.00",
+            "description": "airfare",
+            "expense_account_id": "20000000-0000-0000-0000-000000000001"
+          },
+          {
+            "line_key": "line-b",
+            "amount": "20.00",
+            "description": "hotel",
+            "expense_account_id": "20000000-0000-0000-0000-000000000002"
+          },
+          {
+            "line_key": "line-c",
+            "amount": "5.00",
+            "description": "taxi",
+            "expense_account_id": "20000000-0000-0000-0000-000000000003"
+          }
+        ]
+      },
+      "expected_classifications": ["excluded", "preserved"]
+    },
+    {
+      "name": "later_distinct_line_remove",
+      "bad_changes": {"amount": "999.00", "total_amount": "999.00"},
+      "later": [
+        {
+          "group_kind": "ui",
+          "changes": {
+            "lines": [
+              {
+                "line_key": "line-a",
+                "amount": "10.00",
+                "description": "airfare",
+                "expense_account_id": "20000000-0000-0000-0000-000000000001"
+              }
+            ]
+          }
+        }
+      ],
+      "expected_status": "reconstructed",
+      "expected_changes": {
+        "lines": [
+          {
+            "line_key": "line-a",
+            "amount": "10.00",
+            "description": "airfare",
+            "expense_account_id": "20000000-0000-0000-0000-000000000001"
+          }
+        ]
+      },
+      "expected_classifications": ["excluded", "preserved"]
+    },
+    {
+      "name": "bad_line_remove_then_independent_line_edit",
+      "bad_changes": {
+        "lines": [
+          {
+            "line_key": "line-b",
+            "amount": "20.00",
+            "description": "hotel",
+            "expense_account_id": "20000000-0000-0000-0000-000000000002"
+          }
+        ]
+      },
+      "later": [
+        {
+          "group_kind": "ui",
+          "changes": {
+            "lines": [
+              {
+                "line_key": "line-b",
+                "amount": "20.00",
+                "description": "conference hotel",
+                "expense_account_id": "20000000-0000-0000-0000-000000000002"
+              }
+            ]
+          }
+        }
+      ],
+      "expected_status": "reconstructed",
+      "expected_changes": {
+        "lines": [
+          {
+            "line_key": "line-a",
+            "amount": "10.00",
+            "description": "airfare",
+            "expense_account_id": "20000000-0000-0000-0000-000000000001"
+          },
+          {
+            "line_key": "line-b",
+            "amount": "20.00",
+            "description": "conference hotel",
+            "expense_account_id": "20000000-0000-0000-0000-000000000002"
+          }
+        ]
+      },
+      "expected_classifications": ["excluded", "preserved"]
+    },
+    {
+      "name": "unstable_line_identity",
+      "bad_changes": {
+        "lines": [
+          {
+            "amount": "30.00",
+            "description": "unstable",
+            "expense_account_id": "20000000-0000-0000-0000-000000000001"
+          }
+        ]
+      },
+      "later": [{"group_kind": "ui", "changes": {"memo": "cannot safely replay"}}],
+      "expected_status": "conflict",
+      "expected_classifications": ["excluded", "conflict"]
+    },
+    {
+      "name": "unstable_clean_base",
+      "base_changes": {
+        "lines": [
+          {
+            "amount": "30.00",
+            "description": "legacy line without identity",
+            "expense_account_id": "20000000-0000-0000-0000-000000000001"
+          }
+        ]
+      },
+      "bad_changes": {"memo": "bad edit"},
+      "expected_status": "unsupported",
+      "expected_classifications": ["excluded"]
+    },
+    {
+      "name": "later_good_restores_original",
+      "bad_changes": {"category": "wrong-category"},
+      "later": [{"group_kind": "connector", "changes": {"category": "travel"}}],
+      "expected_status": "reconstructed",
+      "expected_changes": {},
+      "expected_classifications": ["excluded", "no_op"]
+    },
+    {
+      "name": "deterministic_causal_extension",
+      "bad_changes": {"amount": "999.00", "total_amount": "999.00"},
+      "later": [
+        {
+          "group_kind": "extension",
+          "causal": true,
+          "changes": {"metadata": {"derived_from_bad_amount": true}}
+        }
+      ],
+      "expected_status": "reconstructed",
+      "expected_changes": {},
+      "expected_classifications": ["excluded", "excluded"]
+    },
+    {
+      "name": "ambiguous_causal_connector_child",
+      "bad_changes": {"amount": "999.00", "total_amount": "999.00"},
+      "later": [
+        {
+          "group_kind": "connector",
+          "causal": true,
+          "changes": {"memo": "bad-derived connector value"}
+        }
+      ],
+      "expected_status": "conflict",
+      "expected_classifications": ["excluded", "conflict"]
+    },
+    {
+      "name": "adjacent_connector_run",
+      "bad_changes": {"amount": "999.00", "total_amount": "999.00"},
+      "later": [{"group_kind": "connector", "changes": {"memo": "adjacent run retained"}}],
+      "expected_status": "reconstructed",
+      "expected_changes": {"memo": "adjacent run retained"},
+      "expected_classifications": ["excluded", "preserved"]
+    },
+    {
+      "name": "selected_no_op",
+      "selected_no_op": true,
+      "bad_changes": {},
+      "expected_status": "reconstructed",
+      "expected_changes": {},
+      "expected_classifications": ["no_op"]
+    },
+    {
+      "name": "closed_period",
+      "bad_changes": {"amount": "999.00", "total_amount": "999.00"},
+      "guard_changes": {"period_status": "closed"},
+      "expected_status": "unsupported",
+      "expected_classifications": ["excluded"]
+    },
+    {
+      "name": "tombstone_or_delete",
+      "bad_changes": {"amount": "999.00", "total_amount": "999.00"},
+      "guard_changes": {"tombstone_or_delete": true},
+      "expected_status": "unsupported",
+      "expected_classifications": ["excluded"]
+    },
+    {
+      "name": "payment_application_dependency",
+      "bad_changes": {"amount": "999.00", "total_amount": "999.00"},
+      "guard_changes": {"payment_or_application_ids": ["payment-1"]},
+      "expected_status": "unsupported",
+      "expected_classifications": ["excluded"]
+    },
+    {
+      "name": "coverage_gap_blocks_later_replay",
+      "bad_changes": {"amount": "999.00", "total_amount": "999.00"},
+      "later": [{"group_kind": "ui", "changes": {"memo": "later edit"}}],
+      "guard_changes": {"coverage_complete": false},
+      "expected_status": "unsupported",
+      "expected_classifications": ["excluded", "unsupported"]
+    },
+    {
+      "name": "created_by_bad_group",
+      "created_by_bad": true,
+      "bad_changes": {},
+      "expected_status": "unsupported",
+      "expected_classifications": ["excluded"]
+    }
+  ]
+}

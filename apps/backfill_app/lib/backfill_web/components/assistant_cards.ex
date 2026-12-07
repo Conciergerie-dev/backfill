@@ -1,0 +1,98 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule BackfillWeb.AssistantCards do
+  @moduledoc "Shared accounting proposal preview for chat and review."
+  use BackfillWeb, :html
+
+  attr(:proposal, :map, required: true)
+  attr(:accounts, :map, default: %{})
+  attr(:event, :string, default: "approve_proposal")
+
+  attr(:disabled, :boolean, default: false)
+  attr(:target, :any, default: nil)
+  attr(:show_links, :boolean, default: true)
+
+  def card(assigns) do
+    ~H"""
+    <section id={"proposal-#{@proposal.id}"} class="rounded-xl border border-base-300 bg-base-100 p-4 my-3 space-y-3">
+      <div class="flex justify-between gap-2 text-sm font-medium">
+        <span>{label(@proposal.kind)}</span>
+        <span class="text-xs text-base-content/60">{@proposal.result["state"] || to_string(@proposal.status)}</span>
+      </div>
+      <p :if={@proposal.payload["memo"]} class="text-sm">{@proposal.payload["memo"]}</p>
+      <%= case @proposal.kind do %>
+        <% :journal_entry -> %>
+          <p class="text-xs text-base-content/60">{@proposal.payload["entry_date"]} · {@proposal.payload["currency"]}</p>
+          <div class="overflow-x-auto">
+            <table class="w-full text-xs">
+              <thead><tr class="text-left"><th class="py-2">Account</th><th class="text-right">Debit</th><th class="text-right">Credit</th></tr></thead>
+              <tbody>
+                <tr :for={line <- @proposal.payload["lines"]} class="border-t border-base-200">
+                  <td class="py-2 pr-2">{Map.get(@accounts, line["account_id"], line["account_id"])}</td>
+                  <td class="text-right tabular-nums">{line["debit_amount"]}</td>
+                  <td class="text-right tabular-nums">{line["credit_amount"]}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        <% :invoice -> %>
+          <p class="text-sm">{@proposal.payload["customer_name"]} · {@proposal.payload["currency"]} {@proposal.payload["total_amount"]}</p>
+          <.link navigate={"/invoices/#{@proposal.result["document_id"]}"} class="link text-sm">Open draft invoice</.link>
+        <% :payment -> %>
+          <p class="text-sm">{@proposal.result["customer_name"]} · Invoice {@proposal.result["invoice_number"]}</p>
+          <p class="text-sm font-medium">{@proposal.payload["currency"]} {@proposal.payload["amount"]} on {@proposal.payload["payment_date"]}</p>
+          <p class="text-xs">Receive into {Map.get(@accounts, @proposal.payload["deposit_account_id"], @proposal.payload["deposit_account_id"])}</p>
+          <p class="text-xs">Invoice balance before payment: {@proposal.result["balance_due"]}</p>
+          <p :if={@proposal.status == :complete} class="text-xs">Payment recorded. Ledger processing may still be in progress.</p>
+          <.link navigate={"/invoices/#{@proposal.payload["invoice_id"]}"} class="link text-sm">View invoice</.link>
+        <% :invoice_extraction -> %>
+          <p class="text-sm">
+            Invoice {@proposal.result["invoice_number"] || "—"} · line total {@proposal.result["line_subtotal"]}
+            <span :if={@proposal.result["extracted_total"]} class="text-base-content/60">(document total {@proposal.result["extracted_total"]})</span>
+          </p>
+          <div :if={@proposal.payload["line_items"]} class="overflow-x-auto">
+            <table class="w-full text-xs">
+              <thead><tr class="text-left"><th class="py-2">Line</th><th class="text-right">Qty</th><th class="text-right">Rate</th><th class="text-right">Amount</th></tr></thead>
+              <tbody>
+                <tr :for={line <- @proposal.payload["line_items"]} class="border-t border-base-200 align-top">
+                  <td class="py-2 pr-2">
+                    <span class="font-medium">{line["item_name"] || "No product/service"}</span>
+                    <span class="block text-base-content/60">{line["description"]}</span>
+                    <span :if={line["account_id"]} class="block text-base-content/60">{Map.get(@accounts, line["account_id"], line["account_id"])}</span>
+                  </td>
+                  <td class="py-2 text-right tabular-nums">{line["quantity"]}</td>
+                  <td class="py-2 text-right tabular-nums">{line["rate"]}</td>
+                  <td class="py-2 text-right tabular-nums">{line["amount"]}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="text-xs text-base-content/60">
+            Updated {Enum.map_join(@proposal.result["fields"] || [], ", ", &String.replace(&1, "_", " "))}. Create the invoice from the inbox after reviewing.
+          </p>
+        <% :category -> %>
+          <p class="text-sm font-medium">{Map.get(@accounts, @proposal.payload["account_id"], @proposal.payload["account_id"])}</p>
+          <p class="text-sm">{@proposal.payload["reason"]}</p>
+          <button type="button" phx-click="use_category" phx-value-id={@proposal.id} class="btn btn-sm btn-outline">Use category</button>
+      <% end %>
+      <div class="flex flex-wrap gap-2">
+        <button :if={@proposal.status == :draft and @proposal.kind in [:journal_entry, :payment]} type="button"
+          phx-click={@event} phx-target={@target} phx-value-id={@proposal.id} phx-value-digest={@proposal.digest}
+          disabled={@disabled} phx-disable-with="Saving…" class="btn btn-sm btn-primary">
+          {if @proposal.kind == :payment, do: "Record payment", else: "Approve & post"}
+        </button>
+        <.link :if={@show_links and @proposal.kind == :journal_entry and @proposal.status == :draft}
+          navigate={if @proposal.result["task_id"], do: "/inbox?id=#{@proposal.result["task_id"]}", else: "/assistant/review/#{@proposal.id}"} class="btn btn-sm btn-ghost">Edit</.link>
+        <.link :if={@show_links && @proposal.result["task_id"]} navigate={"/inbox?id=#{@proposal.result["task_id"]}"}
+          class="btn btn-sm btn-ghost">Review in Inbox</.link>
+      </div>
+    </section>
+    """
+  end
+
+  defp label(:journal_entry), do: "Journal entry"
+  defp label(:invoice), do: "Invoice draft"
+  defp label(:payment), do: "Payment review"
+  defp label(:category), do: "Suggested category"
+  defp label(:invoice_extraction), do: "Invoice review updated"
+end

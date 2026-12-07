@@ -1,0 +1,46 @@
+name: Prepare compiled test workspace
+description: Compile once per revision and restore the exact build in downstream jobs
+inputs:
+  producer:
+    description: Warm and save the shared build
+    default: 'false'
+runs:
+  using: composite
+  steps:
+    - name: Generate test credentials for this job
+      shell: bash
+      run: |
+        credential_key="$(openssl rand -base64 32)"
+        echo "::add-mask::$credential_key"
+        echo "CREDENTIALS_KEY=$credential_key" >> "$GITHUB_ENV"
+    - uses: erlef/setup-beam@54075bcc5e249e4758d363f27d099f55d843f124 # v1.24.1
+      with:
+        elixir-version: ${{ env.ELIXIR_VERSION }}
+        otp-version: ${{ env.OTP_VERSION }}
+    - id: key
+      shell: bash
+      env:
+        LOCK_HASH: ${{ hashFiles('**/mix.lock', '**/mix.exs') }}
+      run: echo "prefix=ubuntu24-${RUNNER_ARCH}-test-v2-${OTP_VERSION}-${ELIXIR_VERSION}-${LOCK_HASH}-" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: restore
+      with:
+        path: |
+          deps
+          _build/test
+        key: ${{ steps.key.outputs.prefix }}${{ github.sha }}
+        restore-keys: ${{ inputs.producer == 'true' && steps.key.outputs.prefix || '' }}
+    # A cache can be evicted even between jobs. A miss always builds the checkout.
+    - if: steps.restore.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        mix deps.get
+        mix deps.compile --skip-local-deps
+        mix compile --warnings-as-errors
+    - if: inputs.producer == 'true' && steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          deps
+          _build/test
+        key: ${{ steps.key.outputs.prefix }}${{ github.sha }}

@@ -1,0 +1,16 @@
+{
+  "private": true,
+  "engines": {
+    "pnpm": ">=10.34.9 <11"
+  },
+  "scripts": {
+    "build": "pnpm --filter @backfill-io/api-client build",
+    "format:packages": "biome format --write packages/api-client",
+    "lint:packages": "biome lint packages/api-client",
+    "check:packages": "biome check packages/api-client",
+    "test": "pnpm -r test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.7"
+  }
+}

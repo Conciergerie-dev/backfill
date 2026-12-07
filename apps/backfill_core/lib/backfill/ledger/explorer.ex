@@ -1,0 +1,113 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule Backfill.Ledger.Explorer do
+  @moduledoc "Tenant-authorized reads for journal exploration, account registers and the trial balance."
+  import Ecto.Query
+
+  alias Backfill.Domains.Ledger
+  alias Backfill.Ledger.Queries.AccountBalance
+  alias Backfill.Ledger.Reports.TrialBalance
+  alias Backfill.Permissions
+  alias Backfill.Repo
+  alias Backfill.Resources.Finance.{JournalEntry, JournalEntryLine}
+
+  def entries(tenant_id, actor, filters, page_size) do
+    Permissions.authorize_tenant!(actor, tenant_id, "finance:read")
+
+    Repo.with_tenant(tenant_id, fn ->
+      base =
+        JournalEntry
+        |> where([e], e.tenant_id == ^tenant_id and e.status != :deleted)
+        |> apply_filters(filters)
+
+      sort_order = filters.sort_order
+      sort_by = filters.sort_by
+
+      entries =
+        base
+        |> order_by([e], [{^sort_order, ^sort_by}, {^sort_order, :inserted_at}])
+        |> limit(^page_size)
+        |> offset(^((filters.page - 1) * page_size))
+        |> Repo.all()
+        |> Ash.load!(:lines, tenant: tenant_id, actor: actor)
+
+      {entries, Repo.aggregate(base, :count)}
+    end)
+  end
+
+  def entry(tenant_id, actor, id, load) do
+    Permissions.authorize_tenant!(actor, tenant_id, "finance:read")
+
+    case Ledger.read_one_journal_entry(id, tenant: tenant_id, actor: actor, load: load) do
+      {:ok, entry} -> entry
+      {:error, _reason} -> nil
+    end
+  end
+
+  def trial_balance(tenant_id, actor, date, opts) do
+    Permissions.authorize_tenant!(actor, tenant_id, "finance:read")
+    TrialBalance.generate(tenant_id, date, opts)
+  end
+
+  def transactions(tenant_id, actor, account_id, start_date, end_date, opts) do
+    Permissions.authorize_tenant!(actor, tenant_id, "finance:read")
+    AccountBalance.transactions_by_id(tenant_id, account_id, start_date, end_date, opts)
+  end
+
+  def balance(tenant_id, actor, account_id, date) do
+    Permissions.authorize_tenant!(actor, tenant_id, "finance:read")
+    AccountBalance.balance_as_of_by_id(tenant_id, account_id, date)
+  end
+
+  defp apply_filters(query, filters) do
+    query
+    |> filter_by_date_from(filters.date_from)
+    |> filter_by_date_to(filters.date_to)
+    |> filter_by_account(filters.account_filter)
+    |> filter_by_status(filters.status_filter)
+    |> filter_by_import_job_id(filters[:import_job_id])
+  end
+
+  defp filter_by_date_from(query, nil), do: query
+  defp filter_by_date_from(query, ""), do: query
+
+  defp filter_by_date_from(query, date_str) do
+    case Date.from_iso8601(date_str) do
+      {:ok, date} -> where(query, [e], e.entry_date >= ^date)
+      _ -> query
+    end
+  end
+
+  defp filter_by_date_to(query, nil), do: query
+  defp filter_by_date_to(query, ""), do: query
+
+  defp filter_by_date_to(query, date_str) do
+    case Date.from_iso8601(date_str) do
+      {:ok, date} -> where(query, [e], e.entry_date <= ^date)
+      _ -> query
+    end
+  end
+
+  defp filter_by_account(query, ""), do: query
+  defp filter_by_account(query, nil), do: query
+
+  defp filter_by_account(query, account_id) do
+    subquery =
+      JournalEntryLine
+      |> where([l], l.account_id == ^account_id)
+      |> select([l], l.journal_entry_id)
+
+    where(query, [e], e.id in subquery(subquery))
+  end
+
+  defp filter_by_status(query, ""), do: query
+  defp filter_by_status(query, nil), do: query
+  defp filter_by_status(query, status), do: where(query, [e], e.status == ^status)
+
+  defp filter_by_import_job_id(query, nil), do: query
+  defp filter_by_import_job_id(query, ""), do: query
+
+  defp filter_by_import_job_id(query, id) do
+    where(query, [e], fragment("?->>'import_job_id' = ?", e.metadata, ^id))
+  end
+end

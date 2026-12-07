@@ -1,0 +1,75 @@
+# The directory Mix will write compiled artifacts to.
+/_build/
+
+# If you run "mix test --cover", coverage assets end up here.
+/cover/
+
+# The directory Mix downloads your dependencies sources to.
+/deps/
+
+# Where 3rd-party dependencies like ExDoc output generated docs.
+/doc/
+
+# Ignore .fetch files in case you like to edit your project deps locally.
+/.fetch
+
+# If the VM crashes, it generates a dump, let's ignore it too.
+erl_crash.dump
+
+# Also ignore archive artifacts (built via "mix archive.build").
+*.ez
+
+# Temporary files, for example, from tests.
+/tmp/
+
+# Ignore package tarball (built via "mix hex.build").
+backfill-*.tar
+
+# Ignore local asdf toolchains
+.asdf-data/
+
+# Ignore assets that are produced by build tools.
+/priv/static/assets/
+
+# Ignore local storage uploads (dev/test artifacts)
+/priv/static/uploads/
+**/priv/static/uploads/
+
+# Ignore digested assets cache.
+/priv/static/cache_manifest.json
+
+# Node.js / pnpm
+npm-debug.log
+/assets/node_modules/
+apps/*/assets/node_modules/
+/node_modules/
+packages/*/node_modules/
+packages/*/dist/
+apps/backfill_core/priv/connectors/*/node_modules/
+package-lock.json
+
+llm_*.md
+
+.specstory/
+
+.env
+.backfill/
+/ops/backups/
+__pycache__/
+
+# Local Chrome for Testing (ChromicPDF)
+.chrome/
+# Private local file storage
+/var/
+/apps/*/var/
+
+# Private agent state, package caches, and local configuration
+.codex/
+/.claude/
+.pnpm-store/
+.env.*
+!**/.env.example
+
+# Package notices are copied from the authoritative root files by prepack.
+/packages/api-client/LICENSE
+/packages/api-client/NOTICE

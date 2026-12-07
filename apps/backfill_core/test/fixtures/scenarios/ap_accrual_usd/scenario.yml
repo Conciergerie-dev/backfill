@@ -1,0 +1,52 @@
+schema_version: 1
+id: ap_accrual_usd
+description: Accrual-basis vendor bill baseline
+clock: 2026-06-30T12:00:00Z
+tags:
+  - accounting.ap
+  - currency.usd
+tenant:
+  name: Scenario AP Company
+  country: US
+  functional_currency: USD
+  currency_capability: single_currency
+  posting_mode: auto_post
+chart_of_accounts:
+  template: services
+steps:
+  - use: connection.create
+    as: primary_connection
+    input:
+      connector: test
+      connection_id: scenario-${run.id}
+      label: Scenario AP source
+      enabled: true
+      config: {}
+  - use: vendor_bill.issue
+    as: june_bill
+    input:
+      bill_id: bill-${run.id}
+      connection_id: ${primary_connection.id}
+      vendor_id: vendor-${run.id}
+      currency: USD
+      total_amount: "100.00"
+      bill_date: "2026-06-10"
+      status: approved
+      lines:
+        - amount: "80.00"
+          description: Contract services
+          quantity: "1"
+          unit_amount: "80.00"
+        - amount: "20.00"
+          description: Service fee
+          quantity: "1"
+          unit_amount: "20.00"
+  - use: jobs.drain
+    input:
+      queue: policy_dispatch
+assertions:
+  - ledger.balanced
+  - ledger.no_silent_posting_gaps
+  - subledger.ap_reconciles
+  - operations.no_unexpected_quarantine
+  - operations.no_failed_jobs

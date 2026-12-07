@@ -1,0 +1,145 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule BackfillWeb.Canonical.SalesOrderLiveLineGridTest do
+  use ExUnit.Case, async: true
+
+  import Phoenix.Component, only: [to_form: 1]
+
+  alias BackfillWeb.Canonical.SalesOrderLive
+
+  describe "sales order line grid" do
+    test "toggles line-grid columns separately from list-page columns" do
+      socket = socket(%{line_visible_columns: ~w(item_id description quantity rate amount)})
+
+      assert {:noreply, updated} =
+               SalesOrderLive.handle_event(
+                 "toggle_line_column",
+                 %{"key" => "tax_amount"},
+                 socket
+               )
+
+      assert "tax_amount" in updated.assigns.line_visible_columns
+
+      assert {:noreply, updated} =
+               SalesOrderLive.handle_event(
+                 "toggle_line_column",
+                 %{"key" => "tax_amount"},
+                 updated
+               )
+
+      refute "tax_amount" in updated.assigns.line_visible_columns
+    end
+
+    test "grid item selection applies item fields and marks calculation stale" do
+      socket =
+        socket(%{
+          items: [
+            %{
+              id: "item_1",
+              name: "Subscription",
+              description: "Annual subscription",
+              unit_price: Decimal.new("250.00")
+            }
+          ],
+          line_items: [%{"item_id" => nil, "description" => "", "quantity" => "1", "rate" => ""}],
+          last_calculated_draft_hash: "previous"
+        })
+
+      assert {:noreply, updated} =
+               SalesOrderLive.handle_event(
+                 "line_item_selected",
+                 %{"index" => "0", "item_id" => "item_1"},
+                 socket
+               )
+
+      assert updated.assigns.calculation_stale? == true
+      assert [line | _trailing] = updated.assigns.line_items
+      assert line["item_id"] == "item_1"
+      assert line["description"] == "Annual subscription"
+      assert line["rate"] == "250.00"
+    end
+
+    test "grid item clear marks calculation stale" do
+      socket =
+        socket(%{
+          line_items: [
+            %{
+              "item_id" => "item_1",
+              "description" => "Annual subscription",
+              "quantity" => "1",
+              "rate" => "250.00"
+            }
+          ],
+          last_calculated_draft_hash: "previous"
+        })
+
+      assert {:noreply, updated} =
+               SalesOrderLive.handle_event(
+                 "line_item_selected",
+                 %{"index" => "0", "item_id" => ""},
+                 socket
+               )
+
+      assert updated.assigns.calculation_stale? == true
+      assert [line] = updated.assigns.line_items
+      assert is_nil(line["item_id"])
+    end
+
+    test "validate normalizes grid line tax fields" do
+      assert {:noreply, updated} =
+               SalesOrderLive.handle_event("validate", sales_order_params(), socket())
+
+      [line, trailing] = updated.assigns.line_items
+
+      assert line["amount"] == "100.00"
+      assert Decimal.equal?(Decimal.new(line["taxable_amount"]), Decimal.new("100.00"))
+      assert Decimal.equal?(Decimal.new(line["tax_amount"]), Decimal.new("8.25"))
+      assert line["tax_status"] == "taxable"
+      assert [%{"tax_detail_ref" => "state"}] = line["tax_details"]
+      assert trailing["description"] == ""
+    end
+  end
+
+  defp sales_order_params do
+    %{
+      "sales_order" => %{"currency" => "USD", "issued_at" => "2026-04-24"},
+      "_target" => ["lines", "0", "tax_rate"],
+      "lines" => %{
+        "0" => %{
+          "item_id" => "item_1",
+          "description" => "Annual subscription",
+          "quantity" => "2",
+          "rate" => "50.00",
+          "tax_rate" => "0.0825",
+          "tax_status" => "taxable",
+          "tax_details" => %{
+            "0" => %{
+              "tax_detail_ref" => "state",
+              "tax_amount" => "8.25",
+              "amount_includes_tax" => "false"
+            }
+          }
+        }
+      }
+    }
+  end
+
+  defp socket(assigns \\ %{}) do
+    %Phoenix.LiveView.Socket{
+      assigns:
+        Map.merge(
+          %{
+            __changed__: %{},
+            line_items: [],
+            items: [],
+            form: to_form(%{}),
+            line_visible_columns: ~w(item_id description quantity rate amount),
+            line_column_picker_open: false,
+            last_calculated_draft_hash: nil,
+            calculation_stale?: false
+          },
+          assigns
+        )
+    }
+  end
+end

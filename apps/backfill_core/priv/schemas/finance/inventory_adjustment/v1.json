@@ -1,0 +1,132 @@
+{
+  "$id": "urn:backfill:schema:inventory_adjustment:v1",
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "adjustment_account_id": {
+      "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+      "type": "string"
+    },
+    "adjustment_date": {
+      "description": "Adjustment Date",
+      "format": "date",
+      "type": "string"
+    },
+    "adjustment_id": {
+      "description": "Identifier for the related adjustment record.",
+      "type": "string"
+    },
+    "connection_id": {
+      "description": "Backfill tenant connection ID that scopes records to a specific external account, store, realm, or integration instance. It may participate in source identity without being required on every create payload.",
+      "type": "string"
+    },
+    "currency": {
+      "description": "Currency",
+      "type": "string"
+    },
+    "document_number": {
+      "description": "Document Number",
+      "type": "string"
+    },
+    "lines": {
+      "description": "Lines",
+      "items": {
+        "properties": {
+          "account_id": {
+            "description": "Backfill account identifier for a related account record. Use account_id for lookups; account_code is display-only when referring to general ledger accounts and may be absent.",
+            "type": "string"
+          },
+          "amount": {
+            "description": "Amount",
+            "type": "string"
+          },
+          "class_id": {
+            "description": "Identifier for the related class record.",
+            "type": "string"
+          },
+          "description": {
+            "description": "Description",
+            "type": "string"
+          },
+          "dimensions": {
+            "description": "Dimensions",
+            "type": "object"
+          },
+          "line_number": {
+            "description": "One-based display order of the line within the document. Use for ordering and presentation, not stable identity.",
+            "type": "integer"
+          },
+          "line_ref": {
+            "description": "Provider-native line reference. Use it to match the same source line across document versions and related documents.",
+            "type": "string"
+          },
+          "location_id": {
+            "description": "Identifier for the related location record.",
+            "type": "string"
+          },
+          "metadata": {
+            "description": "Metadata",
+            "type": "object"
+          },
+          "product_id": {
+            "description": "Identifier for the related product record.",
+            "type": "string"
+          },
+          "quantity_adjusted": {
+            "description": "Quantity Adjusted",
+            "type": "string"
+          },
+          "quantity_after": {
+            "description": "Quantity After",
+            "type": "string"
+          },
+          "quantity_before": {
+            "description": "Quantity Before",
+            "type": "string"
+          },
+          "sku": {
+            "description": "SKU",
+            "type": "string"
+          },
+          "unit_cost": {
+            "description": "Unit Cost",
+            "type": "string"
+          }
+        },
+        "required": [],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "metadata": {
+      "description": "Metadata",
+      "type": "object"
+    },
+    "source_id": {
+      "description": "Stable external record ID from the source system. Backfill uses this with source_system and, when present, connection_id for idempotent imports and upserts.",
+      "type": "string"
+    },
+    "source_system": {
+      "description": "Connector or provider that supplied the record, such as stripe, shopify, qbo, csv_upload, or manual.",
+      "type": "string"
+    },
+    "status": {
+      "description": "Status",
+      "type": "string"
+    },
+    "subsidiary_id": {
+      "description": "Business entity or subsidiary identifier for multi-entity accounting. Leave blank when the tenant does not use subsidiaries.",
+      "type": "string"
+    },
+    "total_amount": {
+      "description": "Total Amount",
+      "type": "string"
+    }
+  },
+  "required": [
+    "source_id",
+    "connection_id",
+    "source_system"
+  ],
+  "title": "Inventory Adjustment",
+  "type": "object"
+}

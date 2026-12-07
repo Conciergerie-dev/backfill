@@ -1,0 +1,1414 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule BackfillWeb.BankAccountsLiveTest do
+  use BackfillWeb.ConnCase, async: true
+
+  import Phoenix.LiveViewTest
+
+  alias Backfill.Domains.Banking
+  alias Backfill.Domains.Finance
+  alias Backfill.Domains.Ledger
+  alias Backfill.Inbound.Finance.{ExpenseWorkflow, InvoiceWorkflow, VendorBillWorkflow}
+  alias Backfill.Matching.BillMatcher
+  alias Backfill.Platform.ConnectionDefaults
+  alias Backfill.Provenance.BankTransactionMutationAttempt
+  alias Backfill.Repo
+  alias Backfill.Resources.{CanonicalMutation, DocumentEdge}
+  alias Backfill.Resources.Finance.{BankTransaction, Expense, Invoice, VendorBill}
+  alias Backfill.Test.TenantRecords
+
+  setup [:register_and_log_in_user]
+
+  # Helper to navigate to banking page
+  defp live_banking(conn, path \\ ~p"/banking") do
+    live(conn, path)
+  end
+
+  # Helper to navigate to specific account page
+  defp live_account(conn, bank_account) do
+    live(conn, ~p"/banking/#{bank_account.id}")
+  end
+
+  # Helper to create bank account for tests
+  defp create_bank_account(%{tenant: tenant, gl_account: gl_account}) do
+    {:ok, bank_account} =
+      Ash.create(
+        Backfill.Resources.Finance.BankAccount,
+        %{
+          tenant_id: tenant.id,
+          source_system: "test",
+          source_id: "ba-test-#{System.unique_integer([:positive])}",
+          institution_name: "Test Bank",
+          name: "Test Checking",
+          account_type: "checking",
+          currency: "USD",
+          mask: "1234",
+          current_balance: Decimal.new("5000.00"),
+          status: :active,
+          gl_account_id: gl_account.id
+        },
+        tenant: tenant.id
+      )
+
+    {:ok, bank_account: bank_account}
+  end
+
+  # Helper to create GL account for bank account linkage
+  defp create_gl_account(%{tenant: tenant}) do
+    _api_connection_id = ConnectionDefaults.ensure_api_connection_id!(tenant)
+
+    {:ok, gl_account} =
+      Ledger.create_canonical_account(
+        %{
+          tenant_id: tenant.id,
+          source_system: "manual",
+          source_id: "gl-cash-#{System.unique_integer([:positive])}",
+          name: "Cash - Checking",
+          code: nil,
+          type: "asset",
+          sub_type: "bank",
+          slot: "bank"
+        },
+        tenant: tenant.id
+      )
+
+    {:ok, expense_gl_account} =
+      Ledger.create_canonical_account(
+        %{
+          tenant_id: tenant.id,
+          source_system: "manual",
+          source_id: "gl-expense-#{System.unique_integer([:positive])}",
+          name: "Uncoded Operating Expense",
+          code: nil,
+          type: "expense",
+          sub_type: "expense",
+          slot: "expense"
+        },
+        tenant: tenant.id
+      )
+
+    {:ok, revenue_gl_account} =
+      Ledger.create_canonical_account(
+        %{
+          tenant_id: tenant.id,
+          source_system: "manual",
+          source_id: "gl-revenue-#{System.unique_integer([:positive])}",
+          name: "Uncoded Operating Revenue",
+          code: nil,
+          type: "income",
+          sub_type: "revenue",
+          slot: "revenue"
+        },
+        tenant: tenant.id
+      )
+
+    {:ok, _payable_gl_account} =
+      Ledger.create_canonical_account(
+        %{
+          tenant_id: tenant.id,
+          source_system: "manual",
+          source_id: "gl-payable-#{System.unique_integer([:positive])}",
+          name: "Accounts Payable",
+          code: nil,
+          type: "liability",
+          sub_type: "accounts_payable",
+          slot: "ap"
+        },
+        tenant: tenant.id
+      )
+
+    {:ok,
+     gl_account: gl_account,
+     expense_gl_account: expense_gl_account,
+     revenue_gl_account: revenue_gl_account}
+  end
+
+  # Helper to create bank transaction
+  defp create_bank_transaction(%{tenant: tenant, bank_account: bank_account} = context) do
+    attrs =
+      Map.merge(
+        %{
+          tenant_id: tenant.id,
+          bank_account_id: bank_account.id,
+          source_system: "test",
+          source_id: "txn-#{System.unique_integer([:positive])}",
+          posted_at: DateTime.utc_now(),
+          amount: Decimal.new("-50.00"),
+          currency: bank_account.currency,
+          merchant_name: "Test Merchant",
+          description: "Test transaction",
+          transaction_type: "other"
+        },
+        Map.get(context, :bank_transaction_attrs, %{})
+      )
+
+    {:ok, transaction} =
+      Banking.create_bank_transaction(attrs, tenant: tenant.id)
+
+    categorization =
+      Map.get(context, :transaction_categorization, %{
+        transaction_type: "expense",
+        expense_account_id: context.expense_gl_account.id
+      })
+
+    transaction =
+      case categorization do
+        nil ->
+          transaction
+
+        categorization ->
+          {:ok, categorized} =
+            Banking.categorize_bank_transaction(transaction, categorization,
+              tenant: tenant.id,
+              authorize?: false
+            )
+
+          categorized
+      end
+
+    {:ok, transaction: transaction}
+  end
+
+  defp attempt!(tenant_id, transaction_id, action) do
+    Repo.with_tenant(tenant_id, fn ->
+      Repo.get_by!(BankTransactionMutationAttempt,
+        tenant_id: tenant_id,
+        bank_transaction_id: transaction_id,
+        action: action
+      )
+    end)
+  end
+
+  defp create_vendor!(tenant, source_id, name) do
+    Ash.create!(
+      Backfill.Resources.Finance.Vendor,
+      %{
+        tenant_id: tenant.id,
+        source_system: "test",
+        source_id: source_id,
+        name: name
+      },
+      tenant: tenant.id
+    )
+  end
+
+  defp create_vendor_bill!(tenant, actor, vendor_id, expense_account_id, amount) do
+    source_id = "bill-#{Ecto.UUID.generate()}"
+    line_key = Ecto.UUID.generate()
+    amount = amount |> Decimal.normalize() |> Decimal.to_string(:normal)
+
+    assert {:ok, result} =
+             VendorBillWorkflow.process(
+               tenant,
+               %{
+                 "bill_id" => source_id,
+                 "source_id" => source_id,
+                 "source_system" => "api",
+                 "document_number" => "BILL-EXPLICIT",
+                 "vendor_id" => vendor_id,
+                 "status" => "draft",
+                 "approval_status" => "draft",
+                 "payment_status" => "unpaid",
+                 "currency" => "USD",
+                 "total_amount" => amount,
+                 "amount_paid" => "0",
+                 "amount_remaining" => amount,
+                 "document_date" => Date.to_iso8601(Date.utc_today()),
+                 "effective_date" => Date.to_iso8601(Date.utc_today()),
+                 "bill_date" => Date.to_iso8601(Date.utc_today()),
+                 "due_date" => Date.to_iso8601(Date.utc_today()),
+                 "lines" => [
+                   %{
+                     "line_key" => line_key,
+                     "line_ref" => line_key,
+                     "line_type" => "product",
+                     "description" => "Explicit payable match",
+                     "amount" => amount,
+                     "quantity" => "1",
+                     "unit_amount" => amount,
+                     "account_id" => expense_account_id,
+                     "tax_amount" => "0",
+                     "taxable_amount" => amount,
+                     "tax_rate" => "0",
+                     "discount_amount" => "0",
+                     "dimensions" => %{},
+                     "metadata" => %{}
+                   }
+                 ],
+                 "metadata" => %{}
+               },
+               actor: actor,
+               actor_provenance: [
+                 surface: :ui,
+                 action: :create,
+                 idempotency_key: "bank-bill-fixture-#{Ecto.UUID.generate()}",
+                 correlation_id: "bank-bill-fixture-correlation-#{Ecto.UUID.generate()}",
+                 executor_id: "BackfillWeb.BankAccountsLiveTest/create_vendor_bill"
+               ],
+               quarantine?: false
+             )
+
+    bill = TenantRecords.get!(tenant.id, VendorBill, result.document_id)
+    post_key = Ecto.UUID.generate()
+
+    assert {:ok, approved} =
+             VendorBillWorkflow.process(
+               tenant,
+               bill,
+               actor: actor,
+               actor_provenance: [
+                 surface: :ui,
+                 action: :post,
+                 target_document_id: bill.id,
+                 idempotency_key: post_key,
+                 correlation_id: post_key,
+                 executor_id: "BackfillWeb.BankAccountsLiveTest/post_vendor_bill"
+               ],
+               quarantine?: false
+             )
+
+    approved
+  end
+
+  defp create_invoice!(tenant, actor, revenue_account_id, amount) do
+    {:ok, customer} =
+      Finance.create_canonical_customer(
+        %{
+          tenant_id: tenant.id,
+          canonical: %{
+            "source_system" => "test",
+            "source_id" => "customer-#{Ecto.UUID.generate()}",
+            "name" => "Explicit Invoice Customer",
+            "currency" => "USD"
+          }
+        },
+        tenant: tenant.id,
+        authorize?: false
+      )
+
+    source_id = "invoice-#{Ecto.UUID.generate()}"
+    line_key = Ecto.UUID.generate()
+    amount = amount |> Decimal.normalize() |> Decimal.to_string(:normal)
+
+    assert {:ok, result} =
+             InvoiceWorkflow.process(
+               tenant,
+               %{
+                 "invoice_id" => source_id,
+                 "source_id" => source_id,
+                 "source_system" => "ui",
+                 "document_number" => "INV-EXPLICIT",
+                 "customer_id" => customer.id,
+                 "status" => "approved",
+                 "approval_status" => "approved",
+                 "payment_status" => "unpaid",
+                 "currency" => "USD",
+                 "total_amount" => amount,
+                 "balance_due" => amount,
+                 "amount_paid" => "0",
+                 "document_date" => Date.to_iso8601(Date.utc_today()),
+                 "effective_date" => Date.to_iso8601(Date.utc_today()),
+                 "issued_at" => DateTime.to_iso8601(DateTime.utc_now()),
+                 "lines" => [
+                   %{
+                     "line_key" => line_key,
+                     "line_ref" => line_key,
+                     "account_id" => revenue_account_id,
+                     "amount" => amount,
+                     "description" => "Explicit invoice application"
+                   }
+                 ]
+               },
+               actor: actor,
+               actor_provenance: [
+                 surface: :ui,
+                 action: :create,
+                 idempotency_key: "bank-invoice-fixture-#{Ecto.UUID.generate()}",
+                 correlation_id: "bank-invoice-fixture-correlation-#{Ecto.UUID.generate()}",
+                 executor_id: "BackfillWeb.BankAccountsLiveTest/create_invoice"
+               ],
+               quarantine?: false
+             )
+
+    TenantRecords.get!(tenant.id, Invoice, result.document_id)
+  end
+
+  defp create_expense!(tenant, actor, expense_account_id, payment_account_id, amount) do
+    source_id = "expense-#{Ecto.UUID.generate()}"
+
+    assert {:ok, result} =
+             ExpenseWorkflow.process(
+               tenant,
+               %{
+                 "expense_id" => source_id,
+                 "source_id" => source_id,
+                 "source_system" => "api",
+                 "amount" => Decimal.to_string(amount),
+                 "currency" => "USD",
+                 "expense_date" => Date.to_iso8601(Date.utc_today()),
+                 "description" => "Explicit existing expense match",
+                 "approval_status" => "approved",
+                 "expense_account_id" => expense_account_id,
+                 "payment_account_id" => payment_account_id,
+                 "metadata" => %{}
+               },
+               actor: actor,
+               actor_provenance: [
+                 surface: :ui,
+                 action: :create,
+                 idempotency_key: "bank-expense-fixture-#{Ecto.UUID.generate()}",
+                 correlation_id: "bank-expense-fixture-correlation-#{Ecto.UUID.generate()}",
+                 executor_id: "BackfillWeb.BankAccountsLiveTest/create_expense"
+               ],
+               quarantine?: false
+             )
+
+    TenantRecords.get!(tenant.id, Expense, result.document_id)
+  end
+
+  describe "mount" do
+    test "renders banking accounts page", %{conn: conn} do
+      {:ok, _view, html} = live_banking(conn)
+
+      assert html =~ "Bank Accounts" or html =~ "banking"
+    end
+
+    test "shows empty state when no bank accounts", %{conn: conn} do
+      {:ok, _view, html} = live_banking(conn)
+
+      # Should show page even without accounts
+      assert html =~ "Bank" or html =~ "Connect" or html =~ "Link"
+    end
+
+    test "mounts a single Stripe FC launcher on the empty accounts page", %{conn: conn} do
+      {:ok, _view, html} = live_banking(conn)
+
+      assert html =~ ~s(id="stripe-fc-link-launcher")
+      assert length(Regex.scan(~r/phx-hook="StripeFcLink"/, html)) == 1
+    end
+  end
+
+  describe "with bank account" do
+    setup [:create_gl_account, :create_bank_account]
+
+    test "shows bank account on accounts page", %{conn: conn, bank_account: bank_account} do
+      {:ok, _view, html} = live_banking(conn)
+
+      assert html =~ bank_account.name or html =~ bank_account.institution_name
+    end
+
+    test "shows accounts management page at /banking", %{conn: conn, bank_account: bank_account} do
+      {:ok, _view, html} = live_banking(conn)
+
+      # Accounts page shows account cards
+      assert html =~ bank_account.name
+      assert html =~ "Bank Accounts"
+    end
+
+    test "mounts a single Stripe FC launcher with existing accounts", %{conn: conn} do
+      {:ok, _view, html} = live_banking(conn)
+
+      assert html =~ ~s(id="stripe-fc-link-launcher")
+      assert length(Regex.scan(~r/phx-hook="StripeFcLink"/, html)) == 1
+    end
+
+    test "navigates to specific bank account by ID", %{conn: conn, bank_account: bank_account} do
+      {:ok, _view, html} = live(conn, ~p"/banking/#{bank_account.id}")
+
+      # Account name is shown as the page title
+      assert html =~ bank_account.name
+    end
+
+    test "shows account balance on accounts page", %{conn: conn, bank_account: _bank_account} do
+      {:ok, _view, html} = live_banking(conn)
+
+      # Balance shown on accounts management page
+      assert html =~ "5,000" or html =~ "5000"
+    end
+
+    test "shows filter controls on account page", %{conn: conn, bank_account: bank_account} do
+      {:ok, _view, html} = live_account(conn, bank_account)
+
+      assert html =~ "pending" or html =~ "posted" or html =~ "excluded"
+    end
+
+    test "sync failures show the error even when it could not be persisted", %{
+      conn: conn,
+      bank_account: bank_account
+    } do
+      {:ok, view, _html} = live_account(conn, bank_account)
+      view |> element("button[phx-click=sync_transactions]") |> render_click()
+
+      error = "Transaction import incomplete: 1 failed, 1 imported, 0 skipped."
+
+      send(view.pid, {:bank_account_sync_failed, bank_account.id, error})
+
+      assert has_element?(view, "#flash-error", error)
+      refute has_element?(view, "#flash-info", "Transaction sync complete")
+      refute has_element?(view, "button[phx-click=sync_transactions][disabled]")
+
+      # The worker can recover automatically after the failed attempt.
+      send(view.pid, {:bank_account_updated, bank_account.id})
+
+      assert has_element?(view, "#flash-info", "Transaction sync complete")
+      refute has_element?(view, "#flash-error")
+    end
+
+    test "successful sync reports completion", %{
+      conn: conn,
+      bank_account: bank_account
+    } do
+      {:ok, view, _html} = live_account(conn, bank_account)
+      view |> element("button[phx-click=sync_transactions]") |> render_click()
+      send(view.pid, {:bank_account_updated, bank_account.id})
+
+      assert has_element?(view, "#flash-info", "Transaction sync complete")
+      refute has_element?(view, "button[phx-click=sync_transactions][disabled]")
+    end
+  end
+
+  describe "bank account selection" do
+    setup [:create_gl_account, :create_bank_account]
+
+    test "selects bank account via event navigates to account page", %{
+      conn: conn,
+      bank_account: bank_account
+    } do
+      {:ok, view, _html} = live_banking(conn)
+
+      # Selecting a bank account triggers a navigation
+      result = view |> render_hook("select_bank_account", %{"id" => bank_account.id})
+
+      # Should trigger a live_redirect to the account page
+      assert {:error, {:live_redirect, %{to: path}}} = result
+      assert path =~ bank_account.id
+    end
+  end
+
+  describe "transaction filtering" do
+    setup [:create_gl_account, :create_bank_account]
+
+    test "filters by status", %{conn: conn, bank_account: bank_account} do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      html = view |> render_hook("set_status_filter", %{"status" => "posted"})
+
+      # Filter should be applied
+      assert html =~ "posted" or html =~ "Posted"
+    end
+
+    test "filters by date range", %{conn: conn, bank_account: bank_account} do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      today = Date.utc_today()
+
+      html =
+        view
+        |> render_hook("filter_transactions", %{
+          "date_from" => Date.to_iso8601(Date.add(today, -7)),
+          "date_to" => Date.to_iso8601(today),
+          "status" => "pending"
+        })
+
+      assert html =~ "pending" or html =~ "Pending"
+    end
+
+    test "searches transactions", %{conn: conn, bank_account: bank_account} do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      html = view |> render_hook("search_transactions", %{"search" => "coffee"})
+
+      # Search should be applied (may show no results)
+      assert html =~ "Bank" or html =~ "transaction"
+    end
+
+    test "clears filters", %{conn: conn, bank_account: bank_account} do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      # Set a filter first
+      view |> render_hook("set_status_filter", %{"status" => "posted"})
+
+      # Clear filters
+      html = view |> render_hook("clear_filters", %{})
+
+      # Should reset to pending (default)
+      assert html =~ "pending" or html =~ "Pending"
+    end
+
+    test "sorts by date and toggles direction", %{conn: conn, bank_account: bank_account} do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      # First click - should sort desc (default starts desc, so first click toggles to asc)
+      html = view |> render_hook("sort_change", %{"field" => "date"})
+      assert html =~ "Bank" or html =~ bank_account.name
+
+      # Second click on same field - should toggle direction
+      html = view |> render_hook("sort_change", %{"field" => "date"})
+      assert html =~ "Bank" or html =~ bank_account.name
+    end
+
+    test "sorts by different field resets to desc", %{conn: conn, bank_account: bank_account} do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      # Sort by amount (different field)
+      html = view |> render_hook("sort_change", %{"field" => "amount"})
+
+      # Should update without error
+      assert html =~ "Bank" or html =~ bank_account.name
+    end
+  end
+
+  describe "with transactions" do
+    setup [:create_gl_account, :create_bank_account, :create_bank_transaction]
+
+    test "quick post and single unpost persist authenticated exact attempts", %{
+      conn: conn,
+      bank_account: bank_account,
+      transaction: transaction,
+      tenant: tenant,
+      user: user
+    } do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      assert view |> render_hook("quick_post", %{"id" => transaction.id}) =~
+               "Transaction posted"
+
+      posted = Ash.get!(BankTransaction, transaction.id, tenant: tenant.id, authorize?: false)
+      assert posted.status == :posted
+
+      post_attempt = attempt!(tenant.id, transaction.id, :post)
+      assert post_attempt.group_kind == :ui
+      assert get_in(post_attempt.authority, ["state", "group", "actor_id"]) == user.id
+
+      assert get_in(post_attempt.authority, ["state", "group", "executor_id"]) ==
+               "BackfillWeb.BankAccountsLive.Transactions/quick_post"
+
+      view |> render_hook("set_status_filter", %{"status" => "posted"})
+      assigns = :sys.get_state(view.pid).socket.assigns
+      displayed = Enum.find(assigns.transactions, &(&1.id == transaction.id))
+
+      assert displayed.linked_document == %{
+               id: post_attempt.target_document_id,
+               type: "expense"
+             }
+
+      assert view |> render_hook("unpost_transaction", %{"id" => transaction.id}) =~
+               "Transaction unposted"
+
+      unposted = Ash.get!(BankTransaction, transaction.id, tenant: tenant.id, authorize?: false)
+      assert unposted.status == :pending
+      assert is_nil(unposted.canonical_document_version_id)
+
+      unpost_attempt = attempt!(tenant.id, transaction.id, :unpost)
+      assert unpost_attempt.reverses_attempt_id == post_attempt.id
+      assert unpost_attempt.document_edge_id == post_attempt.document_edge_id
+
+      assert get_in(unpost_attempt.authority, ["state", "group", "executor_id"]) ==
+               "BackfillWeb.BankAccountsLive.Transactions/unpost"
+    end
+
+    test "single Save and Post uses the selected account UUID and authenticated UI host", %{
+      conn: conn,
+      bank_account: bank_account,
+      expense_gl_account: expense_gl_account,
+      transaction: transaction,
+      tenant: tenant,
+      user: user
+    } do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      view |> render_hook("open_categorize", %{"id" => transaction.id})
+
+      view
+      |> render_hook("update_categorize_form", %{
+        "transaction_type" => "expense",
+        "expense_account_id" => expense_gl_account.id
+      })
+
+      assert view |> render_hook("post_transaction", %{"id" => transaction.id}) =~
+               "Transaction posted"
+
+      attempt = attempt!(tenant.id, transaction.id, :post)
+      assert get_in(attempt.authority, ["state", "group", "actor_id"]) == user.id
+
+      assert get_in(attempt.authority, ["state", "group", "executor_id"]) ==
+               "BackfillWeb.BankAccountsLive.Categorization/post_standard_transaction"
+
+      assert attempt.authority["state"]["account_reads"]
+             |> Enum.map(& &1["account_id"])
+             |> Enum.member?(expense_gl_account.id)
+
+      refute inspect(attempt.authority) =~ "account_code"
+    end
+
+    test "equipment without an account code can be selected and posted as an expense", %{
+      conn: conn,
+      tenant: tenant,
+      bank_account: bank_account,
+      gl_account: gl_account,
+      expense_gl_account: expense_gl_account,
+      transaction: transaction
+    } do
+      equipment =
+        Ledger.create_canonical_account!(
+          %{
+            tenant_id: tenant.id,
+            source_system: "manual",
+            source_id: "equipment-#{System.unique_integer([:positive])}",
+            name: "Computers and tablets",
+            code: nil,
+            type: "asset",
+            sub_type: "fixed"
+          },
+          tenant: tenant.id,
+          actor: conn.assigns.actor
+        )
+
+      excluded_accounts =
+        for attrs <- [%{sub_type: "bank"}, %{sub_type: "fixed", active: false}] do
+          Ledger.create_canonical_account!(
+            Map.merge(
+              %{
+                tenant_id: tenant.id,
+                source_system: "manual",
+                source_id: "excluded-#{System.unique_integer([:positive])}",
+                name: "Excluded asset",
+                type: "asset"
+              },
+              attrs
+            ),
+            tenant: tenant.id,
+            actor: conn.assigns.actor
+          )
+        end
+
+      {:ok, view, _html} =
+        live(conn, ~p"/banking/#{bank_account.id}/transactions/#{transaction.id}")
+
+      view |> element("#detail-account-select-input") |> render_focus()
+
+      assert has_element?(
+               view,
+               "#detail-account-select-dropdown [phx-value-id='#{equipment.id}']"
+             )
+
+      assert has_element?(
+               view,
+               "#detail-account-select-dropdown [phx-value-id='#{expense_gl_account.id}']"
+             )
+
+      refute has_element?(
+               view,
+               "#detail-account-select-dropdown [phx-value-id='#{gl_account.id}']"
+             )
+
+      for account <- excluded_accounts do
+        refute has_element?(
+                 view,
+                 "#detail-account-select-dropdown [phx-value-id='#{account.id}']"
+               )
+      end
+
+      view
+      |> element("#detail-account-select-dropdown [phx-value-id='#{equipment.id}']")
+      |> render_click()
+
+      assert has_element?(
+               view,
+               "#detail-account-select input[type=hidden][value='#{equipment.id}']"
+             )
+
+      assert render_hook(view, "post_transaction", %{"id" => transaction.id}) =~
+               "Transaction posted"
+
+      attempt = attempt!(tenant.id, transaction.id, :post)
+
+      expense =
+        Finance.get_expense!(attempt.target_document_id,
+          tenant: tenant.id,
+          actor: conn.assigns.actor
+        )
+
+      assert expense.expense_account_id == equipment.id
+      assert expense.payment_account_id == gl_account.id
+    end
+
+    test "invoice suggestions remain advisory until the user selects an exact invoice UUID",
+         %{
+           conn: conn,
+           bank_account: bank_account,
+           revenue_gl_account: revenue_gl_account,
+           tenant: tenant,
+           user: user
+         } = context do
+      amount = Decimal.new("100.00")
+      invoice = create_invoice!(tenant, conn.assigns.actor, revenue_gl_account.id, amount)
+
+      {:ok, transaction: transaction} =
+        context
+        |> Map.put(:transaction_categorization, nil)
+        |> Map.put(:bank_transaction_attrs, %{
+          amount: amount,
+          description: "Explicit Invoice Customer payment"
+        })
+        |> create_bank_transaction()
+
+      {:ok, view, _html} = live_account(conn, bank_account)
+      view |> render_hook("open_categorize", %{"id" => transaction.id})
+      view |> render_hook("update_categorize_form", %{"transaction_type" => "invoice_payment"})
+
+      before_selection = :sys.get_state(view.pid).socket.assigns
+      assert Enum.any?(before_selection.matching_invoices, &(&1.invoice.id == invoice.id))
+      assert MapSet.size(before_selection.selected_invoices) == 0
+      assert before_selection.invoice_allocations == %{}
+
+      assert view |> render_hook("post_transaction", %{"id" => transaction.id}) =~
+               "Please select at least one invoice"
+
+      refute Repo.with_tenant(tenant.id, fn ->
+               Repo.get_by(BankTransactionMutationAttempt,
+                 tenant_id: tenant.id,
+                 bank_transaction_id: transaction.id
+               )
+             end)
+
+      assert Ash.get!(BankTransaction, transaction.id,
+               tenant: tenant.id,
+               authorize?: false
+             ).status == :pending
+
+      view |> render_hook("toggle_invoice", %{"source-id" => invoice.id})
+
+      assert view |> render_hook("post_transaction", %{"id" => transaction.id}) =~
+               "Payment recorded and invoices updated"
+
+      attempt = attempt!(tenant.id, transaction.id, :post)
+      assert attempt.target_document_type == "finance.payment"
+      assert get_in(attempt.authority, ["state", "group", "actor_id"]) == user.id
+
+      assert get_in(attempt.authority, ["state", "item", "selection"]) == %{
+               "allocations" => [%{"amount" => "100", "identity" => invoice.id}],
+               "kind" => "invoice_application"
+             }
+
+      assert Enum.any?(attempt.authority["state"]["resource_heads"], fn head ->
+               head["document_id"] == invoice.id and is_binary(head["content_hash"])
+             end)
+    end
+
+    test "closing categorization cannot carry an invoice selection to another transaction",
+         %{
+           conn: conn,
+           bank_account: bank_account,
+           revenue_gl_account: revenue_gl_account,
+           tenant: tenant
+         } = context do
+      amount = Decimal.new("80.00")
+      invoice = create_invoice!(tenant, conn.assigns.actor, revenue_gl_account.id, amount)
+
+      {:ok, transaction: first} =
+        context
+        |> Map.put(:transaction_categorization, nil)
+        |> Map.put(:bank_transaction_attrs, %{
+          amount: amount,
+          description: "First explicit invoice selection"
+        })
+        |> create_bank_transaction()
+
+      {:ok, transaction: second} =
+        context
+        |> Map.put(:transaction_categorization, nil)
+        |> Map.put(:bank_transaction_attrs, %{
+          amount: amount,
+          description: "Second explicit invoice selection"
+        })
+        |> create_bank_transaction()
+
+      {:ok, view, _html} = live_account(conn, bank_account)
+      view |> render_hook("open_categorize", %{"id" => first.id})
+      view |> render_hook("update_categorize_form", %{"transaction_type" => "invoice_payment"})
+      view |> render_hook("toggle_invoice", %{"source-id" => invoice.id})
+
+      selected = :sys.get_state(view.pid).socket.assigns
+      assert selected.selected_invoices == MapSet.new([invoice.id])
+      assert Map.has_key?(selected.invoice_allocations, invoice.id)
+
+      view |> render_hook("close_categorize", %{})
+      view |> render_hook("open_categorize", %{"id" => second.id})
+      view |> render_hook("update_categorize_form", %{"transaction_type" => "invoice_payment"})
+
+      reopened = :sys.get_state(view.pid).socket.assigns
+      assert MapSet.size(reopened.selected_invoices) == 0
+      assert reopened.invoice_allocations == %{}
+
+      assert view |> render_hook("post_transaction", %{"id" => second.id}) =~
+               "Please select at least one invoice"
+
+      assert Ash.get!(BankTransaction, first.id, tenant: tenant.id, authorize?: false).status ==
+               :pending
+
+      assert Ash.get!(BankTransaction, second.id, tenant: tenant.id, authorize?: false).status ==
+               :pending
+    end
+
+    test "bill suggestions remain advisory until the user selects an exact payable identity", %{
+      conn: conn,
+      bank_account: bank_account,
+      expense_gl_account: expense_gl_account,
+      transaction: transaction,
+      tenant: tenant,
+      user: user
+    } do
+      vendor = create_vendor!(tenant, "explicit-vendor", "Test Merchant")
+
+      bill =
+        create_vendor_bill!(
+          tenant,
+          conn.assigns.actor,
+          vendor.id,
+          expense_gl_account.id,
+          Decimal.abs(transaction.amount)
+        )
+
+      assert bill.approval_status == :approved
+      assert bill.payment_status == :unpaid
+      assert Decimal.equal?(bill.amount_remaining, Decimal.abs(transaction.amount))
+      assert bill.bill_date == Date.utc_today()
+
+      assert {:ok, direct_matches} =
+               BillMatcher.suggest_matches(transaction, tenant, date_window_days: 90, limit: 20)
+
+      assert Enum.any?(direct_matches, &(&1.document.id == bill.id))
+
+      {:ok, view, _html} = live_account(conn, bank_account)
+      view |> render_hook("open_categorize", %{"id" => transaction.id})
+      view |> render_hook("update_categorize_form", %{"transaction_type" => "bill_payment"})
+
+      before_selection = :sys.get_state(view.pid).socket.assigns
+      match = Enum.find(before_selection.matching_bills, &(&1.document.id == bill.id))
+      assert match.document_type == :vendor_bill
+      assert MapSet.size(before_selection.selected_bills) == 0
+      assert before_selection.bill_allocations == %{}
+
+      assert view |> render_hook("post_transaction", %{"id" => transaction.id}) =~
+               "Please select a bill or expense"
+
+      refute Repo.with_tenant(tenant.id, fn ->
+               Repo.get_by(BankTransactionMutationAttempt,
+                 tenant_id: tenant.id,
+                 bank_transaction_id: transaction.id
+               )
+             end)
+
+      assert Ash.get!(BankTransaction, transaction.id,
+               tenant: tenant.id,
+               authorize?: false
+             ).status == :pending
+
+      view |> render_hook("toggle_bill_match", %{"match-key" => match.match_key})
+
+      assert view |> render_hook("post_transaction", %{"id" => transaction.id}) =~
+               "Payment matched"
+
+      attempt = attempt!(tenant.id, transaction.id, :post)
+      assert attempt.target_document_type == "finance.bill_payment"
+      assert get_in(attempt.authority, ["state", "group", "actor_id"]) == user.id
+
+      assert get_in(attempt.authority, ["state", "item", "selection"]) == %{
+               "amount" => "50",
+               "kind" => "vendor_bill_application",
+               "vendor_bill_id" => bill.id
+             }
+
+      assert Enum.any?(attempt.authority["state"]["resource_heads"], fn head ->
+               head["document_id"] == bill.id and is_binary(head["content_hash"])
+             end)
+    end
+
+    test "expense suggestions remain advisory until the user selects the exact existing Expense",
+         %{
+           conn: conn,
+           bank_account: bank_account,
+           expense_gl_account: expense_gl_account,
+           gl_account: bank_gl_account,
+           transaction: transaction,
+           tenant: tenant,
+           user: user
+         } do
+      expense =
+        create_expense!(
+          tenant,
+          conn.assigns.actor,
+          expense_gl_account.id,
+          bank_gl_account.id,
+          Decimal.abs(transaction.amount)
+        )
+
+      {:ok, view, _html} = live_account(conn, bank_account)
+      view |> render_hook("open_categorize", %{"id" => transaction.id})
+      view |> render_hook("update_categorize_form", %{"transaction_type" => "bill_payment"})
+
+      before_selection = :sys.get_state(view.pid).socket.assigns
+      match = Enum.find(before_selection.matching_bills, &(&1.document.id == expense.id))
+      assert match.document_type == :expense
+      assert match.match_key == "expense:#{expense.id}"
+      assert MapSet.size(before_selection.selected_bills) == 0
+      assert before_selection.bill_allocations == %{}
+
+      assert view |> render_hook("post_transaction", %{"id" => transaction.id}) =~
+               "Please select a bill or expense"
+
+      refute Repo.with_tenant(tenant.id, fn ->
+               Repo.get_by(BankTransactionMutationAttempt,
+                 tenant_id: tenant.id,
+                 bank_transaction_id: transaction.id
+               )
+             end)
+
+      assert Ash.get!(BankTransaction, transaction.id,
+               tenant: tenant.id,
+               authorize?: false
+             ).status == :pending
+
+      view |> render_hook("toggle_bill_match", %{"match-key" => match.match_key})
+
+      assert view |> render_hook("post_transaction", %{"id" => transaction.id}) =~
+               "Payment matched"
+
+      attempt = attempt!(tenant.id, transaction.id, :post)
+      root = TenantRecords.get!(tenant.id, CanonicalMutation, attempt.root_mutation_id)
+      edge = TenantRecords.get!(tenant.id, DocumentEdge, attempt.document_edge_id)
+
+      assert attempt.target_document_type == "finance.expense"
+      assert attempt.target_document_id == expense.id
+      assert get_in(attempt.authority, ["state", "group", "actor_id"]) == user.id
+      assert get_in(attempt.authority, ["state", "application_authority"]) == nil
+
+      assert get_in(attempt.authority, ["state", "item", "selection"]) == %{
+               "expense_id" => expense.id,
+               "kind" => "expense_application"
+             }
+
+      assert root.document_type == "finance.expense"
+      assert root.document_id == expense.id
+      assert edge.edge_type == :matches
+      assert edge.target_document_type == "expense"
+      assert edge.target_document_id == expense.id
+    end
+
+    test "shows transactions in list", %{
+      conn: conn,
+      bank_account: bank_account,
+      transaction: transaction
+    } do
+      {:ok, _view, html} = live_account(conn, bank_account)
+
+      assert html =~ transaction.merchant_name or html =~ "50.00" or html =~ "Test"
+    end
+
+    test "selects transaction via select_record", %{
+      conn: conn,
+      bank_account: bank_account,
+      transaction: transaction
+    } do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      html = view |> render_hook("select_record", %{"id" => transaction.id})
+
+      # Should show transaction detail or navigate to transaction URL
+      assert html =~ "Bank" or html =~ transaction.merchant_name
+    end
+
+    test "excludes transaction", %{
+      conn: conn,
+      bank_account: bank_account,
+      transaction: transaction
+    } do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      html = view |> render_hook("exclude_transaction", %{"id" => transaction.id})
+
+      assert html =~ "excluded" or html =~ "Excluded"
+    end
+
+    test "restores excluded transaction", %{
+      conn: conn,
+      bank_account: bank_account,
+      transaction: transaction,
+      tenant: tenant
+    } do
+      # First exclude the transaction
+      {:ok, _} =
+        Banking.exclude_bank_transaction(transaction, %{reason: "Test"}, tenant: tenant.id)
+
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      # Switch to excluded filter to see it
+      view |> render_hook("set_status_filter", %{"status" => "excluded"})
+
+      html = view |> render_hook("restore_transaction", %{"id" => transaction.id})
+
+      assert html =~ "restored" or html =~ "pending"
+    end
+  end
+
+  describe "bulk selection" do
+    setup [:create_gl_account, :create_bank_account, :create_bank_transaction]
+
+    test "bulk post and unpost bind ordered items to one authenticated group",
+         %{
+           conn: conn,
+           bank_account: bank_account,
+           transaction: first,
+           tenant: tenant,
+           user: user
+         } = context do
+      {:ok, transaction: second} = create_bank_transaction(context)
+
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      for transaction <- [first, second] do
+        view |> render_hook("toggle_select", %{"id" => transaction.id})
+      end
+
+      assert view |> render_hook("bulk_post", %{}) =~ "Posted 2 transactions"
+
+      ordered_transactions = Enum.sort_by([first, second], & &1.id)
+      post_attempts = Enum.map(ordered_transactions, &attempt!(tenant.id, &1.id, :post))
+      assert post_attempts |> Enum.map(& &1.mutation_group_id) |> Enum.uniq() |> length() == 1
+
+      assert Enum.map(post_attempts, & &1.item_key) ==
+               ordered_transactions
+               |> Enum.with_index()
+               |> Enum.map(fn {transaction, index} -> "#{index}:#{transaction.id}" end)
+
+      assert Enum.all?(post_attempts, fn attempt ->
+               attempt.group_kind == :ui and
+                 get_in(attempt.authority, ["state", "group", "actor_id"]) == user.id and
+                 get_in(attempt.authority, ["state", "group", "executor_id"]) ==
+                   "BackfillWeb.BankAccountsLive.BulkOperations/post"
+             end)
+
+      view |> render_hook("set_status_filter", %{"status" => "posted"})
+
+      for transaction <- [first, second] do
+        view |> render_hook("toggle_select", %{"id" => transaction.id})
+      end
+
+      assert view |> render_hook("bulk_unpost", %{}) =~ "Unposted 2 transactions"
+
+      unpost_attempts = Enum.map(ordered_transactions, &attempt!(tenant.id, &1.id, :unpost))
+      assert unpost_attempts |> Enum.map(& &1.mutation_group_id) |> Enum.uniq() |> length() == 1
+
+      assert Enum.zip(post_attempts, unpost_attempts)
+             |> Enum.all?(fn {post, unpost} ->
+               unpost.reverses_attempt_id == post.id and
+                 unpost.document_edge_id == post.document_edge_id
+             end)
+    end
+
+    test "toggles transaction selection", %{
+      conn: conn,
+      bank_account: bank_account,
+      transaction: transaction
+    } do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      html = view |> render_hook("toggle_select", %{"id" => transaction.id})
+
+      # Selection should be tracked
+      assert html =~ "Bank" or html =~ "selected"
+    end
+
+    test "toggles select all", %{conn: conn, bank_account: bank_account} do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      html = view |> render_hook("toggle_select_all", %{})
+
+      assert html =~ "Bank" or html =~ "selected"
+    end
+
+    test "clears selection", %{conn: conn, bank_account: bank_account, transaction: transaction} do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      # Select first
+      view |> render_hook("toggle_select", %{"id" => transaction.id})
+
+      # Clear
+      html = view |> render_hook("clear_selection", %{})
+
+      assert html =~ "Bank"
+    end
+  end
+
+  describe "categorization panel" do
+    setup [:create_gl_account, :create_bank_account, :create_bank_transaction]
+
+    test "opens categorization panel", %{
+      conn: conn,
+      bank_account: bank_account,
+      transaction: transaction
+    } do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      html = view |> render_hook("open_categorize", %{"id" => transaction.id})
+
+      # Should show categorization options
+      assert html =~ "expense" or html =~ "deposit" or html =~ "Categorize" or
+               html =~ "transaction_type"
+    end
+
+    test "closes categorization panel", %{
+      conn: conn,
+      bank_account: bank_account,
+      transaction: transaction
+    } do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      view |> render_hook("open_categorize", %{"id" => transaction.id})
+      html = view |> render_hook("close_categorize", %{})
+
+      # Panel should be closed
+      assert html =~ "Bank"
+    end
+
+    test "updates categorize form", %{
+      conn: conn,
+      bank_account: bank_account,
+      transaction: transaction
+    } do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      view |> render_hook("open_categorize", %{"id" => transaction.id})
+
+      html =
+        view
+        |> render_hook("update_categorize_form", %{
+          "transaction_type" => "deposit"
+        })
+
+      # Form update should complete without error
+      assert html =~ "Bank" or html =~ "transaction"
+    end
+
+    test "bill payment type loads payable candidates", %{
+      conn: conn,
+      bank_account: bank_account,
+      expense_gl_account: expense_gl_account,
+      transaction: transaction,
+      tenant: tenant
+    } do
+      vendor = create_vendor!(tenant, "test-vendor", "Test Merchant")
+
+      bill =
+        create_vendor_bill!(
+          tenant,
+          conn.assigns.actor,
+          vendor.id,
+          expense_gl_account.id,
+          Decimal.abs(transaction.amount)
+        )
+
+      assert {:ok, direct_matches} =
+               BillMatcher.suggest_matches(transaction, tenant, date_window_days: 90, limit: 20)
+
+      assert Enum.any?(direct_matches, &(&1.document.id == bill.id))
+
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      view |> render_hook("open_categorize", %{"id" => transaction.id})
+      view |> render_hook("update_categorize_form", %{"transaction_type" => "bill_payment"})
+
+      assigns = :sys.get_state(view.pid).socket.assigns
+
+      assert assigns.categorize_form["transaction_type"] == "bill_payment"
+
+      assert [%{document_type: :vendor_bill, vendor_name: "Test Merchant"}] =
+               assigns.matching_bills
+    end
+  end
+
+  describe "inline editing" do
+    setup [:create_gl_account, :create_bank_account, :create_bank_transaction]
+
+    test "updates party via inline update", %{
+      conn: conn,
+      bank_account: bank_account,
+      transaction: transaction
+    } do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      html =
+        view
+        |> render_hook("inline_update_party", %{
+          "transaction_id" => transaction.id,
+          "party_id" => "customer:fake-customer-id"
+        })
+
+      # Should update without error
+      assert html =~ "Bank"
+    end
+
+    test "updates account via inline update", %{
+      conn: conn,
+      bank_account: bank_account,
+      transaction: transaction
+    } do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      html =
+        view
+        |> render_hook("inline_update_account", %{
+          "transaction_id" => transaction.id,
+          "account_id" => "fake-account-id"
+        })
+
+      # Should update without error
+      assert html =~ "Bank"
+    end
+
+    test "posted rows persist authenticated party corrections through a successor", %{
+      conn: conn,
+      bank_account: bank_account,
+      transaction: transaction,
+      tenant: tenant
+    } do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      assert view |> render_hook("quick_post", %{"id" => transaction.id}) =~
+               "Transaction posted"
+
+      {:ok, customer} =
+        Finance.create_canonical_customer(
+          %{
+            tenant_id: tenant.id,
+            canonical: %{
+              "source_system" => "test",
+              "source_id" => "inline-posted-customer-#{Ecto.UUID.generate()}",
+              "name" => "Inline Posted Customer"
+            }
+          },
+          tenant: tenant.id,
+          authorize?: false
+        )
+
+      _html =
+        render_hook(view, "inline_update_party", %{
+          "transaction_id" => transaction.id,
+          "party_id" => "customer:#{customer.id}"
+        })
+
+      reloaded = Ash.get!(BankTransaction, transaction.id, tenant: tenant.id, authorize?: false)
+      assert reloaded.status == :posted
+      assert reloaded.customer_id == customer.id
+      assert is_binary(reloaded.metadata["bank_successor_attempt_id"])
+    end
+  end
+
+  describe "reconciliation" do
+    setup [:create_gl_account, :create_bank_account]
+
+    test "starts reconciliation", %{conn: conn, bank_account: bank_account} do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      html = view |> render_hook("start_reconciliation", %{})
+
+      assert html =~ "statement" or html =~ "balance" or html =~ "reconcil"
+    end
+
+    test "cancels reconciliation", %{conn: conn, bank_account: bank_account} do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      view |> render_hook("start_reconciliation", %{})
+      html = view |> render_hook("cancel_reconciliation", %{})
+
+      # Should exit reconciliation mode
+      assert html =~ "Bank"
+    end
+
+    test "updates reconcile form", %{conn: conn, bank_account: bank_account} do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      view |> render_hook("start_reconciliation", %{})
+
+      today = Date.utc_today()
+
+      html =
+        view
+        |> render_hook("update_reconcile_form", %{
+          "statement_end_date" => Date.to_iso8601(today),
+          "statement_ending_balance" => "5000.00"
+        })
+
+      assert html =~ "5000" or html =~ "statement"
+    end
+  end
+
+  describe "bulk categorization" do
+    setup [:create_gl_account, :create_bank_account, :create_bank_transaction]
+
+    test "opens bulk categorize panel", %{
+      conn: conn,
+      bank_account: bank_account,
+      transaction: transaction
+    } do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      # Select a transaction first
+      view |> render_hook("toggle_select", %{"id" => transaction.id})
+
+      html = view |> render_hook("bulk_categorize", %{})
+
+      assert html =~ "expense" or html =~ "bulk" or html =~ "Categorize"
+    end
+
+    test "closes bulk categorize panel", %{
+      conn: conn,
+      bank_account: bank_account,
+      transaction: transaction
+    } do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      view |> render_hook("toggle_select", %{"id" => transaction.id})
+      view |> render_hook("bulk_categorize", %{})
+
+      html = view |> render_hook("close_bulk_categorize", %{})
+
+      assert html =~ "Bank"
+    end
+
+    test "filters bulk accounts dropdown", %{
+      conn: conn,
+      bank_account: bank_account,
+      transaction: transaction
+    } do
+      {:ok, view, _html} = live_account(conn, bank_account)
+
+      view |> render_hook("toggle_select", %{"id" => transaction.id})
+      view |> render_hook("bulk_categorize", %{})
+
+      html = view |> render_hook("filter_bulk_accounts", %{"value" => "expense"})
+
+      assert html =~ "Bank" or html =~ "expense"
+    end
+  end
+
+  describe "error handling" do
+    test "handles invalid bank account ID", %{conn: conn} do
+      fake_id = Ash.UUID.generate()
+
+      # Should redirect with error flash
+      result = live(conn, ~p"/banking/#{fake_id}")
+
+      case result do
+        {:error, {:live_redirect, %{to: "/banking", flash: flash}}} ->
+          assert flash["error"] =~ "not found"
+
+        {:ok, view, _html} ->
+          # If it doesn't redirect, should show error on page
+          html = render(view)
+          assert html =~ "Bank" or html =~ "not found"
+      end
+    end
+  end
+end

@@ -1,0 +1,6 @@
+# Host-installed Caddy; the app port stays bound to loopback.
+# Set BACKFILL_PUBLIC_URL=https://your.hostname in .env before starting Backfill.
+{$BACKFILL_HOST} {
+  encode zstd gzip
+  reverse_proxy 127.0.0.1:4000
+}

@@ -16,6 +16,8 @@ defmodule BackfillWeb.Api.Documents.Controller do
     [scopes: ["documents:write", "finance:read"]] when action in [:show, :index]
   )
 
+  plug(BackfillWeb.Plugs.Idempotency)
+
   alias Backfill.Documents.{Deposit, Status}
   alias BackfillWeb.Api.ResponseHelpers
 

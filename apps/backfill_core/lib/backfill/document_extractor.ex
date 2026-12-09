@@ -3,18 +3,17 @@
 defmodule Backfill.DocumentExtractor do
   @moduledoc """
   Extracts structured data from uploaded documents (invoices, receipts, bank statements)
-  using Claude's vision/PDF capabilities.
+  using Mistral's OCR endpoint with a JSON-schema document annotation.
 
   Returns structured data that can be reviewed in the inbox before creating accounting records.
   """
 
-  alias Backfill.AnthropicClient
   alias Backfill.DocumentExtractionEvidence
   alias Backfill.LedgerCI.CanonicalJSON
+  alias Backfill.MistralClient
 
   require Logger
 
-  @default_extraction_model "claude-sonnet-4-6"
   @extraction_schema_version 1
 
   @extraction_tool %{
@@ -120,7 +119,7 @@ defmodule Backfill.DocumentExtractor do
 
   @system_prompt """
   You are a financial document extraction assistant. Analyze the uploaded document and extract
-  all structured financial data using the extract_document_data tool.
+  all structured financial data matching the extract_document_data schema.
 
   Guidelines:
   - Identify the document type: invoice, receipt, bank_statement, or unknown
@@ -136,7 +135,8 @@ defmodule Backfill.DocumentExtractor do
     - Extract any additional notes or memo text
   - Set confidence to "high" if the document is clear and all fields are readable,
     "medium" if some fields are uncertain, "low" if the document is unclear
-  - Always use the extract_document_data tool to return your results
+  - Documents are often French: "Facture" is an invoice, "Reçu"/"Ticket" a receipt
+  - Amounts written "1 234,56 €" are numbers (1234.56); dates written DD/MM/YYYY become YYYY-MM-DD
   """
 
   @doc """
@@ -160,11 +160,10 @@ defmodule Backfill.DocumentExtractor do
   def extract_with_evidence(file_path, opts \\ []) do
     content_type = Keyword.fetch!(opts, :content_type)
     document_type_hint = Keyword.get(opts, :document_type_hint)
-    model = extraction_model()
+    model = MistralClient.model()
 
     with {:ok, file_data} <- File.read(file_path),
-         {:ok, message} <- build_message(file_data, content_type, document_type_hint),
-         {:ok, response} <- call_api(message, model),
+         {:ok, response} <- call_api(file_data, content_type, document_type_hint),
          {:ok, data} <- parse_extraction_result(response) do
       {:ok,
        %{
@@ -180,90 +179,51 @@ defmodule Backfill.DocumentExtractor do
     end
   end
 
-  defp build_message(file_data, content_type, document_type_hint) do
-    base64_data = Base.encode64(file_data)
+  @doc "True when the extraction provider is configured."
+  @spec configured?() :: boolean()
+  def configured?, do: MistralClient.configured?()
 
-    content_block =
-      if String.starts_with?(content_type, "image/") do
-        %{
-          type: "image",
-          source: %{
-            type: "base64",
-            media_type: content_type,
-            data: base64_data
+  defp call_api(file_data, content_type, document_type_hint) do
+    MistralClient.ocr(%{content_type: content_type, data: file_data},
+      body: %{
+        document_annotation_format: %{
+          type: "json_schema",
+          json_schema: %{
+            name: @extraction_tool.name,
+            schema: @extraction_tool.input_schema,
+            strict: true
           }
-        }
-      else
-        %{
-          type: "document",
-          source: %{
-            type: "base64",
-            media_type: content_type,
-            data: base64_data
-          }
-        }
-      end
-
-    user_text =
-      case document_type_hint do
-        nil ->
-          "Extract all structured financial data from this document using the extract_document_data tool."
-
-        hint ->
-          "The user expects this document to be #{a_or_an(hint)} #{hint}. " <>
-            "Prioritize #{hint} extraction fields, but still identify the actual document type if it differs. " <>
-            "Extract all structured financial data using the extract_document_data tool."
-      end
-
-    message = [
-      %{
-        role: "user",
-        content: [
-          content_block,
-          %{
-            type: "text",
-            text: user_text
-          }
-        ]
+        },
+        document_annotation_prompt: annotation_prompt(document_type_hint)
       }
-    ]
-
-    {:ok, message}
-  end
-
-  defp call_api(message, model) do
-    AnthropicClient.message(message,
-      model: model,
-      system: @system_prompt,
-      tools: [@extraction_tool],
-      max_tokens: 4096
     )
   end
 
-  defp parse_extraction_result(%{content: content}) do
-    case Enum.find(content, &(&1.type == :tool_use && &1.name == "extract_document_data")) do
-      %{input: input} when is_map(input) ->
-        case ExJsonSchema.Validator.validate(@extraction_schema, input) do
-          :ok -> {:ok, input}
-          {:error, _details} -> {:error, :invalid_response}
-        end
+  defp annotation_prompt(nil), do: @system_prompt
 
-      nil ->
-        Logger.warning("Document extraction returned no structured tool result")
-        {:error, :no_tool_use_response}
+  defp annotation_prompt(hint) do
+    @system_prompt <>
+      "\nThe user expects this document to be #{a_or_an(hint)} #{hint}. " <>
+      "Prioritize #{hint} extraction fields, but still identify the actual document type if it differs."
+  end
+
+  defp parse_extraction_result(%{"document_annotation" => annotation})
+       when is_binary(annotation) do
+    with {:ok, data} when is_map(data) <- Jason.decode(annotation),
+         :ok <- ExJsonSchema.Validator.validate(@extraction_schema, data) do
+      {:ok, data}
+    else
+      _invalid -> {:error, :invalid_response}
     end
   end
 
-  defp parse_extraction_result(_), do: {:error, :invalid_response}
+  defp parse_extraction_result(_response) do
+    Logger.warning("Document extraction returned no structured annotation")
+    {:error, :invalid_response}
+  end
 
   defp a_or_an(word) when is_binary(word) do
     if String.starts_with?(word, ["a", "e", "i", "o", "u"]), do: "an", else: "a"
-  end
-
-  defp extraction_model do
-    Application.get_env(:backfill_core, __MODULE__, [])[:model] ||
-      System.get_env("ANTHROPIC_DOCUMENT_EXTRACTION_MODEL") ||
-      @default_extraction_model
   end
 
   defp extraction_schema_digest do

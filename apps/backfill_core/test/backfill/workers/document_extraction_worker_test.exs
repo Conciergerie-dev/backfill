@@ -22,17 +22,17 @@ defmodule Backfill.Workers.DocumentExtractionWorkerTest do
   setup {Req.Test, :verify_on_exit!}
 
   setup do
-    previous = Application.get_env(:backfill, Backfill.AnthropicClient)
+    previous = Application.get_env(:backfill, Backfill.MistralClient)
 
-    Application.put_env(:backfill, Backfill.AnthropicClient,
+    Application.put_env(:backfill, Backfill.MistralClient,
       api_key: "synthetic-worker-key",
       req_options: [plug: {Req.Test, __MODULE__}]
     )
 
     on_exit(fn ->
       if previous,
-        do: Application.put_env(:backfill, Backfill.AnthropicClient, previous),
-        else: Application.delete_env(:backfill, Backfill.AnthropicClient)
+        do: Application.put_env(:backfill, Backfill.MistralClient, previous),
+        else: Application.delete_env(:backfill, Backfill.MistralClient)
     end)
 
     %{tenant: tenant_fixture()}
@@ -43,17 +43,17 @@ defmodule Backfill.Workers.DocumentExtractionWorkerTest do
          tenant: tenant
        } do
     Req.Test.set_req_test_to_shared()
-    previous_config = Application.get_env(:backfill, Backfill.AnthropicClient)
+    previous_config = Application.get_env(:backfill, Backfill.MistralClient)
 
-    Application.put_env(:backfill, Backfill.AnthropicClient,
+    Application.put_env(:backfill, Backfill.MistralClient,
       api_key: "test-key",
       req_options: [plug: {Req.Test, __MODULE__}]
     )
 
     on_exit(fn ->
       case previous_config do
-        nil -> Application.delete_env(:backfill, Backfill.AnthropicClient)
-        config -> Application.put_env(:backfill, Backfill.AnthropicClient, config)
+        nil -> Application.delete_env(:backfill, Backfill.MistralClient)
+        config -> Application.put_env(:backfill, Backfill.MistralClient, config)
       end
     end)
 
@@ -69,28 +69,16 @@ defmodule Backfill.Workers.DocumentExtractionWorkerTest do
       {:ok, body, conn} = Plug.Conn.read_body(conn)
       request = Jason.decode!(body)
 
-      assert request["model"] == "claude-sonnet-4-6"
-      assert [%{"name" => "extract_document_data"}] = request["tools"]
+      assert request["model"] == "mistral-ocr-latest"
+
+      assert request["document_annotation_format"]["json_schema"]["name"] ==
+               "extract_document_data"
 
       conn
       |> Plug.Conn.put_resp_content_type("application/json")
       |> Plug.Conn.send_resp(
         200,
-        Jason.encode!(%{
-          "id" => "msg_document_evidence",
-          "model" => request["model"],
-          "role" => "assistant",
-          "content" => [
-            %{
-              "type" => "tool_use",
-              "id" => "tool_document_evidence",
-              "name" => "extract_document_data",
-              "input" => extracted
-            }
-          ],
-          "stop_reason" => "tool_use",
-          "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
-        })
+        Jason.encode!(%{"pages" => [], "document_annotation" => Jason.encode!(extracted)})
       )
     end)
 
@@ -179,7 +167,7 @@ defmodule Backfill.Workers.DocumentExtractionWorkerTest do
 
     assert authority == committed.meta[DocumentExtractionEvidence.metadata_key()]
     assert authority["file"]["sha256"] == committed.sha256
-    assert authority["extraction"]["model"] == "claude-sonnet-4-6"
+    assert authority["extraction"]["model"] == "mistral-ocr-latest"
     assert is_nil(authority["extraction"]["document_type_hint"])
     assert byte_size(authority["extraction"]["schema_digest"]) == 64
     assert byte_size(authority["extraction"]["result_digest"]) == 64
@@ -199,7 +187,7 @@ defmodule Backfill.Workers.DocumentExtractionWorkerTest do
   test "unconfigured extraction cancels before reading a blob or contacting a provider", %{
     tenant: tenant
   } do
-    Application.put_env(:backfill, Backfill.AnthropicClient,
+    Application.put_env(:backfill, Backfill.MistralClient,
       api_key: " ",
       req_options: [plug: {Req.Test, __MODULE__}]
     )
@@ -369,16 +357,7 @@ defmodule Backfill.Workers.DocumentExtractionWorkerTest do
 
       for extracted <- malformed_results do
         Req.Test.expect(__MODULE__, fn conn ->
-          Req.Test.json(conn, %{
-            content: [
-              %{
-                type: "tool_use",
-                id: "synthetic-tool",
-                name: "extract_document_data",
-                input: extracted
-              }
-            ]
-          })
+          Req.Test.json(conn, %{pages: [], document_annotation: Jason.encode!(extracted)})
         end)
 
         upload =
@@ -421,20 +400,20 @@ defmodule Backfill.Workers.DocumentExtractionWorkerTest do
       end
     end
 
-    test "uses current Sonnet model and reports Anthropic API errors", %{tenant: tenant} do
+    test "uses the Mistral OCR model and reports provider API errors", %{tenant: tenant} do
       Req.Test.set_req_test_to_shared()
 
-      previous_config = Application.get_env(:backfill, Backfill.AnthropicClient)
+      previous_config = Application.get_env(:backfill, Backfill.MistralClient)
 
-      Application.put_env(:backfill, Backfill.AnthropicClient,
+      Application.put_env(:backfill, Backfill.MistralClient,
         api_key: "test-key",
         req_options: [plug: {Req.Test, __MODULE__}]
       )
 
       on_exit(fn ->
         case previous_config do
-          nil -> Application.delete_env(:backfill, Backfill.AnthropicClient)
-          config -> Application.put_env(:backfill, Backfill.AnthropicClient, config)
+          nil -> Application.delete_env(:backfill, Backfill.MistralClient)
+          config -> Application.put_env(:backfill, Backfill.MistralClient, config)
         end
       end)
 
@@ -442,7 +421,7 @@ defmodule Backfill.Workers.DocumentExtractionWorkerTest do
         {:ok, body, conn} = Plug.Conn.read_body(conn)
         decoded = Jason.decode!(body)
 
-        assert decoded["model"] == "claude-sonnet-4-6"
+        assert decoded["model"] == "mistral-ocr-latest"
 
         conn
         |> Plug.Conn.put_resp_content_type("application/json")
@@ -513,7 +492,6 @@ defmodule Backfill.Workers.DocumentExtractionWorkerTest do
       assert failed_upload.meta["error"] ==
                "AI extraction service configuration is invalid. The engineering team has been notified."
 
-      assert failed_upload.meta["provider_request_id"] == "req_test_model_missing"
       assert failed_upload.meta["technical_error"] == "provider_error"
       assert failed_upload.meta["provider_status"] == 404
       refute inspect(failed_upload.meta) =~ "customer@example.invalid"
@@ -529,7 +507,6 @@ defmodule Backfill.Workers.DocumentExtractionWorkerTest do
       assert task.metadata["error"] ==
                "AI extraction service configuration is invalid. The engineering team has been notified."
 
-      assert task.metadata["provider_request_id"] == "req_test_model_missing"
       assert task.metadata["technical_error"] == "provider_error"
       refute inspect(task.metadata) =~ "customer@example.invalid"
     end

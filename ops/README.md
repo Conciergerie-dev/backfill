@@ -269,7 +269,8 @@ existing development identity; `mix release` packages a content identity.
 ### Optional services and external databases
 
 Configure only services you use in `.env`: Stripe API/publishable keys for
-Financial Connections; `ANTHROPIC_API_KEY` for extraction; `POSTMARK_API_KEY` plus a verified
+Financial Connections; `MISTRAL_API_KEY` for document extraction (EU endpoint by default,
+`MISTRAL_BASE_URL` and `MISTRAL_OCR_MODEL` to override); `ANTHROPIC_API_KEY` for the assistant only; `POSTMARK_API_KEY` plus a verified
 `BACKFILL_MAIL_FROM` sender address for email; `SENTRY_DSN` for optional error reporting. Hosted invoice payment collection additionally requires
 `STRIPE_PAYMENT_COLLECTION_ENABLED=true` and a billing webhook secret. These
 are operator-owned provider accounts and may incur provider charges.

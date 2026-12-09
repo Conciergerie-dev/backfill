@@ -4,12 +4,18 @@ defmodule Backfill.DocumentExtractionPrivacyTest do
   use ExUnit.Case, async: false
   import ExUnit.CaptureLog
 
-  alias Backfill.{AnthropicClient, DocumentExtractor}
+  alias Backfill.{AnthropicClient, DocumentExtractor, MistralClient}
 
   setup {Req.Test, :verify_on_exit!}
 
   setup do
     previous = Application.get_env(:backfill, AnthropicClient)
+    previous_mistral = Application.get_env(:backfill, MistralClient)
+
+    Application.put_env(:backfill, MistralClient,
+      api_key: "synthetic-key",
+      req_options: [plug: {Req.Test, __MODULE__}]
+    )
 
     Application.put_env(:backfill, AnthropicClient,
       api_key: "synthetic-key",
@@ -30,25 +36,29 @@ defmodule Backfill.DocumentExtractionPrivacyTest do
       if previous,
         do: Application.put_env(:backfill, AnthropicClient, previous),
         else: Application.delete_env(:backfill, AnthropicClient)
+
+      if previous_mistral,
+        do: Application.put_env(:backfill, MistralClient, previous_mistral),
+        else: Application.delete_env(:backfill, MistralClient)
     end)
 
     %{path: path}
   end
 
-  test "unexpected text is excluded from logs", %{path: path} do
+  test "unexpected OCR text is excluded from logs", %{path: path} do
     marker = "PRIVATE RESPONSE customer@example.invalid account 9876"
 
     Req.Test.expect(__MODULE__, fn conn ->
-      Req.Test.json(conn, %{content: [%{type: "text", text: marker}]})
+      Req.Test.json(conn, %{pages: [%{index: 0, markdown: marker}], document_annotation: nil})
     end)
 
     log =
       capture_log(fn ->
-        assert {:error, :no_tool_use_response} =
+        assert {:error, :invalid_response} =
                  DocumentExtractor.extract(path, content_type: "application/pdf")
       end)
 
-    assert log =~ "no structured tool result"
+    assert log =~ "no structured annotation"
     refute log =~ marker
   end
 
@@ -58,11 +68,7 @@ defmodule Backfill.DocumentExtractionPrivacyTest do
     Req.Test.expect(__MODULE__, fn conn ->
       conn
       |> Plug.Conn.put_status(400)
-      |> Req.Test.json(%{
-        error: %{type: "invalid_request_error", message: marker, document: marker},
-        request_id: "req_synthetic123",
-        private: marker
-      })
+      |> Req.Test.json(%{message: marker, detail: [%{msg: marker}], private: marker})
     end)
 
     log =
@@ -70,10 +76,7 @@ defmodule Backfill.DocumentExtractionPrivacyTest do
         assert {:error, {:api_error, 400, details}} =
                  DocumentExtractor.extract(path, content_type: "application/pdf")
 
-        assert details == %{
-                 "error" => %{"type" => "invalid_request_error"},
-                 "request_id" => "req_synthetic123"
-               }
+        assert details == %{"error" => %{"type" => "invalid_request_error"}}
       end)
 
     refute log =~ marker
@@ -96,32 +99,19 @@ defmodule Backfill.DocumentExtractionPrivacyTest do
     refute log =~ marker
   end
 
-  test "malformed response and diagnostic fields cannot be interpolated into errors", %{
-    path: path
-  } do
+  test "a malformed annotation cannot be interpolated into errors or logs", %{path: path} do
     marker = "PRIVATE MALFORMED customer@example.invalid"
 
     Req.Test.expect(__MODULE__, fn conn ->
-      conn |> Plug.Conn.put_status(400) |> Req.Test.json(%{error: marker, request_id: marker})
-    end)
-
-    log =
-      capture_log(fn ->
-        assert {:error, {:api_error, 400, %{"error" => %{"type" => "provider_error"}}}} =
-                 DocumentExtractor.extract(path, content_type: "application/pdf")
-      end)
-
-    refute log =~ marker
-
-    Req.Test.expect(__MODULE__, fn conn ->
       Req.Test.json(conn, %{
-        content: [%{type: "text", text: %{private: marker}}, %{unexpected: marker}]
+        pages: [],
+        document_annotation: Jason.encode!(%{"document_type" => marker, "vendor_name" => marker})
       })
     end)
 
     log =
       capture_log(fn ->
-        assert {:error, :no_tool_use_response} =
+        assert {:error, :invalid_response} =
                  DocumentExtractor.extract(path, content_type: "application/pdf")
       end)
 

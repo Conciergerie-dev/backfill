@@ -1,0 +1,116 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule Backfill.DocumentExtractorTest do
+  use ExUnit.Case, async: false
+
+  alias Backfill.DocumentExtractor
+  alias Backfill.MistralClient
+
+  setup {Req.Test, :verify_on_exit!}
+
+  setup do
+    previous = Application.get_env(:backfill, MistralClient)
+
+    Application.put_env(:backfill, MistralClient,
+      api_key: "synthetic-key",
+      req_options: [plug: {Req.Test, __MODULE__}]
+    )
+
+    on_exit(fn ->
+      if previous,
+        do: Application.put_env(:backfill, MistralClient, previous),
+        else: Application.delete_env(:backfill, MistralClient)
+    end)
+
+    path = Path.join(System.tmp_dir!(), "extractor-#{System.unique_integer([:positive])}.pdf")
+    File.write!(path, "%PDF-1.4 synthetic")
+    on_exit(fn -> File.rm(path) end)
+
+    %{path: path}
+  end
+
+  defp respond(conn, annotation) do
+    conn
+    |> Plug.Conn.put_resp_content_type("application/json")
+    |> Plug.Conn.send_resp(
+      200,
+      Jason.encode!(%{
+        "pages" => [%{"index" => 0, "markdown" => "x"}],
+        "document_annotation" => annotation
+      })
+    )
+  end
+
+  test "asks mistral for a json_schema annotation built from the extraction schema", %{path: path} do
+    Req.Test.expect(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      request = Jason.decode!(body)
+      format = request["document_annotation_format"]
+
+      assert format["type"] == "json_schema"
+      assert format["json_schema"]["name"] == "extract_document_data"
+      schema = format["json_schema"]["schema"]
+      assert schema["required"] == ["document_type"]
+      assert "invoice" in schema["properties"]["document_type"]["enum"]
+      assert schema["properties"]["confidence"]["enum"] == ["high", "medium", "low"]
+      assert request["document_annotation_prompt"] =~ "financial document extraction"
+
+      respond(conn, Jason.encode!(%{"document_type" => "unknown"}))
+    end)
+
+    assert {:ok, _} = DocumentExtractor.extract(path, content_type: "application/pdf")
+  end
+
+  test "the document type hint reaches the annotation prompt", %{path: path} do
+    Req.Test.expect(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+
+      assert Jason.decode!(body)["document_annotation_prompt"] =~
+               "expects this document to be a receipt"
+
+      respond(conn, Jason.encode!(%{"document_type" => "receipt"}))
+    end)
+
+    assert {:ok, %{"document_type" => "receipt"}} =
+             DocumentExtractor.extract(path,
+               content_type: "application/pdf",
+               document_type_hint: "receipt"
+             )
+  end
+
+  test "returns the decoded annotation validated against the schema", %{path: path} do
+    annotation = %{
+      "document_type" => "invoice",
+      "confidence" => "high",
+      "vendor_name" => "OVH",
+      "total_amount" => 12.0
+    }
+
+    Req.Test.expect(__MODULE__, &respond(&1, Jason.encode!(annotation)))
+
+    assert {:ok, %{data: ^annotation, evidence: evidence}} =
+             DocumentExtractor.extract_with_evidence(path, content_type: "application/pdf")
+
+    assert is_map(evidence)
+  end
+
+  for {label, annotation} <- [
+        {"null", nil},
+        {"empty", ""},
+        {"non-json", "pas du json"},
+        {"off-schema", ~s({"document_type":"banana"})}
+      ] do
+    test "a #{label} annotation is invalid_response", %{path: path} do
+      Req.Test.expect(__MODULE__, &respond(&1, unquote(annotation)))
+
+      assert {:error, :invalid_response} =
+               DocumentExtractor.extract(path, content_type: "application/pdf")
+    end
+  end
+
+  test "configured? follows the mistral key" do
+    assert DocumentExtractor.configured?()
+    Application.put_env(:backfill, MistralClient, api_key: "")
+    refute DocumentExtractor.configured?()
+  end
+end

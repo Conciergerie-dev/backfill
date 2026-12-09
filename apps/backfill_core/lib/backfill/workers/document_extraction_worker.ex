@@ -8,7 +8,6 @@ defmodule Backfill.Workers.DocumentExtractionWorker do
 
   use Oban.Worker, queue: :ocr, max_attempts: 3, tags: ["ocr"]
 
-  alias Backfill.AnthropicClient
   alias Backfill.DocumentExtractionEvidence
   alias Backfill.DocumentExtractor
   alias Backfill.Domains.Import
@@ -33,7 +32,7 @@ defmodule Backfill.Workers.DocumentExtractionWorker do
     tenant_id = tenant.id
     upload = Import.get_upload!(upload_id, tenant: tenant_id)
 
-    case {upload.status, AnthropicClient.configured?()} do
+    case {upload.status, DocumentExtractor.configured?()} do
       {:committed, _configured?} ->
         verify_committed_extraction(tenant_id, upload)
 

@@ -7,7 +7,7 @@ defmodule Backfill.Inbox.DocumentExtractionRetry do
 
   alias Backfill.Accounts.User
   alias Backfill.Actor
-  alias Backfill.AnthropicClient
+  alias Backfill.DocumentExtractor
   alias Backfill.Domains.Inbox
   alias Backfill.Permissions
   alias Backfill.Repo
@@ -41,7 +41,7 @@ defmodule Backfill.Inbox.DocumentExtractionRetry do
     # The worker refreshes this exact review; dismissing it would prevent completion.
     with {:ok, actor} <- current_actor(actor),
          {:ok, task, upload} <- retry_source(tenant.id, task_id),
-         :ok <- if(AnthropicClient.configured?(), do: :ok, else: {:error, :not_configured}),
+         :ok <- if(DocumentExtractor.configured?(), do: :ok, else: {:error, :not_configured}),
          {:ok, _task} <- Inbox.start_task(task, tenant: tenant.id, actor: actor) do
       %{upload_id: upload.id, tenant_id: tenant.id}
       |> DocumentExtractionWorker.new(meta: %{tenant_id: tenant.id, tenant_name: tenant.name})

@@ -17,20 +17,20 @@ defmodule BackfillWeb.InboxLive.ExtractionRetryAuthorizationTest do
   alias BackfillWeb.InboxLive.DocumentReviewHandlers
 
   setup do
-    previous = Application.get_env(:backfill, Backfill.AnthropicClient)
-    Application.put_env(:backfill, Backfill.AnthropicClient, api_key: "synthetic-retry-key")
+    previous = Application.get_env(:backfill, Backfill.MistralClient)
+    Application.put_env(:backfill, Backfill.MistralClient, api_key: "synthetic-retry-key")
 
     on_exit(fn ->
       if previous,
-        do: Application.put_env(:backfill, Backfill.AnthropicClient, previous),
-        else: Application.delete_env(:backfill, Backfill.AnthropicClient)
+        do: Application.put_env(:backfill, Backfill.MistralClient, previous),
+        else: Application.delete_env(:backfill, Backfill.MistralClient)
     end)
 
     :ok
   end
 
   test "unconfigured extraction leaves the review and queue unchanged", %{conn: conn} do
-    Application.put_env(:backfill, Backfill.AnthropicClient, api_key: " ")
+    Application.put_env(:backfill, Backfill.MistralClient, api_key: " ")
     {user, tenant, _membership} = AccountsFixtures.user_with_tenant_fixture(%{role: :member})
     {task, upload} = retry_fixture(tenant)
     {:ok, view, _html} = live(native_session(conn, user, tenant), "/inbox?id=#{task.id}")

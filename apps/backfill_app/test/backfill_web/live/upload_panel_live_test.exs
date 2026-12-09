@@ -53,16 +53,16 @@ defmodule BackfillWeb.UploadPanelLiveTest do
   end
 
   test "configured scans disclose the provider and require a fresh Choose documents click" do
-    previous = Application.get_env(:backfill, Backfill.AnthropicClient)
+    previous = Application.get_env(:backfill, Backfill.MistralClient)
 
     on_exit(fn ->
       if previous,
-        do: Application.put_env(:backfill, Backfill.AnthropicClient, previous),
-        else: Application.delete_env(:backfill, Backfill.AnthropicClient)
+        do: Application.put_env(:backfill, Backfill.MistralClient, previous),
+        else: Application.delete_env(:backfill, Backfill.MistralClient)
     end)
 
     socket = %Socket{assigns: %{__changed__: %{}}}
-    Application.put_env(:backfill, Backfill.AnthropicClient, api_key: " ")
+    Application.put_env(:backfill, Backfill.MistralClient, api_key: " ")
 
     assert {:reply, %{available: false}, denied} =
              BackfillWeb.UploadPanelLive.handle_event("request_scan", %{}, socket)
@@ -75,7 +75,7 @@ defmodule BackfillWeb.UploadPanelLiveTest do
     assert denied_html |> LazyHTML.query_by_id("scan-unavailable") |> LazyHTML.text() =~
              "not configured"
 
-    Application.put_env(:backfill, Backfill.AnthropicClient, api_key: "synthetic-key")
+    Application.put_env(:backfill, Backfill.MistralClient, api_key: "synthetic-key")
 
     assert {:reply, %{available: true}, allowed} =
              BackfillWeb.UploadPanelLive.handle_event(
@@ -91,7 +91,7 @@ defmodule BackfillWeb.UploadPanelLiveTest do
     html = render_panel(allowed)
     prompt = LazyHTML.query_by_id(html, "scan-prompt")
     assert LazyHTML.text(prompt) =~ "entire PDFs and images"
-    assert LazyHTML.text(prompt) =~ "Anthropic"
+    assert LazyHTML.text(prompt) =~ "Mistral (EU)"
     assert LazyHTML.text(prompt) =~ "enter the documents manually"
 
     choose = LazyHTML.query_by_id(prompt, "choose-scan-documents")

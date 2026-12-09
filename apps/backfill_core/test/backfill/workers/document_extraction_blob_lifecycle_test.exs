@@ -17,7 +17,7 @@ defmodule Backfill.Workers.DocumentExtractionBlobLifecycleTest do
     app_keys = [
       {:backfill_core, :storage_backend},
       {:backfill_core, :storage_req_options},
-      {:backfill, Backfill.AnthropicClient}
+      {:backfill, Backfill.MistralClient}
     ]
 
     previous_apps =
@@ -29,7 +29,7 @@ defmodule Backfill.Workers.DocumentExtractionBlobLifecycleTest do
     Application.put_env(:backfill_core, :storage_backend, :s3)
     Application.put_env(:backfill_core, :storage_req_options, plug: {Req.Test, :privacy_s3_stub})
 
-    Application.put_env(:backfill, Backfill.AnthropicClient,
+    Application.put_env(:backfill, Backfill.MistralClient,
       api_key: "synthetic-extraction-key",
       req_options: [plug: {Req.Test, :privacy_extractor_stub}]
     )
@@ -136,25 +136,15 @@ defmodule Backfill.Workers.DocumentExtractionBlobLifecycleTest do
       send(self(), {:extraction_copy, path})
 
       Req.Test.json(conn, %{
-        "id" => "synthetic-extraction",
-        "role" => "assistant",
-        "model" => "claude-sonnet-4-6",
-        "content" => [
-          %{
-            "type" => "tool_use",
-            "id" => "synthetic-tool",
-            "name" => "extract_document_data",
-            "input" => %{
-              "document_type" => "invoice",
-              "confidence" => "high",
-              "invoice_number" => "SYNTHETIC-ONLY",
-              "currency" => "USD",
-              "total_amount" => 25.0
-            }
-          }
-        ],
-        "stop_reason" => "tool_use",
-        "usage" => %{"input_tokens" => 1, "output_tokens" => 1}
+        "pages" => [],
+        "document_annotation" =>
+          Jason.encode!(%{
+            "document_type" => "invoice",
+            "confidence" => "high",
+            "invoice_number" => "SYNTHETIC-ONLY",
+            "currency" => "USD",
+            "total_amount" => 25.0
+          })
       })
     end)
 

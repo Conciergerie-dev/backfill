@@ -11,7 +11,7 @@ defmodule BackfillWeb.UploadPanelLive do
 
   on_mount({BackfillWeb.Live.StickyAuth, "finance:write"})
 
-  alias Backfill.AnthropicClient
+  alias Backfill.DocumentExtractor
   alias Backfill.Uploads
   alias Backfill.Workers.DocumentExtractionWorker
   alias BackfillWeb.Live.StickyAuth
@@ -48,7 +48,7 @@ defmodule BackfillWeb.UploadPanelLive do
     <div id="upload-panel" phx-hook="UploadPanel">
       <section :if={@scan_requested} id="scan-prompt" aria-labelledby="scan-prompt-title" class="fixed bottom-4 right-4 z-50 max-w-sm rounded-lg border border-neutral bg-base-100 p-4 shadow-xl">
         <h2 id="scan-prompt-title" class="font-semibold">Scan documents</h2>
-        <p class="mt-2 text-sm">Backfill sends the entire PDFs and images you select to Anthropic to extract financial data. You can enter the documents manually instead.</p>
+        <p class="mt-2 text-sm">Backfill sends the entire PDFs and images you select to Mistral (EU) to extract financial data. You can enter the documents manually instead.</p>
         <div class="mt-4 flex gap-2">
           <button id="choose-scan-documents" type="button" phx-click={JS.dispatch("phx:choose-scan-files")} class="btn btn-primary btn-sm">Choose documents</button>
           <button id="cancel-scan" type="button" phx-click="cancel_scan" class="btn btn-ghost btn-sm">Cancel</button>
@@ -162,7 +162,7 @@ defmodule BackfillWeb.UploadPanelLive do
 
   @impl true
   def handle_event("request_scan", params, socket) do
-    available = AnthropicClient.configured?()
+    available = DocumentExtractor.configured?()
 
     socket =
       assign(socket,
@@ -221,7 +221,7 @@ defmodule BackfillWeb.UploadPanelLive do
   end
 
   defp handle_authorized_progress(entry, socket) do
-    if AnthropicClient.configured?() do
+    if DocumentExtractor.configured?() do
       handle_configured_progress(entry, socket)
     else
       {:noreply,
@@ -292,7 +292,7 @@ defmodule BackfillWeb.UploadPanelLive do
         hint -> %{upload_id: upload.id, tenant_id: tenant.id, document_type_hint: hint}
       end
 
-    if AnthropicClient.configured?() do
+    if DocumentExtractor.configured?() do
       job_args
       |> DocumentExtractionWorker.new(meta: %{tenant_id: tenant.id})
       |> Oban.insert!()

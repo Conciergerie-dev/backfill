@@ -2,9 +2,13 @@ import Config
 
 # Compose represents unset optional providers as empty strings.
 for name <-
-      ~w(POSTMARK_API_KEY BACKFILL_MAIL_FROM SENTRY_DSN ANTHROPIC_API_KEY STRIPE_API_KEY STRIPE_PUBLISHABLE_KEY STRIPE_PLATFORM_WEBHOOK_SECRET STRIPE_BILLING_WEBHOOK_SECRET) do
+      ~w(POSTMARK_API_KEY BACKFILL_MAIL_FROM SENTRY_DSN ANTHROPIC_API_KEY MISTRAL_API_KEY MISTRAL_BASE_URL MISTRAL_OCR_MODEL STRIPE_API_KEY STRIPE_PUBLISHABLE_KEY STRIPE_PLATFORM_WEBHOOK_SECRET STRIPE_BILLING_WEBHOOK_SECRET) do
   if System.get_env(name) == "", do: System.delete_env(name)
 end
+
+config :backfill, Backfill.MistralClient,
+  base_url: System.get_env("MISTRAL_BASE_URL"),
+  model: System.get_env("MISTRAL_OCR_MODEL")
 
 # Only override primary_tenant_id if the env var is explicitly set
 # This allows dev.exs to set a default for local development

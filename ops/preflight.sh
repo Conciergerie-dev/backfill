@@ -23,7 +23,7 @@ unset COMPOSE_FILE COMPOSE_PROFILES COMPOSE_PROJECT_NAME
 while IFS= read -r line || [[ -n $line ]]; do
   if [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)[[:space:]]*= ]]; then
     name=${BASH_REMATCH[2]}
-    if [[ $name =~ ^(BACKFILL_|POSTGRES_PASSWORD$|POOL_SIZE$|SECRET_KEY_BASE$|CREDENTIALS_KEY$|POSTMARK_|SMTP_|ANTHROPIC_|STRIPE_|SENTRY_) ]]; then
+    if [[ $name =~ ^(BACKFILL_|POSTGRES_PASSWORD$|POOL_SIZE$|SECRET_KEY_BASE$|CREDENTIALS_KEY$|POSTMARK_|SMTP_|ANTHROPIC_|MISTRAL_|STRIPE_|SENTRY_) ]]; then
       unset "$name"
     fi
   fi

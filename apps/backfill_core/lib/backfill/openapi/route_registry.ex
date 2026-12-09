@@ -160,7 +160,11 @@ defmodule Backfill.OpenAPI.RouteRegistry do
         "Vendor Bills",
         projection_entry_opts(CanonicalVendorBillContract, VendorBillProjections,
           custom_actions: document_lifecycle_actions(),
-          query_params: [query_param("status", "string", "Filter by approval status")]
+          query_params: [
+            query_param("status", "string", "Filter by approval status"),
+            query_param("start_date", "string", "Filter by bill_date >= (YYYY-MM-DD)"),
+            query_param("end_date", "string", "Filter by bill_date <= (YYYY-MM-DD)")
+          ]
         )
       ),
       full_crud_entry(
@@ -201,7 +205,9 @@ defmodule Backfill.OpenAPI.RouteRegistry do
               "status `void`; a new command against that void Invoice returns `409 Conflict`.",
           query_params: [
             query_param("status", "string", "Filter by status"),
-            query_param("customer_id", "string", "Filter by customer ID")
+            query_param("customer_id", "string", "Filter by customer ID"),
+            query_param("start_date", "string", "Filter by document_date >= (YYYY-MM-DD)"),
+            query_param("end_date", "string", "Filter by document_date <= (YYYY-MM-DD)")
           ],
           input_schema: invoice_input_schema(),
           schema_name: "Invoice",

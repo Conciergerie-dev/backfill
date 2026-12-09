@@ -58,6 +58,42 @@ defmodule BackfillWeb.Api.VendorBills.ControllerTest do
       assert bill["data"]["vendor_id"] != nil
     end
 
+    test "lists payment state and vendor name for each bill", %{conn: conn} do
+      client = api_client_fixture()
+      _bill = vendor_bill_fixture(client)
+
+      conn = conn |> bearer_auth(client) |> get("/v1/vendor_bills")
+      assert %{"data" => [bill]} = json_response(conn, 200)
+
+      assert bill["data"]["payment_status"] == "unpaid"
+      assert bill["data"]["amount_paid"] in ["0", "0.00"]
+      assert bill["data"]["amount_remaining"] in ["500", "500.00"]
+      assert bill["data"]["vendor_name"] == "Test Vendor"
+    end
+
+    test "filters bills by bill date with start_date and end_date", %{conn: conn} do
+      client = api_client_fixture()
+      _april = vendor_bill_fixture(client, %{"bill_date" => "2026-04-01"})
+      may = vendor_bill_fixture(client, %{"bill_date" => "2026-05-10"})
+
+      conn =
+        conn
+        |> bearer_auth(client)
+        |> get("/v1/vendor_bills?start_date=2026-05-01&end_date=2026-05-31")
+
+      assert %{"data" => [bill]} = json_response(conn, 200)
+      assert bill["id"] == may.id
+    end
+
+    test "rejects an unreadable start_date on bills", %{conn: conn} do
+      client = api_client_fixture()
+
+      conn = conn |> bearer_auth(client) |> get("/v1/vendor_bills?start_date=not-a-date")
+
+      assert %{"code" => "validation_error", "details" => %{"start_date" => _}} =
+               json_response(conn, 422)
+    end
+
     test "filters by status", %{conn: conn} do
       client = api_client_fixture()
 

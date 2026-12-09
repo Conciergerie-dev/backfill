@@ -57,6 +57,7 @@ defmodule Backfill.Contracts.Canonical.VendorBill do
     field(:due_date, :date, label: "Due Date")
     field(:paid_date, :date, label: "Paid Date")
     field(:vendor_id, :string, required: true, label: "Vendor ID")
+    field(:vendor_name, :string, label: "Vendor Name")
     field(:purchase_order_id, :string, label: "Purchase Order ID")
     field(:is_1099_eligible, :boolean, default: false, label: "1099 Eligible")
     field(:form_1099_type, :string, label: "1099 Form Type")

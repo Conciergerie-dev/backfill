@@ -21,7 +21,16 @@ defmodule BackfillWeb.Api.VendorBills.Query do
       |> offset(offset)
       |> limit(limit)
 
-    ListFilters.apply_enum(base, :approval_status, params["status"], @approval_statuses, "status")
+    with {:ok, query} <-
+           ListFilters.apply_enum(
+             base,
+             :approval_status,
+             params["status"],
+             @approval_statuses,
+             "status"
+           ) do
+      ListFilters.apply_date_range(query, :bill_date, params["start_date"], params["end_date"])
+    end
   end
 
   def load_relationships(query) do

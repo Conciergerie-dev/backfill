@@ -1148,6 +1148,8 @@ export interface Components {
       total_amount: string;
     };
     InvoiceRecord: {
+      amount_paid?: string;
+      balance_due?: string;
       billing_address?: Record<string, unknown>;
       connection_id?: string;
       created_at?: string;
@@ -1237,6 +1239,7 @@ export interface Components {
         unit_amount?: string;
       }>;
       metadata?: Record<string, unknown>;
+      payment_status?: "unpaid" | "partially_paid" | "paid" | "uncollectible";
       ship_method?: string;
       shipping_address?: Record<string, unknown>;
       shipping_details?: Record<string, unknown>;
@@ -2476,6 +2479,8 @@ export interface Components {
       vendor_id: string;
     };
     VendorBillRecord: {
+      amount_paid?: string;
+      amount_remaining?: string;
       approval_status?: "draft" | "pending_approval" | "approved" | "rejected" | "void";
       bill_date?: string;
       connection_id?: string;
@@ -2559,6 +2564,7 @@ export interface Components {
       }>;
       metadata?: Record<string, unknown>;
       paid_date?: string;
+      payment_status?: "unpaid" | "partially_paid" | "paid" | "uncollectible";
       purchase_order_id?: string;
       source_id: string;
       source_system: string;
@@ -2566,6 +2572,7 @@ export interface Components {
       total_amount: string;
       updated_at?: string;
       vendor_id: string;
+      vendor_name?: string;
     };
     VendorBillUpdateInput: {
       approval_status?: "draft" | "pending_approval" | "approved" | "rejected" | "void";
@@ -4568,6 +4575,8 @@ export interface OperationMap {
       sort?: string;
       status?: string;
       customer_id?: string;
+      start_date?: string;
+      end_date?: string;
     };
     body: never;
     response: ComponentSchemas["ListEnvelope"] & ({
@@ -4848,6 +4857,8 @@ export interface OperationMap {
       page?: number;
       sort?: string;
       status?: string;
+      start_date?: string;
+      end_date?: string;
     };
     body: never;
     response: ComponentSchemas["ListEnvelope"] & ({

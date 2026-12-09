@@ -30,6 +30,8 @@ defmodule Backfill.Contracts.Surface.InvoiceProjectionData do
       "document_number" => Map.get(document, :document_number),
       "currency" => Map.get(document, :currency),
       "total_amount" => Map.get(document, :total_amount),
+      "payment_status" => ProjectionSupport.stringify_status(Map.get(document, :payment_status)),
+      "amount_paid" => Map.get(document, :amount_paid),
       "balance_due" => Map.get(document, :balance_due),
       "subtotal" => rollups.subtotal,
       "tax_amount" => rollups.tax_amount,

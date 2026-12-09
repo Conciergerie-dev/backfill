@@ -145,7 +145,7 @@ defmodule BackfillWeb.Api.VendorBills.Controller do
 
       {:ok, record} ->
         payload =
-          VendorBillsControllerPayloads.fetch_latest_payload(record.id, tenant_id, actor)
+          VendorBillsControllerPayloads.fetch_latest_payload(record, tenant_id, actor)
 
         projection =
           VendorBillsControllerProjection.project_vendor_bill(record, payload)
@@ -197,7 +197,7 @@ defmodule BackfillWeb.Api.VendorBills.Controller do
             |> filter(id == ^id)
             |> Ash.read_one(actor: actor, tenant: tenant_id)},
          latest_payload =
-           VendorBillsControllerPayloads.fetch_latest_payload(record.id, tenant_id, actor),
+           VendorBillsControllerPayloads.fetch_latest_payload(record, tenant_id, actor),
          {:ok, provenance} <-
            actor_provenance(conn, :update, target_document_id: record.id),
          {:ok, accepted_payload} <-
@@ -377,7 +377,7 @@ defmodule BackfillWeb.Api.VendorBills.Controller do
         {:error, {:not_found, "Vendor bill not found"}}
 
       {:ok, record} ->
-        payload = VendorBillsControllerPayloads.fetch_latest_payload(record.id, tenant_id, actor)
+        payload = VendorBillsControllerPayloads.fetch_latest_payload(record, tenant_id, actor)
 
         conn
         |> put_status(status)

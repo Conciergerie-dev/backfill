@@ -145,6 +145,27 @@ defmodule BackfillWeb.Api.Invoices.ControllerTest do
       assert length(invoices) == 2
     end
 
+    test "lists payment state for each invoice", %{conn: conn} do
+      client = api_client_fixture()
+      customer = customer_fixture(client.tenant)
+
+      _invoice =
+        invoice_fixture(client.tenant, %{
+          customer_id: customer.id,
+          total_amount: Decimal.new("100.00"),
+          amount_paid: Decimal.new("40.00"),
+          balance_due: Decimal.new("60.00"),
+          payment_status: :partially_paid
+        })
+
+      conn = conn |> bearer_auth(client) |> get("/v1/invoices")
+      assert %{"data" => [invoice]} = json_response(conn, 200)
+
+      assert invoice["data"]["payment_status"] == "partially_paid"
+      assert invoice["data"]["amount_paid"] == "40.00"
+      assert invoice["data"]["balance_due"] == "60.00"
+    end
+
     test "rejects invalid filters", %{conn: conn} do
       client = api_client_fixture()
 

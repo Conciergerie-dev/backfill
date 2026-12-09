@@ -28,31 +28,10 @@ defmodule BackfillWeb.Api.Documents.Controller do
 
   @doc "POST /v1/documents"
   def create(conn, params) do
-    with {:ok, attrs} <- validate(params) do
-      tenant = conn.assigns.current_tenant
+    case validate(params) do
+      {:ok, attrs} ->
+        deposit(conn, attrs)
 
-      case Deposit.deposit(tenant, attrs, conn.assigns.actor) do
-        {:created, upload} ->
-          render_document(conn, :created, upload)
-
-        {:existing, upload} ->
-          render_document(conn, :ok, upload)
-
-        {:error, :extraction_unavailable} ->
-          error(
-            conn,
-            :service_unavailable,
-            "extraction_unavailable",
-            "Document extraction is not configured on this server"
-          )
-
-        {:error, :forbidden} ->
-          error(conn, :forbidden, "forbidden", "This endpoint requires the documents:write scope")
-
-        {:error, reason} ->
-          {:error, reason}
-      end
-    else
       {:error, :document_too_large} ->
         error(
           conn,
@@ -63,6 +42,30 @@ defmodule BackfillWeb.Api.Documents.Controller do
 
       {:error, _reason} = error ->
         error
+    end
+  end
+
+  defp deposit(conn, attrs) do
+    case Deposit.deposit(conn.assigns.current_tenant, attrs, conn.assigns.actor) do
+      {:created, upload} ->
+        render_document(conn, :created, upload)
+
+      {:existing, upload} ->
+        render_document(conn, :ok, upload)
+
+      {:error, :extraction_unavailable} ->
+        error(
+          conn,
+          :service_unavailable,
+          "extraction_unavailable",
+          "Document extraction is not configured on this server"
+        )
+
+      {:error, :forbidden} ->
+        error(conn, :forbidden, "forbidden", "This endpoint requires the documents:write scope")
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 

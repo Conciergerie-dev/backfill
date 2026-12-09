@@ -81,11 +81,7 @@ defmodule Backfill.Inbox.DocumentApproval do
     with :ok <- validate_actor(actor, tenant.id),
          :ok <- validate_request_identity(request_identity) do
       TenantContext.with(tenant.id, fn ->
-        Repo.transaction(fn ->
-          Repo.put_tenant(tenant.id)
-          finish_approval(approve_direct_locked(tenant, task_id, kind, reviewed_payload, actor))
-        end)
-        |> Repo.unwrap_transaction()
+        run_direct_transaction(tenant, task_id, kind, reviewed_payload, actor)
       end)
     end
   end
@@ -231,6 +227,14 @@ defmodule Backfill.Inbox.DocumentApproval do
       nil -> {:error, :document_approval_authority_missing}
       {:error, _reason} = error -> error
     end
+  end
+
+  defp run_direct_transaction(tenant, task_id, kind, reviewed_payload, actor) do
+    Repo.transaction(fn ->
+      Repo.put_tenant(tenant.id)
+      finish_approval(approve_direct_locked(tenant, task_id, kind, reviewed_payload, actor))
+    end)
+    |> Repo.unwrap_transaction()
   end
 
   defp approve_direct_locked(tenant, task_id, kind, reviewed_payload, actor) do

@@ -62,10 +62,13 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
         DocumentFormHelpers.currency_options(assigns, historical_currency)
       )
 
-    assigns =
-      assign(assigns, :direction, direction(assigns.task, assigns.tenant, assigns.document_form))
+    assigns
+    |> assign(:direction, direction(assigns.task, assigns.tenant, assigns.document_form))
+    |> render_form()
+  end
 
-    case {document_type, assigns.direction} do
+  defp render_form(assigns) do
+    case {assigns.document_type, assigns.direction} do
       {"invoice", :purchase} -> vendor_bill_form(assigns)
       {"invoice", :sale} -> invoice_form(assigns)
       {"quote", :sale} -> quote_form(assigns)

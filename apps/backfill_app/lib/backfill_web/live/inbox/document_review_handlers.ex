@@ -694,6 +694,9 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
          |> put_flash(:success, "#{label} created successfully")
          |> load_tasks_and_advance()}
 
+      {:error, :document_approval_party_required} ->
+        {:noreply, put_flash(socket, :error, "Enter the vendor or customer name.")}
+
       {:error, reason} ->
         {:noreply,
          put_flash(
@@ -842,9 +845,6 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
              :document_approval_request_invalid
            ] ->
         "Your session could not be verified. Refresh the page and try again."
-
-      :document_approval_party_required ->
-        "Enter the vendor or customer name."
 
       reason ->
         Logger.warning("Document approval failed: #{inspect(reason)}")

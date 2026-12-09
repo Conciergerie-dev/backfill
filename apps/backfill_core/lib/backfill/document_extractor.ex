@@ -215,6 +215,7 @@ defmodule Backfill.DocumentExtractor do
   defp parse_extraction_result(%{"document_annotation" => annotation})
        when is_binary(annotation) do
     with {:ok, data} when is_map(data) <- Jason.decode(annotation),
+         data = drop_nulls(data),
          :ok <- ExJsonSchema.Validator.validate(@extraction_schema, data) do
       {:ok, data}
     else
@@ -226,6 +227,13 @@ defmodule Backfill.DocumentExtractor do
     Logger.warning("Document extraction returned no structured annotation")
     {:error, :invalid_response}
   end
+
+  # Structured outputs may answer an absent optional field with null; absent is what the schema means.
+  defp drop_nulls(map) when is_map(map),
+    do: for({key, value} <- map, not is_nil(value), into: %{}, do: {key, drop_nulls(value)})
+
+  defp drop_nulls(list) when is_list(list), do: Enum.map(list, &drop_nulls/1)
+  defp drop_nulls(value), do: value
 
   defp a_or_an(word) when is_binary(word) do
     if String.starts_with?(word, ["a", "e", "i", "o", "u"]), do: "an", else: "a"

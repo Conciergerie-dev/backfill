@@ -6,7 +6,8 @@ defmodule Backfill.Documents.DepositTest do
 
   alias Backfill.AccountsFixtures
   alias Backfill.Actor
-  alias Backfill.Documents.Deposit
+  alias Backfill.Documents.{Deposit, Status}
+  alias Backfill.Domains.Import
   alias Backfill.Resources.Upload
   alias Backfill.TenantsFixtures
   alias Backfill.Test.TenantRecords
@@ -103,6 +104,47 @@ defmodule Backfill.Documents.DepositTest do
              )
 
     assert TenantRecords.count(context.tenant.id, Upload) == 0
+  end
+
+  test "a failed extraction keeps the reference: status failed, no duplicate", context do
+    Application.put_env(:backfill, Backfill.MistralClient,
+      api_key: "synthetic-key",
+      req_options: [plug: {Req.Test, __MODULE__}]
+    )
+
+    Req.Test.stub(__MODULE__, &Plug.Conn.send_resp(&1, 400, ""))
+
+    assert {:created, upload} = Deposit.deposit(context.tenant, attrs(), context.actor)
+
+    assert {:error, _reason} =
+             DocumentExtractionWorker.perform(%Oban.Job{
+               args: %{"tenant_id" => context.tenant.id, "upload_id" => upload.id}
+             })
+
+    found = Deposit.get_by_external_reference(context.tenant, @ref)
+    assert found.id == upload.id
+    assert Status.for_upload(context.tenant, found).status == "failed"
+    assert {:existing, %{id: same}} = Deposit.deposit(context.tenant, attrs(), context.actor)
+    assert same == upload.id
+  end
+
+  test "a deposit left without its file is completed by the next deposit", context do
+    {:ok, orphan} =
+      Import.create_upload(
+        %{
+          tenant_id: context.tenant.id,
+          filename: "facture.pdf",
+          content_type: "application/pdf",
+          meta: %{"upload_type" => "document_extraction", "external_reference" => @ref}
+        },
+        tenant: context.tenant.id,
+        authorize?: false
+      )
+
+    assert {:existing, upload} = Deposit.deposit(context.tenant, attrs(), context.actor)
+    assert upload.id == orphan.id
+    assert upload.status == :uploaded
+    assert_enqueued(worker: DocumentExtractionWorker, args: %{"upload_id" => orphan.id})
   end
 
   test "same reference in another tenant is a different document", context do

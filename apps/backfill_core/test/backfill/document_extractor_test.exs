@@ -141,6 +141,16 @@ defmodule Backfill.DocumentExtractorTest do
     assert {:ok, _} = DocumentExtractor.extract(path, content_type: "application/pdf")
   end
 
+  test "null optional fields from the annotation are dropped, not rejected", %{path: path} do
+    annotation = %{"document_type" => "invoice", "vendor_name" => "OVH", "due_date" => nil}
+    Req.Test.expect(__MODULE__, &respond(&1, Jason.encode!(annotation)))
+
+    assert {:ok, %{"document_type" => "invoice", "vendor_name" => "OVH"} = result} =
+             DocumentExtractor.extract(path, content_type: "application/pdf")
+
+    refute Map.has_key?(result, "due_date")
+  end
+
   test "configured? follows the mistral key" do
     assert DocumentExtractor.configured?()
     Application.put_env(:backfill, MistralClient, api_key: "")

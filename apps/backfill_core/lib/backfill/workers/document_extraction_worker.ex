@@ -171,7 +171,10 @@ defmodule Backfill.Workers.DocumentExtractionWorker do
       upload_id: upload.id
     )
 
-    Import.mark_upload_failed!(upload, %{meta: failure_metadata}, tenant: tenant.id)
+    # Fork: merge so a deposited document keeps its external reference after a failure.
+    Import.mark_upload_failed!(upload, %{meta: Map.merge(upload.meta || %{}, failure_metadata)},
+      tenant: tenant.id
+    )
 
     failed_data =
       %{

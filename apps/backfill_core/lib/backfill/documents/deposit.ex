@@ -34,7 +34,7 @@ defmodule Backfill.Documents.Deposit do
         {:error, :forbidden}
 
       upload = get_by_external_reference(tenant, attrs.external_reference) ->
-        {:existing, upload}
+        existing(tenant, upload, attrs, actor)
 
       not DocumentExtractor.configured?() ->
         {:error, :extraction_unavailable}
@@ -87,13 +87,36 @@ defmodule Backfill.Documents.Deposit do
       %{"upload_type" => "document_extraction", "external_reference" => attrs.external_reference}
       |> put_present("source", Map.get(attrs, :source))
 
-    # documents:write is checked above; the generic Upload policy would demand finance:write.
-    opts = [tenant: tenant.id, actor: actor, authorize?: false]
-
-    case insert(tenant, attrs, meta, opts) do
+    case insert(tenant, attrs, meta, write_opts(tenant, actor)) do
       {:ok, upload} ->
-        {:ok, key} = Storage.put_upload(tenant.id, upload.id, upload.filename, attrs.content)
+        with {:ok, upload} <- store_and_enqueue(tenant, upload, attrs, actor) do
+          {:created, upload}
+        end
 
+      {:error, _reason} = error ->
+        # The unique index on the reference settles concurrent deposits: the loser reads the winner.
+        case get_by_external_reference(tenant, attrs.external_reference) do
+          %Upload{} = upload -> existing(tenant, upload, attrs, actor)
+          nil -> error
+        end
+    end
+  end
+
+  # A deposit interrupted before its file was stored is completed by the next one.
+  defp existing(tenant, %Upload{status: :pending, storage_path: nil} = upload, attrs, actor) do
+    if DocumentExtractor.configured?() do
+      with {:ok, upload} <- store_and_enqueue(tenant, upload, attrs, actor),
+           do: {:existing, upload}
+    else
+      {:error, :extraction_unavailable}
+    end
+  end
+
+  defp existing(_tenant, upload, _attrs, _actor), do: {:existing, upload}
+
+  defp store_and_enqueue(tenant, upload, attrs, actor) do
+    case Storage.put_upload(tenant.id, upload.id, upload.filename, attrs.content) do
+      {:ok, key} ->
         upload =
           Import.mark_upload_uploaded!(
             upload,
@@ -102,20 +125,19 @@ defmodule Backfill.Documents.Deposit do
               sha256: :crypto.hash(:sha256, attrs.content) |> Base.encode16(case: :lower),
               byte_size: byte_size(attrs.content)
             },
-            opts
+            write_opts(tenant, actor)
           )
 
         enqueue(tenant, upload, Map.get(attrs, :document_type_hint))
-        {:created, upload}
+        {:ok, upload}
 
-      {:error, _reason} = error ->
-        # The unique index on the reference settles concurrent deposits: the loser reads the winner.
-        case get_by_external_reference(tenant, attrs.external_reference) do
-          %Upload{} = upload -> {:existing, upload}
-          nil -> error
-        end
+      {:error, _reason} ->
+        {:error, :storage_unavailable}
     end
   end
+
+  # documents:write is checked by deposit/3; the generic Upload policy would demand finance:write.
+  defp write_opts(tenant, actor), do: [tenant: tenant.id, actor: actor, authorize?: false]
 
   defp insert(tenant, attrs, meta, opts) do
     Import.create_upload(

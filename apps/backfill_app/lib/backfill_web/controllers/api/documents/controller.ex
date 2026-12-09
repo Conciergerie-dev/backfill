@@ -63,6 +63,14 @@ defmodule BackfillWeb.Api.Documents.Controller do
           "Document extraction is not configured on this server"
         )
 
+      {:error, :storage_unavailable} ->
+        error(
+          conn,
+          :service_unavailable,
+          "storage_unavailable",
+          "The document could not be stored, retry later"
+        )
+
       {:error, :forbidden} ->
         error(conn, :forbidden, "forbidden", "This endpoint requires the documents:write scope")
 

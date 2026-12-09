@@ -38,6 +38,18 @@ defmodule Backfill.Inbox.DocumentDirectionTest do
     assert DocumentDirection.infer(extracted, @tenant) == :purchase
   end
 
+  test "a short vendor name matching part of the company name is not the company" do
+    extracted = %{"vendor_name" => "Dev", "customer_name" => "Jean Martin"}
+    assert DocumentDirection.infer(extracted, @tenant) == :purchase
+  end
+
+  test "a name inside another word does not match" do
+    tenant = %{name: "Art", legal_name: nil}
+
+    assert DocumentDirection.infer(%{"vendor_name" => "Martin", "customer_name" => "X"}, tenant) ==
+             :purchase
+  end
+
   test "a missing legal name and empty extracted names do not match" do
     tenant = %{name: "Conciergerie", legal_name: nil}
 

@@ -10,7 +10,7 @@ defmodule Backfill.Inbox.DocumentDirection do
 
   @spec infer(map(), %{name: String.t(), legal_name: String.t() | nil}) :: :sale | :purchase
   def infer(extracted, tenant) do
-    names = [tenant.name, tenant.legal_name] |> Enum.map(&normalize/1) |> Enum.reject(&(&1 == ""))
+    names = [tenant.name, tenant.legal_name] |> Enum.map(&words/1) |> Enum.reject(&(&1 == []))
 
     if matches?(extracted["vendor_name"], names) and
          not matches?(extracted["customer_name"], names),
@@ -18,12 +18,21 @@ defmodule Backfill.Inbox.DocumentDirection do
        else: :purchase
   end
 
+  # Whole words only: the party is the start of a company name ("Conciergerie" for "Conciergerie Dev"),
+  # or contains a company name ("Conciergerie Dev Paris"); "Dev" alone is not the company.
   defp matches?(party, names) do
-    case normalize(party) do
-      "" -> false
-      party -> Enum.any?(names, &(String.contains?(&1, party) or String.contains?(party, &1)))
+    case words(party) do
+      [] -> false
+      party -> Enum.any?(names, &(List.starts_with?(&1, party) or contains_run?(party, &1)))
     end
   end
+
+  defp contains_run?(words, run) when length(words) < length(run), do: false
+
+  defp contains_run?([_ | rest] = words, run),
+    do: List.starts_with?(words, run) or contains_run?(rest, run)
+
+  defp words(name), do: name |> normalize() |> String.split()
 
   defp normalize(name) when is_binary(name) do
     name

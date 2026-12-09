@@ -86,13 +86,22 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
     |> assign(:customers, customers)
     |> assign(:items, items)
     |> assign(:selected_customer, selected_customer)
-    |> assign(:expense_accounts, [])
+    |> assign(:expense_accounts, expense_account_options(tenant_id, metadata))
     |> assign(:revenue_accounts, revenue_account_options)
     |> assign(:transfer_accounts, [])
     |> assign(:categorize_form, %{})
     |> assign(:document_preview_url, preview_url)
     |> assign(:document_preview_content_type, metadata["content_type"])
   end
+
+  defp expense_account_options(tenant_id, %{"document_type" => "invoice"}) do
+    case Ledger.list_accounts_by_type("expense", tenant: tenant_id) do
+      {:ok, accounts} -> Enum.filter(accounts, & &1.active)
+      _ -> []
+    end
+  end
+
+  defp expense_account_options(_tenant_id, _metadata), do: []
 
   defp bank_statement_review_data(tenant_id, metadata) do
     accounts =
@@ -532,6 +541,54 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
     end
   end
 
+  def handle_approve(%{"action" => "create_vendor_bill"} = params, socket) do
+    metadata = socket.assigns.detail.metadata || %{}
+    total = review_value(params, metadata, "total_amount")
+    bill_date = review_value(params, metadata, "invoice_date")
+
+    payload = %{
+      "vendor_name" => review_value(params, metadata, "vendor_name"),
+      "document_number" => review_value(params, metadata, "invoice_number"),
+      "currency" => review_value(params, metadata, "currency"),
+      "total_amount" => total,
+      "bill_date" => bill_date,
+      "due_date" => presence(params["due_date"]) || metadata["due_date"],
+      "lines" => [
+        %{
+          "line_key" => "document-review-line-1",
+          "description" => review_value(params, metadata, "vendor_name") || "Supplier bill",
+          "amount" => total,
+          "account_id" => presence(params["expense_account_id"])
+        }
+      ]
+    }
+
+    approve_and_report(socket, params, :vendor_bill, payload, "Bill")
+  end
+
+  def handle_approve(%{"action" => "create_quote"} = params, socket) do
+    metadata = socket.assigns.detail.metadata || %{}
+    total = review_value(params, metadata, "total_amount")
+
+    payload = %{
+      "customer_name" => review_value(params, metadata, "customer_name"),
+      "document_number" => review_value(params, metadata, "quote_number"),
+      "currency" => review_value(params, metadata, "currency"),
+      "total_amount" => total,
+      "issued_at" => presence(params["quote_date"]) || metadata["quote_date"],
+      "expires_at" => presence(params["expiry_date"]) || metadata["expiry_date"],
+      "lines" => [
+        %{
+          "line_key" => "document-review-line-1",
+          "description" => "Quote total",
+          "amount" => total
+        }
+      ]
+    }
+
+    approve_and_report(socket, params, :quote, payload, "Quote")
+  end
+
   def handle_approve(%{"action" => "import_transactions"} = params, socket) do
     tenant = socket.assigns.tenant
     user_id = socket.assigns.current_user.id
@@ -621,6 +678,31 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
   # ============================================================================
   # Private Helpers
   # ============================================================================
+
+  defp approve_and_report(socket, params, kind, payload, label) do
+    case approve_document(
+           socket.assigns.detail,
+           params,
+           kind,
+           payload,
+           socket.assigns.actor,
+           socket
+         ) do
+      {:ok, _result} ->
+        {:noreply,
+         socket
+         |> put_flash(:success, "#{label} created successfully")
+         |> load_tasks_and_advance()}
+
+      {:error, reason} ->
+        {:noreply,
+         put_flash(
+           socket,
+           :error,
+           "Failed to create #{String.downcase(label)}. #{approval_error_message(reason)}"
+         )}
+    end
+  end
 
   defp prepare_expense_approval(params, socket) do
     tenant = socket.assigns.tenant
@@ -747,7 +829,9 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
       reason
       when reason in [
              :document_approval_invoice_lines_required,
-             :document_approval_expense_lines_required
+             :document_approval_expense_lines_required,
+             :document_approval_vendor_bill_lines_required,
+             :document_approval_quote_lines_required
            ] ->
         "Add at least one line item."
 
@@ -758,6 +842,9 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
              :document_approval_request_invalid
            ] ->
         "Your session could not be verified. Refresh the page and try again."
+
+      :document_approval_party_required ->
+        "Enter the vendor or customer name."
 
       reason ->
         Logger.warning("Document approval failed: #{inspect(reason)}")

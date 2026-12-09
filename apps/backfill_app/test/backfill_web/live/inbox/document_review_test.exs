@@ -49,6 +49,111 @@ defmodule BackfillWeb.InboxLive.DocumentReviewTest do
              "This file will be attached to the new expense."
   end
 
+  describe "purchase and quote review" do
+    @tenant %{name: "Conciergerie", legal_name: "Conciergerie Dev SAS"}
+    @expense_accounts [%{id: "acct-expense", name: "Office expenses", code: "6000"}]
+
+    test "an invoice billed to the company opens the supplier bill form" do
+      doc =
+        render_purchase(
+          metadata("invoice", %{
+            "vendor_name" => "OVH",
+            "customer_name" => "CONCIERGERIE DEV",
+            "invoice_date" => "2026-12-01",
+            "due_date" => "2026-12-31",
+            "total_amount" => "24.00"
+          })
+        )
+
+      assert checked?(doc, "doc-review-direction-purchase")
+      refute checked?(doc, "doc-review-direction-sale")
+      assert action(doc) == "create_vendor_bill"
+      assert value(doc, "doc-review-due-date") == "2026-12-31"
+      assert value(doc, "doc-review-vendor-name") == "OVH"
+      refute doc |> LazyHTML.query("#doc-review-expense-account") |> Enum.empty?()
+    end
+
+    test "an invoice issued by the company keeps the sales invoice form" do
+      doc =
+        render_purchase(
+          metadata("invoice", %{
+            "vendor_name" => "Conciergerie Dev SAS",
+            "customer_name" => "Client X"
+          })
+        )
+
+      assert checked?(doc, "doc-review-direction-sale")
+      assert action(doc) == "create_invoice"
+    end
+
+    test "the reviewer can switch an invoice to a supplier bill" do
+      doc =
+        render_purchase(
+          metadata("invoice", %{"vendor_name" => "Conciergerie", "customer_name" => "Client"}),
+          %{"direction" => "purchase"}
+        )
+
+      assert action(doc) == "create_vendor_bill"
+    end
+
+    test "a quote issued by the company opens the quote form" do
+      doc =
+        render_purchase(
+          metadata("quote", %{
+            "vendor_name" => "Conciergerie Dev SAS",
+            "customer_name" => "Client X",
+            "quote_number" => "D-2026-014",
+            "expiry_date" => "2026-12-20"
+          })
+        )
+
+      assert action(doc) == "create_quote"
+      assert value(doc, "doc-review-customer-name") == "Client X"
+      assert value(doc, "doc-review-expires-at") == "2026-12-20"
+    end
+
+    test "a received quote is kept as a document without a create action" do
+      metadata =
+        metadata("quote", %{"vendor_name" => "Plombier", "customer_name" => "Conciergerie"})
+
+      doc = render_purchase(metadata)
+
+      assert doc |> LazyHTML.query("input[name=action]") |> Enum.empty?()
+      assert text(doc) =~ "Received quote — kept as a document"
+
+      footer =
+        render_component(&DocumentReview.footer_actions/1,
+          task: %{id: Ecto.UUID.generate(), metadata: metadata},
+          tenant: @tenant,
+          document_form: %{}
+        )
+        |> LazyHTML.from_fragment()
+
+      assert footer |> LazyHTML.query("button[type=submit]") |> Enum.empty?()
+      assert text(footer) =~ "Dismiss"
+    end
+  end
+
+  defp render_purchase(metadata, document_form \\ %{}) do
+    render_component(&DocumentReview.document_review_form/1,
+      task: %{id: Ecto.UUID.generate(), metadata: metadata},
+      tenant: @tenant,
+      expense_accounts: @expense_accounts,
+      document_form: document_form,
+      line_items: []
+    )
+    |> LazyHTML.from_fragment()
+  end
+
+  defp checked?(doc, id),
+    do: doc |> LazyHTML.query("##{id}[checked]") |> Enum.empty?() |> Kernel.not()
+
+  defp action(doc),
+    do: doc |> LazyHTML.query("input[name=action]") |> LazyHTML.attribute("value") |> List.first()
+
+  defp value(doc, id),
+    do: doc |> LazyHTML.query("##{id}") |> LazyHTML.attribute("value") |> List.first()
+
   defp render_review(metadata, line_items) do
     render_component(&DocumentReview.document_review_form/1,
       task: %{id: Ecto.UUID.generate(), metadata: metadata},

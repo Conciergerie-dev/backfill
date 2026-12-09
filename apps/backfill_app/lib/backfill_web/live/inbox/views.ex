@@ -115,6 +115,8 @@ defmodule BackfillWeb.InboxLive.Views do
             <DocumentReview.footer_actions
               task={@detail}
               selected_transaction_ids={@selected_transaction_ids}
+              tenant={@tenant}
+              document_form={@document_form}
             />
           <% :import_error -> %>
             <.import_error_footer_actions

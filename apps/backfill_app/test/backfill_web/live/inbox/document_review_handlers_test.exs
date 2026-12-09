@@ -14,7 +14,7 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlersTest do
   alias Backfill.Inbox.TaskGenerator
   alias Backfill.LedgerCI.CanonicalJSON
   alias Backfill.Resources.CanonicalMutation
-  alias Backfill.Resources.Finance.{Account, Expense, Invoice}
+  alias Backfill.Resources.Finance.{Account, Expense, Invoice, Quote, VendorBill}
   alias Backfill.Storage
   alias Backfill.TenantsFixtures
   alias Backfill.Test.TenantRecords
@@ -541,6 +541,78 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlersTest do
     end
   end
 
+  describe "supplier bill and quote approval" do
+    test "create_vendor_bill creates an approved bill for the vendor with the source file" do
+      tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
+      {user, _tenant, tenant_user} = AccountsFixtures.user_with_tenant_fixture(%{tenant: tenant})
+      actor = Actor.new(user, tenant, tenant_user)
+      expense_account = account_by_slot!(tenant, "expense")
+
+      {task, _upload} =
+        document_task!(tenant, %{
+          "document_type" => "invoice",
+          "vendor_name" => "OVH",
+          "invoice_date" => "2026-12-01",
+          "total_amount" => "24.00",
+          "currency" => "EUR"
+        })
+
+      socket = review_socket(tenant, user, actor, task)
+
+      assert {:noreply, _updated} =
+               DocumentReviewHandlers.handle_approve(
+                 %{
+                   "action" => "create_vendor_bill",
+                   "task_id" => task.id,
+                   "vendor_name" => "OVH",
+                   "invoice_number" => "F-77",
+                   "invoice_date" => "2026-12-01",
+                   "due_date" => "",
+                   "total_amount" => "24.00",
+                   "currency" => "EUR",
+                   "expense_account_id" => expense_account.id
+                 },
+                 socket
+               )
+
+      assert_receive :reload_and_advance
+      assert [bill] = TenantRecords.all(tenant.id, from(row in VendorBill))
+      assert Decimal.equal?(bill.total_amount, Decimal.new("24.00"))
+      assert bill.due_date == ~D[2026-12-01]
+      assert Inbox.get_task!(task.id, tenant: tenant.id, actor: actor).status == :resolved
+    end
+
+    test "create_quote creates a quote for the named customer" do
+      tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
+      {user, _tenant, tenant_user} = AccountsFixtures.user_with_tenant_fixture(%{tenant: tenant})
+      actor = Actor.new(user, tenant, tenant_user)
+
+      {task, _upload} =
+        document_task!(tenant, %{"document_type" => "quote", "total_amount" => "4200.00"})
+
+      socket = review_socket(tenant, user, actor, task)
+
+      assert {:noreply, _updated} =
+               DocumentReviewHandlers.handle_approve(
+                 %{
+                   "action" => "create_quote",
+                   "task_id" => task.id,
+                   "customer_name" => "Client X",
+                   "quote_number" => "D-14",
+                   "quote_date" => "2026-11-20",
+                   "expiry_date" => "2026-12-20",
+                   "total_amount" => "4200.00",
+                   "currency" => "EUR"
+                 },
+                 socket
+               )
+
+      assert_receive :reload_and_advance
+      assert [quote] = TenantRecords.all(tenant.id, from(row in Quote))
+      assert Decimal.equal?(quote.total_amount, Decimal.new("4200.00"))
+    end
+  end
+
   describe "bank statement import" do
     test "creates canonical journal entries with account IDs, including no-code bank accounts" do
       tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
@@ -658,6 +730,17 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlersTest do
       {:ok, resolved_task} = Inbox.get_task(task.id, tenant: tenant.id)
       assert resolved_task.status == :resolved
     end
+  end
+
+  defp review_socket(tenant, user, actor, task) do
+    socket(%{
+      tenant: tenant,
+      current_user: user,
+      actor: actor,
+      detail: task,
+      inbox_request_id: "handler-purchase-#{Ecto.UUID.generate()}",
+      inbox_session_digest: String.duplicate("c", 64)
+    })
   end
 
   defp socket(assigns) do

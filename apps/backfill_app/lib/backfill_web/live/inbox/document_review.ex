@@ -4,8 +4,8 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
   @moduledoc """
   Pure function components for document review UI in the inbox.
 
-  Renders form variants for invoice, receipt, bank statement, and extraction-failed
-  document types, plus a sticky footer with action buttons.
+  Renders form variants for invoice (sales or supplier bill), quote, receipt, bank
+  statement, and extraction-failed document types, plus a sticky footer with action buttons.
   """
   use Phoenix.Component
 
@@ -13,6 +13,7 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
   import BackfillWeb.CoreComponents, only: [icon: 1]
 
   alias Backfill.DocumentExtractionEvidence
+  alias Backfill.Inbox.DocumentDirection
   alias BackfillWeb.Components.LineItemsColumns
   alias BackfillWeb.Components.LineItemsEditor
   alias BackfillWeb.Components.LineItemsGrid
@@ -43,6 +44,8 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
   attr(:line_column_picker_open, :boolean, default: false)
   attr(:selected_customer, :any, default: nil)
   attr(:revenue_accounts, :list, default: [])
+  attr(:expense_accounts, :list, default: [])
+  attr(:tenant, :any, default: nil)
 
   def document_review_form(assigns) do
     metadata = assigns.task.metadata || %{}
@@ -59,11 +62,37 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
         DocumentFormHelpers.currency_options(assigns, historical_currency)
       )
 
-    case document_type do
-      "invoice" -> invoice_form(assigns)
-      "receipt" -> receipt_form(assigns)
-      "bank_statement" -> bank_statement_form(assigns)
+    assigns =
+      assign(assigns, :direction, direction(assigns.task, assigns.tenant, assigns.document_form))
+
+    case {document_type, assigns.direction} do
+      {"invoice", :purchase} -> vendor_bill_form(assigns)
+      {"invoice", :sale} -> invoice_form(assigns)
+      {"quote", :sale} -> quote_form(assigns)
+      {"quote", :purchase} -> received_quote_form(assigns)
+      {"receipt", _} -> receipt_form(assigns)
+      {"bank_statement", _} -> bank_statement_form(assigns)
       _ -> extraction_failed_form(assigns)
+    end
+  end
+
+  @doc "Whether the reviewed invoice or quote is a sale or a purchase: the reviewer's choice, else inferred."
+  def direction(task, tenant, document_form) do
+    case (document_form || %{})["direction"] do
+      "purchase" ->
+        :purchase
+
+      "sale" ->
+        :sale
+
+      _ when is_nil(tenant) ->
+        :sale
+
+      _ ->
+        DocumentDirection.infer(task.metadata || %{}, %{
+          name: tenant.name,
+          legal_name: Map.get(tenant, :legal_name)
+        })
     end
   end
 
@@ -72,11 +101,17 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
   """
   attr(:task, :map, required: true)
   attr(:selected_transaction_ids, :any, default: MapSet.new())
+  attr(:tenant, :any, default: nil)
+  attr(:document_form, :map, default: %{})
 
   def footer_actions(assigns) do
     metadata = assigns.task.metadata || %{}
     document_type = metadata["document_type"] || "unknown"
-    assigns = assign(assigns, :document_type, document_type)
+
+    assigns =
+      assigns
+      |> assign(:document_type, document_type)
+      |> assign(:direction, direction(assigns.task, assigns.tenant, assigns.document_form))
 
     ~H"""
     <div class="flex items-center justify-end gap-2">
@@ -86,7 +121,12 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
       <%= case @document_type do %>
         <% "invoice" -> %>
           <button type="submit" form="doc-review-form" class="btn btn-primary btn-sm">
-            <.icon name="hero-check" class="size-4" /> Create Invoice
+            <.icon name="hero-check" class="size-4" />
+            {if @direction == :purchase, do: "Create Bill", else: "Create Invoice"}
+          </button>
+        <% "quote" -> %>
+          <button :if={@direction == :sale} type="submit" form="doc-review-form" class="btn btn-primary btn-sm">
+            <.icon name="hero-check" class="size-4" /> Create Quote
           </button>
         <% "receipt" -> %>
           <button type="submit" form="doc-review-form" class="btn btn-primary btn-sm">
@@ -187,6 +227,7 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
       <form id="doc-review-form" phx-submit="approve_document" phx-change="document_form_change" class="space-y-5">
         <input type="hidden" name="action" value="create_invoice" />
         <input type="hidden" name="task_id" value={@task.id} />
+        <.direction_selector direction={@direction} />
 
         <%!-- Customer Card --%>
         <div class="bg-base-100 rounded-lg border border-neutral p-4">
@@ -344,6 +385,190 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
       </form>
     </div>
     """
+  end
+
+  attr(:direction, :atom, required: true)
+
+  defp direction_selector(assigns) do
+    ~H"""
+    <div id="doc-review-direction" class="flex items-center gap-4 text-sm" role="radiogroup" aria-label="Document direction">
+      <label class="flex items-center gap-2 cursor-pointer">
+        <input type="radio" id="doc-review-direction-sale" name="direction" value="sale" class="radio radio-sm" checked={@direction == :sale} />
+        Sales invoice
+      </label>
+      <label class="flex items-center gap-2 cursor-pointer">
+        <input type="radio" id="doc-review-direction-purchase" name="direction" value="purchase" class="radio radio-sm" checked={@direction == :purchase} />
+        Supplier bill
+      </label>
+    </div>
+    """
+  end
+
+  defp vendor_bill_form(assigns) do
+    assigns =
+      assign(
+        assigns,
+        :selected_expense_account,
+        assigns.document_form["expense_account_id"] ||
+          Enum.find_value(assigns.expense_accounts, &(Map.get(&1, :slot) == "expense" && &1.id))
+      )
+
+    ~H"""
+    <div class="space-y-5">
+      <div class="flex items-center gap-2">
+        <.icon name="hero-document-magnifying-glass" class="size-5 text-teal-600" />
+        <h3 class="text-sm font-semibold text-base-content">Supplier Bill Extraction</h3>
+        <.confidence_badge confidence={@metadata["confidence"]} />
+        <span class="text-xs text-base-content/40 ml-auto">{@metadata["filename"]}</span>
+      </div>
+
+      <form id="doc-review-form" phx-submit="approve_document" phx-change="document_form_change" class="space-y-5">
+        <input type="hidden" name="action" value="create_vendor_bill" />
+        <input type="hidden" name="task_id" value={@task.id} />
+        <.direction_selector direction={@direction} />
+
+        <div class="bg-base-100 rounded-lg border border-neutral p-4">
+          <div class="grid grid-cols-2 gap-4">
+            <div>
+              <label for="doc-review-vendor-name" class="block text-sm font-medium text-base-content mb-1">Vendor</label>
+              <input type="text" id="doc-review-vendor-name" name="vendor_name"
+                value={@document_form["vendor_name"] || @metadata["vendor_name"]}
+                class="input input-bordered input-sm w-full" />
+            </div>
+            <div>
+              <label for="doc-review-bill-number" class="block text-sm font-medium text-base-content mb-1">Bill #</label>
+              <input type="text" id="doc-review-bill-number" name="invoice_number"
+                value={@document_form["invoice_number"] || @metadata["invoice_number"]}
+                class="input input-bordered input-sm w-full" />
+            </div>
+            <div>
+              <label for="doc-review-bill-date" class="block text-sm font-medium text-base-content mb-1">Bill Date</label>
+              <input type="date" id="doc-review-bill-date" name="invoice_date"
+                value={@document_form["invoice_date"] || @metadata["invoice_date"]}
+                class="input input-bordered input-sm w-full" />
+            </div>
+            <div>
+              <label for="doc-review-due-date" class="block text-sm font-medium text-base-content mb-1">Due Date</label>
+              <input type="date" id="doc-review-due-date" name="due_date"
+                value={@document_form["due_date"] || @metadata["due_date"] || @metadata["invoice_date"]}
+                class="input input-bordered input-sm w-full" />
+            </div>
+            <div>
+              <label for="doc-review-total" class="block text-sm font-medium text-base-content mb-1">Total Amount</label>
+              <input type="number" step="0.01" id="doc-review-total" name="total_amount"
+                value={@document_form["total_amount"] || @metadata["total_amount"]}
+                class="input input-bordered input-sm w-full" />
+            </div>
+            <div>
+              <label for="doc-review-currency" class="block text-sm font-medium text-base-content mb-1">Currency</label>
+              <select id="doc-review-currency" name="currency" class="select select-bordered select-sm w-full">
+                <%= for {label, code} <- @currency_options do %>
+                  <option value={code} selected={@historical_currency == code}>{label}</option>
+                <% end %>
+              </select>
+            </div>
+            <div class="col-span-2">
+              <label for="doc-review-expense-account" class="block text-sm font-medium text-base-content mb-1">Expense Account</label>
+              <select id="doc-review-expense-account" name="expense_account_id" class="select select-bordered select-sm w-full">
+                <%= for account <- @expense_accounts do %>
+                  <option value={account.id} selected={@selected_expense_account == account.id}>
+                    {account_label(account)}
+                  </option>
+                <% end %>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <.source_attachment metadata={@metadata} record_label="bill" />
+      </form>
+    </div>
+    """
+  end
+
+  defp quote_form(assigns) do
+    ~H"""
+    <div class="space-y-5">
+      <div class="flex items-center gap-2">
+        <.icon name="hero-document-magnifying-glass" class="size-5 text-teal-600" />
+        <h3 class="text-sm font-semibold text-base-content">Quote Extraction</h3>
+        <.confidence_badge confidence={@metadata["confidence"]} />
+        <span class="text-xs text-base-content/40 ml-auto">{@metadata["filename"]}</span>
+      </div>
+
+      <form id="doc-review-form" phx-submit="approve_document" phx-change="document_form_change" class="space-y-5">
+        <input type="hidden" name="action" value="create_quote" />
+        <input type="hidden" name="task_id" value={@task.id} />
+
+        <div class="bg-base-100 rounded-lg border border-neutral p-4">
+          <div class="grid grid-cols-2 gap-4">
+            <div>
+              <label for="doc-review-customer-name" class="block text-sm font-medium text-base-content mb-1">Customer</label>
+              <input type="text" id="doc-review-customer-name" name="customer_name"
+                value={@document_form["customer_name"] || @metadata["customer_name"]}
+                class="input input-bordered input-sm w-full" />
+            </div>
+            <div>
+              <label for="doc-review-quote-number" class="block text-sm font-medium text-base-content mb-1">Quote #</label>
+              <input type="text" id="doc-review-quote-number" name="quote_number"
+                value={@document_form["quote_number"] || @metadata["quote_number"]}
+                class="input input-bordered input-sm w-full" />
+            </div>
+            <div>
+              <label for="doc-review-issued-at" class="block text-sm font-medium text-base-content mb-1">Quote Date</label>
+              <input type="date" id="doc-review-issued-at" name="quote_date"
+                value={@document_form["quote_date"] || @metadata["quote_date"]}
+                class="input input-bordered input-sm w-full" />
+            </div>
+            <div>
+              <label for="doc-review-expires-at" class="block text-sm font-medium text-base-content mb-1">Expires</label>
+              <input type="date" id="doc-review-expires-at" name="expiry_date"
+                value={@document_form["expiry_date"] || @metadata["expiry_date"]}
+                class="input input-bordered input-sm w-full" />
+            </div>
+            <div>
+              <label for="doc-review-quote-total" class="block text-sm font-medium text-base-content mb-1">Total Amount</label>
+              <input type="number" step="0.01" id="doc-review-quote-total" name="total_amount"
+                value={@document_form["total_amount"] || @metadata["total_amount"]}
+                class="input input-bordered input-sm w-full" />
+            </div>
+            <div>
+              <label for="doc-review-quote-currency" class="block text-sm font-medium text-base-content mb-1">Currency</label>
+              <select id="doc-review-quote-currency" name="currency" class="select select-bordered select-sm w-full">
+                <%= for {label, code} <- @currency_options do %>
+                  <option value={code} selected={@historical_currency == code}>{label}</option>
+                <% end %>
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <.source_attachment metadata={@metadata} record_label="quote" />
+      </form>
+    </div>
+    """
+  end
+
+  defp received_quote_form(assigns) do
+    ~H"""
+    <div class="space-y-4">
+      <div class="flex items-center gap-2">
+        <.icon name="hero-document-text" class="size-5 text-teal-600" />
+        <h3 class="text-sm font-semibold text-base-content">Received quote — kept as a document</h3>
+      </div>
+      <p class="text-sm text-base-content/70">
+        {@metadata["vendor_name"] || "A supplier"} sent this quote. Backfill only records quotes the company issues;
+        dismiss this task once you have read it.
+      </p>
+    </div>
+    """
+  end
+
+  defp account_label(account) do
+    case Map.get(account, :code) do
+      code when code in [nil, ""] -> account.name
+      code -> "#{code} · #{account.name}"
+    end
   end
 
   defp receipt_form(assigns) do

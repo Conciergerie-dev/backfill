@@ -5,6 +5,7 @@ defmodule BackfillWeb.Plugs.CompanyParamTest do
 
   alias Backfill.Domains.Platform
   alias Backfill.TenantsFixtures
+  alias BackfillWeb.Plugs.CompanyParam
 
   describe "logged in" do
     setup :register_and_log_in_user
@@ -59,7 +60,7 @@ defmodule BackfillWeb.Plugs.CompanyParamTest do
         |> Map.put(:request_path, "//evil.example/inbox")
         |> Plug.Test.init_test_session(%{})
         |> Plug.Conn.assign(:current_user, user)
-        |> BackfillWeb.Plugs.CompanyParam.call([])
+        |> CompanyParam.call([])
 
       assert redirected_to(conn) == "/dashboard"
     end

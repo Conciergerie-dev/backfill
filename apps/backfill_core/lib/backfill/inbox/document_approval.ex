@@ -2,7 +2,7 @@
 
 defmodule Backfill.Inbox.DocumentApproval do
   @moduledoc """
-  Authenticates and commits one extracted Invoice or Expense review.
+  Authenticates and commits one extracted Invoice, Expense, Vendor Bill or Quote review.
 
   Approval runs under one tenant transaction. It locks and re-authenticates the
   inbox task, upload, current blob, extraction envelope, actor membership, UUID
@@ -16,14 +16,16 @@ defmodule Backfill.Inbox.DocumentApproval do
   alias Backfill.Accounts.User
   alias Backfill.Actor
   alias Backfill.DocumentExtractionEvidence
-  alias Backfill.Domains.{Document, Finance, Inbox}
+  alias Backfill.Domains.{Document, Finance, Inbox, Ledger}
   alias Backfill.Inbox.DocumentApproval.Evidence
 
   alias Backfill.Inbound.Finance.{
     ExpenseReactor,
     ExpenseWorkflow,
     InvoiceReactor,
-    InvoiceWorkflow
+    InvoiceWorkflow,
+    QuoteWorkflow,
+    VendorBillWorkflow
   }
 
   alias Backfill.LedgerCI.CanonicalJSON
@@ -33,7 +35,7 @@ defmodule Backfill.Inbox.DocumentApproval do
   alias Backfill.Repo
   alias Backfill.Resources.{Attachment, CanonicalMutation, CanonicalVersion}
   alias Backfill.Resources.Finance.{Account, Customer, Vendor}
-  alias Backfill.Resources.Finance.{Expense, Invoice}
+  alias Backfill.Resources.Finance.{Expense, Invoice, Quote, VendorBill}
   alias Backfill.Resources.Inbox.Task
   alias Backfill.Resources.{Tenant, TenantUser}
   alias Backfill.Resources.Upload
@@ -44,6 +46,8 @@ defmodule Backfill.Inbox.DocumentApproval do
   @schema_version Evidence.schema_version()
   @completion_key "document_approval_completion"
   @kinds [:invoice, :expense]
+  # Fork: created through their UI workflows, without signed document-review evidence.
+  @direct_kinds [:vendor_bill, :quote]
 
   @type request_identity :: %{
           required(:request_id) => String.t(),
@@ -68,6 +72,21 @@ defmodule Backfill.Inbox.DocumentApproval do
         actor,
         request_identity
       )
+    end
+  end
+
+  def approve(tenant, task_id, kind, reviewed_payload, actor, request_identity)
+      when kind in @direct_kinds and is_binary(task_id) and is_map(reviewed_payload) and
+             is_map(request_identity) do
+    with :ok <- validate_actor(actor, tenant.id),
+         :ok <- validate_request_identity(request_identity) do
+      TenantContext.with(tenant.id, fn ->
+        Repo.transaction(fn ->
+          Repo.put_tenant(tenant.id)
+          finish_approval(approve_direct_locked(tenant, task_id, kind, reviewed_payload, actor))
+        end)
+        |> Repo.unwrap_transaction()
+      end)
     end
   end
 
@@ -214,6 +233,247 @@ defmodule Backfill.Inbox.DocumentApproval do
     end
   end
 
+  defp approve_direct_locked(tenant, task_id, kind, reviewed_payload, actor) do
+    with {:ok, tenant, actor} <-
+           reconstruct_actor(tenant.id, Actor.user_id(actor), Actor.tenant_user_id(actor)),
+         %Task{} = task <- lock_task(tenant.id, task_id),
+         %Upload{} = upload <- lock_upload(tenant.id, task.source_id),
+         {:ok, verified} <- DocumentExtractionEvidence.verify(task, upload),
+         :ok <- verify_document_kind(kind, verified.result),
+         {:ok, blob} <- verify_blob(upload),
+         :ok <- verify_task_state(task, kind, actor),
+         command_key = command_key(task, kind, verified.authority),
+         payload = prepare_direct_payload(reviewed_payload, tenant, task, kind),
+         {:ok, result} <- direct_target(tenant, task, kind, payload, actor, command_key),
+         :ok <- attach_source_file(tenant.id, kind, upload, blob, result, actor),
+         {:ok, _task} <- resolve_direct_task(task, kind, result, actor, tenant.id, command_key) do
+      {:ok, result}
+    else
+      nil -> {:error, :document_approval_authority_missing}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp prepare_direct_payload(payload, tenant, task, kind) do
+    payload
+    |> Map.put("source_system", "ui")
+    |> Map.put("source_id", "document-review:#{task.id}:#{kind}")
+    |> ConnectionDefaults.put_api_connection_id(tenant)
+  end
+
+  # The UI surface rewrites source_id, so a retry finds its record through the completion state.
+  defp direct_target(tenant, task, kind, payload, actor, command_key) do
+    completion = get_in(task.metadata || %{}, [@completion_key, "state"]) || %{}
+
+    cond do
+      task.status in [:open, :in_progress] ->
+        create_direct(tenant, task, kind, payload, actor, command_key)
+
+      completion["document_kind"] == Atom.to_string(kind) and
+          completed_record?(tenant.id, kind, completion["document_id"]) ->
+        {:ok, %{document_id: completion["document_id"]}}
+
+      true ->
+        {:error, :document_approval_target_changed}
+    end
+  end
+
+  defp completed_record?(tenant_id, kind, document_id) when is_binary(document_id) do
+    resource = if kind == :vendor_bill, do: VendorBill, else: Quote
+
+    resource
+    |> where([row], row.tenant_id == ^tenant_id and row.id == ^document_id)
+    |> lock("FOR SHARE")
+    |> Repo.exists?()
+  end
+
+  defp completed_record?(_tenant_id, _kind, _document_id), do: false
+
+  defp create_direct(tenant, task, :vendor_bill, payload, actor, command_key) do
+    lines = Map.get(payload, "lines", [])
+
+    with true <- valid_lines?(lines) || {:error, :document_approval_vendor_bill_lines_required},
+         {:ok, _accounts} <- authorize_accounts(tenant.id, Enum.map(lines, & &1["account_id"])),
+         {:ok, vendor} <-
+           ensure_party(tenant, task, Vendor, payload["vendor_id"], payload["vendor_name"], actor) do
+      bill_date = presence(payload["bill_date"])
+
+      workflow_payload =
+        payload
+        |> Map.take(
+          ~w(source_system source_id connection_id document_number currency total_amount)
+        )
+        |> Map.merge(%{
+          "bill_id" => payload["source_id"],
+          "vendor_id" => vendor.id,
+          "document_date" => bill_date,
+          "effective_date" => bill_date,
+          "bill_date" => bill_date,
+          "due_date" => presence(payload["due_date"]) || bill_date,
+          "status" => "approved",
+          "approval_status" => "approved",
+          "lines" => Enum.map(lines, &direct_line(&1, ["account_id"]))
+        })
+
+      VendorBillWorkflow.process(
+        tenant,
+        workflow_payload,
+        direct_opts(:vendor_bill, actor, command_key)
+      )
+    end
+  end
+
+  defp create_direct(tenant, task, :quote, payload, actor, command_key) do
+    lines = Map.get(payload, "lines", [])
+
+    with true <- valid_lines?(lines) || {:error, :document_approval_quote_lines_required},
+         {:ok, customer} <-
+           ensure_party(
+             tenant,
+             task,
+             Customer,
+             payload["customer_id"],
+             payload["customer_name"],
+             actor
+           ) do
+      workflow_payload =
+        payload
+        |> Map.take(
+          ~w(source_system source_id connection_id document_number currency total_amount issued_at expires_at)
+        )
+        |> Map.merge(%{
+          "issued_at" => datetime(payload["issued_at"]),
+          "expires_at" => datetime(payload["expires_at"]),
+          "quote_id" => payload["source_id"],
+          "customer_id" => customer.id,
+          "approval_status" => "draft",
+          "lines" => Enum.map(lines, &direct_line(&1, []))
+        })
+
+      QuoteWorkflow.process(tenant, workflow_payload, direct_opts(:quote, actor, command_key))
+    end
+  end
+
+  defp valid_lines?(lines), do: is_list(lines) and lines != [] and Enum.all?(lines, &is_map/1)
+
+  defp direct_line(line, extra_keys) do
+    amount = line["amount"]
+
+    line
+    |> Map.take(["line_key", "description", "amount" | extra_keys])
+    |> Map.merge(%{
+      "line_type" => "product",
+      "quantity" => presence(line["quantity"]) || "1",
+      "unit_amount" => presence(line["unit_amount"]) || amount
+    })
+  end
+
+  # A party named on the document but unknown to the company is created like `/v1/vendors` does.
+  defp ensure_party(tenant, task, resource, id, name, actor) do
+    case authorize_party(tenant.id, resource, id, name) do
+      {:ok, nil, _read} when name in [nil, ""] ->
+        {:error, :document_approval_party_required}
+
+      {:ok, nil, _read} ->
+        create_party(tenant, task, resource, name, actor)
+
+      {:ok, entity, _read} ->
+        {:ok, entity}
+
+      {:error, _reason} = error ->
+        error
+    end
+  end
+
+  defp create_party(tenant, task, resource, name, actor) do
+    {suffix, create} =
+      if resource == Vendor,
+        do: {"vendor", &Ledger.create_canonical_vendor/2},
+        else: {"customer", &Finance.create_canonical_customer/2}
+
+    create.(
+      %{
+        tenant_id: tenant.id,
+        canonical: %{
+          "source_system" => "ui",
+          "source_id" => "document-review:#{task.id}:#{suffix}",
+          "name" => name
+        }
+      },
+      tenant: tenant.id,
+      actor: actor
+    )
+  end
+
+  defp direct_opts(kind, actor, command_key) do
+    [
+      actor: actor,
+      actor_provenance: [
+        surface: :ui,
+        action: :create,
+        idempotency_scope: "document-review:#{kind}:create",
+        idempotency_key: command_key,
+        correlation_id: command_key,
+        executor_id: "Backfill.Inbox.DocumentApproval/#{kind}/create"
+      ],
+      quarantine?: false,
+      reactor_async?: false,
+      workflow_tracking?: false
+    ]
+  end
+
+  defp resolve_direct_task(
+         %Task{status: :resolved} = task,
+         _kind,
+         _result,
+         _actor,
+         _tenant_id,
+         _key
+       ),
+       do: {:ok, task}
+
+  defp resolve_direct_task(task, kind, %{document_id: document_id}, actor, tenant_id, command_key) do
+    notes =
+      "document-approval:v1:#{kind}:#{CanonicalJSON.sha256(%{"key" => command_key})}:#{document_id}"
+
+    with %CanonicalVersion{} = version <- lock_target_head(tenant_id, document_id),
+         state = completed_target_state(kind, %{id: document_id}, version, command_key),
+         completion = %{
+           "schema_version" => @schema_version,
+           "state" => state,
+           "digest" => CanonicalJSON.sha256(%{"document_approval_completion" => state})
+         },
+         {:ok, task} <-
+           Inbox.update_task(
+             task,
+             %{metadata: Map.put(task.metadata || %{}, @completion_key, completion)},
+             tenant: tenant_id,
+             actor: actor
+           ) do
+      Inbox.resolve_task(
+        task,
+        %{resolved_by_id: Actor.user_id(actor), resolution_notes: notes},
+        tenant: tenant_id,
+        actor: actor
+      )
+    else
+      nil -> {:error, :document_approval_target_changed}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp datetime(value) when is_binary(value) do
+    case Date.from_iso8601(value) do
+      {:ok, date} -> DateTime.new!(date, ~T[00:00:00]) |> DateTime.to_iso8601()
+      {:error, _reason} -> value
+    end
+  end
+
+  defp datetime(value), do: value
+
+  defp presence(value) when value in [nil, ""], do: nil
+  defp presence(value), do: value
+
   defp lock_task(tenant_id, task_id) do
     Task
     |> where([task], task.tenant_id == ^tenant_id and task.id == ^task_id)
@@ -244,6 +504,8 @@ defmodule Backfill.Inbox.DocumentApproval do
 
   defp verify_document_kind(:invoice, %{"document_type" => "invoice"}), do: :ok
   defp verify_document_kind(:expense, %{"document_type" => "receipt"}), do: :ok
+  defp verify_document_kind(:vendor_bill, %{"document_type" => "invoice"}), do: :ok
+  defp verify_document_kind(:quote, %{"document_type" => "quote"}), do: :ok
   defp verify_document_kind(_kind, _result), do: {:error, :document_approval_kind_changed}
 
   defp verify_task_state(%Task{status: status}, _kind, _actor)
@@ -623,7 +885,7 @@ defmodule Backfill.Inbox.DocumentApproval do
         tenant_id: tenant_id,
         record_type: record_type,
         record_id: document_id,
-        kind: if(kind == :invoice, do: "attachment", else: "receipt"),
+        kind: if(kind == :expense, do: "receipt", else: "attachment"),
         filename: upload.filename,
         content_type: upload.content_type,
         byte_size: byte_size(blob),
@@ -673,6 +935,9 @@ defmodule Backfill.Inbox.DocumentApproval do
       )
     end
   end
+
+  defp attach_inline(kind, _document_id, _attachment, _key, _opts) when kind in @direct_kinds,
+    do: {:ok, nil}
 
   defp attach_inline(:expense, document_id, attachment, key, opts) do
     with {:ok, expense} <- Finance.get_expense(document_id, opts) do

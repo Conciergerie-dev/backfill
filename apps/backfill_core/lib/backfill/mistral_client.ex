@@ -83,6 +83,11 @@ defmodule Backfill.MistralClient do
         Logger.warning("Mistral API error", status: status)
         {:error, {:api_error, status, %{"error" => %{"type" => error_type(status)}}}}
 
+      # A timed-out OCR may still run (and be billed) on Mistral's side: no second request.
+      {:error, %Req.TransportError{reason: :timeout}} ->
+        Logger.warning("Mistral API request timed out")
+        {:error, {:network_error, :provider_unavailable}}
+
       {:error, _reason} when retry_count < @max_retries ->
         Logger.warning("Mistral API network error, retrying", retry_count: retry_count)
         Process.sleep(backoff_ms(retry_count))

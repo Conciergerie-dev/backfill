@@ -129,6 +129,13 @@ defmodule Backfill.MistralClientTest do
     end
   end
 
+  test "a timeout is not retried: the OCR may still be running and billed" do
+    Req.Test.expect(__MODULE__, 1, &Req.Test.transport_error(&1, :timeout))
+
+    assert {:error, {:network_error, :provider_unavailable}} =
+             MistralClient.ocr(%{content_type: "application/pdf", data: "x"})
+  end
+
   test "maps a 429 after the retries to rate_limited" do
     Req.Test.expect(__MODULE__, 4, fn conn ->
       conn

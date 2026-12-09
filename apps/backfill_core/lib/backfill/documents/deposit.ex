@@ -62,6 +62,26 @@ defmodule Backfill.Documents.Deposit do
     end)
   end
 
+  @doc "A deposited document of this tenant by its upload id, nil otherwise."
+  @spec get(map(), String.t()) :: Upload.t() | nil
+  def get(tenant, id) do
+    case Ecto.UUID.cast(id) do
+      {:ok, id} ->
+        Repo.with_tenant(tenant.id, fn ->
+          Upload
+          |> where(
+            [upload],
+            upload.tenant_id == ^tenant.id and upload.id == ^id and
+              fragment("(?->>'external_reference') IS NOT NULL", upload.meta)
+          )
+          |> Repo.one()
+        end)
+
+      :error ->
+        nil
+    end
+  end
+
   defp create(tenant, attrs, actor) do
     meta =
       %{"upload_type" => "document_extraction", "external_reference" => attrs.external_reference}

@@ -96,6 +96,75 @@ defmodule BackfillWeb.Api.Documents.ControllerTest do
     assert TenantRecords.count(client.tenant.id, Upload) == 0
   end
 
+  describe "GET /v1/documents" do
+    test "reads a document by id and by external reference", %{conn: conn, client: client} do
+      %{"id" => id} =
+        conn |> bearer_auth(client) |> post("/v1/documents", body()) |> json_response(201)
+
+      shown =
+        build_conn() |> bearer_auth(client) |> get("/v1/documents/#{id}") |> json_response(200)
+
+      assert shown["id"] == id
+      assert shown["status"] == "processing"
+      assert Map.has_key?(shown, "record_type")
+      assert Map.has_key?(shown, "record_id")
+
+      found =
+        build_conn()
+        |> bearer_auth(client)
+        |> get("/v1/documents", %{"external_reference" => @ref})
+        |> json_response(200)
+
+      assert found["id"] == id
+    end
+
+    test "a finance:read key can read documents", %{conn: conn, client: client} do
+      %{"id" => id} =
+        conn |> bearer_auth(client) |> post("/v1/documents", body()) |> json_response(201)
+
+      reader = api_client_fixture(%{scopes: ["finance:read"], tenant: client.tenant})
+
+      assert build_conn()
+             |> bearer_auth(reader)
+             |> get("/v1/documents/#{id}")
+             |> json_response(200)
+    end
+
+    test "unknown references and other companies' documents are 404", %{
+      conn: conn,
+      client: client
+    } do
+      other = api_client_fixture(%{scopes: ["documents:write"]})
+
+      %{"id" => theirs} =
+        conn |> bearer_auth(other) |> post("/v1/documents", body()) |> json_response(201)
+
+      assert build_conn()
+             |> bearer_auth(client)
+             |> get("/v1/documents/#{theirs}")
+             |> json_response(404)
+
+      assert build_conn()
+             |> bearer_auth(client)
+             |> get("/v1/documents/not-a-uuid")
+             |> json_response(404)
+
+      assert build_conn()
+             |> bearer_auth(client)
+             |> get("/v1/documents", %{"external_reference" => "unknown"})
+             |> json_response(404)
+    end
+
+    test "reading requires documents:write or finance:read", %{conn: conn} do
+      reports = api_client_fixture(%{scopes: ["reports:read"]})
+
+      assert conn
+             |> bearer_auth(reports)
+             |> get("/v1/documents", %{"external_reference" => @ref})
+             |> json_response(403)
+    end
+  end
+
   defp bearer_auth(conn, client) do
     conn
     |> put_req_header("authorization", "Bearer #{client.token}")

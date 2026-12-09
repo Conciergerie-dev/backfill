@@ -9,9 +9,14 @@ defmodule BackfillWeb.Api.Documents.Controller do
   """
   use BackfillWeb, :controller
 
-  plug(BackfillWeb.Plugs.RequireScope, scope: "documents:write")
+  plug(BackfillWeb.Plugs.RequireScope, [scope: "documents:write"] when action == :create)
 
-  alias Backfill.Documents.Deposit
+  plug(
+    BackfillWeb.Plugs.RequireScope,
+    [scopes: ["documents:write", "finance:read"]] when action in [:show, :index]
+  )
+
+  alias Backfill.Documents.{Deposit, Status}
   alias BackfillWeb.Api.ResponseHelpers
 
   @content_types ~w(application/pdf image/jpeg image/png image/webp)
@@ -59,6 +64,35 @@ defmodule BackfillWeb.Api.Documents.Controller do
       {:error, _reason} = error ->
         error
     end
+  end
+
+  @doc "GET /v1/documents/:id"
+  def show(conn, %{"id" => id}) do
+    tenant = conn.assigns.current_tenant
+    render_found(conn, tenant, Deposit.get(tenant, id))
+  end
+
+  @doc "GET /v1/documents?external_reference=<ref>"
+  def index(conn, %{"external_reference" => reference}) when is_binary(reference) do
+    tenant = conn.assigns.current_tenant
+    render_found(conn, tenant, Deposit.get_by_external_reference(tenant, reference))
+  end
+
+  def index(_conn, _params),
+    do: {:error, {:invalid_payload, %{"external_reference" => ["is required"]}}}
+
+  defp render_found(conn, _tenant, nil),
+    do: error(conn, :not_found, "not_found", "Document not found")
+
+  defp render_found(conn, tenant, upload) do
+    status = Status.for_upload(tenant, upload)
+
+    conn
+    |> put_status(:ok)
+    |> json(
+      document_body(upload, status)
+      |> Map.merge(%{"record_type" => status.record_type, "record_id" => status.record_id})
+    )
   end
 
   defp validate(params) do
@@ -116,15 +150,21 @@ defmodule BackfillWeb.Api.Documents.Controller do
 
   defp decode(_value), do: :error
 
-  defp render_document(conn, status, upload) do
+  defp render_document(conn, http_status, upload) do
+    status = Status.for_upload(conn.assigns.current_tenant, upload)
+
     conn
-    |> put_status(status)
-    |> json(%{
+    |> put_status(http_status)
+    |> json(document_body(upload, status))
+  end
+
+  defp document_body(upload, status) do
+    %{
       "id" => upload.id,
       "object" => "document",
       "external_reference" => upload.meta["external_reference"],
-      "status" => "processing"
-    })
+      "status" => status.status
+    }
   end
 
   defp error(conn, status, code, message) do

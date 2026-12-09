@@ -3982,6 +3982,24 @@ export interface OperationMap {
     });
   };
 
+  getDocument: {
+    method: "GET";
+    path: "/v1/documents/{id}";
+    pathParams: {
+      id: string;
+    };
+    query: Record<string, never>;
+    body: never;
+    response: {
+      external_reference: string;
+      id: string;
+      object: "document";
+      record_id?: string | null;
+      record_type?: string | null;
+      status: "processing" | "failed" | "awaiting_review" | "approved" | "dismissed";
+    };
+  };
+
   getExpense: {
     method: "GET";
     path: "/v1/expenses/{id}";
@@ -4499,6 +4517,24 @@ export interface OperationMap {
         object?: "deposit";
       })>;
     });
+  };
+
+  listDocuments: {
+    method: "GET";
+    path: "/v1/documents";
+    pathParams: Record<string, never>;
+    query: {
+      external_reference?: string;
+    };
+    body: never;
+    response: {
+      external_reference: string;
+      id: string;
+      object: "document";
+      record_id?: string | null;
+      record_type?: string | null;
+      status: "processing" | "failed" | "awaiting_review" | "approved" | "dismissed";
+    };
   };
 
   listExpense: {
@@ -5554,6 +5590,7 @@ export const operations = {
   getCustomer: { method: "GET", path: "/v1/customers/{id}" },
   getDataset: { method: "GET", path: "/v1/datasets/{id}" },
   getDeposit: { method: "GET", path: "/v1/deposits/{id}" },
+  getDocument: { method: "GET", path: "/v1/documents/{id}" },
   getExpense: { method: "GET", path: "/v1/expenses/{id}" },
   getIncomeStatement: { method: "GET", path: "/v1/reports/income_statement" },
   getInvoice: { method: "GET", path: "/v1/invoices/{id}" },
@@ -5580,6 +5617,7 @@ export const operations = {
   listCustomer: { method: "GET", path: "/v1/customers" },
   listDatasets: { method: "GET", path: "/v1/datasets" },
   listDeposit: { method: "GET", path: "/v1/deposits" },
+  listDocuments: { method: "GET", path: "/v1/documents" },
   listExpense: { method: "GET", path: "/v1/expenses" },
   listInvoice: { method: "GET", path: "/v1/invoices" },
   listItem: { method: "GET", path: "/v1/items" },

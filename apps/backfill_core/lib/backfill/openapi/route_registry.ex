@@ -575,6 +575,19 @@ defmodule Backfill.OpenAPI.RouteRegistry do
           )
       },
       "/v1/documents" => %{
+        "get" =>
+          secured_operation(
+            "Documents",
+            "Find a deposited document by reference",
+            "listDocuments",
+            parameters: [
+              query_parameter("external_reference", "string", "Reference given at deposit")
+            ],
+            success_description: "Deposited document",
+            success_schema: document_status_response_schema(),
+            required_scopes: ["documents:write", "finance:read"],
+            scope_mode: "any"
+          ),
         "post" =>
           secured_operation("Documents", "Deposit a document for extraction", "createDocument",
             request_body: json_request_body(document_create_schema()),
@@ -582,6 +595,16 @@ defmodule Backfill.OpenAPI.RouteRegistry do
             success_status: "201",
             success_schema: document_response_schema(),
             required_scopes: ["documents:write"]
+          )
+      },
+      "/v1/documents/{id}" => %{
+        "get" =>
+          secured_operation("Documents", "Get a deposited document", "getDocument",
+            parameters: [path_param("id", "Document ID")],
+            success_description: "Deposited document",
+            success_schema: document_status_response_schema(),
+            required_scopes: ["documents:write", "finance:read"],
+            scope_mode: "any"
           )
       },
       "/v1/attachments" => %{
@@ -1036,6 +1059,18 @@ defmodule Backfill.OpenAPI.RouteRegistry do
         }
       }
     }
+  end
+
+  defp document_status_response_schema do
+    schema = document_response_schema()
+
+    properties =
+      Map.merge(schema["properties"], %{
+        "record_type" => nullable_string_schema(),
+        "record_id" => nullable_string_schema()
+      })
+
+    Map.put(schema, "properties", properties)
   end
 
   defp attachment_create_schema do

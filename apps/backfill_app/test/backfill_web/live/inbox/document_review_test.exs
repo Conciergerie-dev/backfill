@@ -73,6 +73,24 @@ defmodule BackfillWeb.InboxLive.DocumentReviewTest do
       refute doc |> LazyHTML.query("#doc-review-expense-account") |> Enum.empty?()
     end
 
+    test "without expense accounts the supplier bill form says how to fix it" do
+      doc =
+        render_component(&DocumentReview.document_review_form/1,
+          task: %{
+            id: Ecto.UUID.generate(),
+            metadata: metadata("invoice", %{"customer_name" => "Conciergerie"})
+          },
+          tenant: @tenant,
+          expense_accounts: [],
+          document_form: %{},
+          line_items: []
+        )
+        |> LazyHTML.from_fragment()
+
+      assert doc |> LazyHTML.query("#doc-review-expense-account") |> Enum.empty?()
+      assert text(doc |> LazyHTML.query("#doc-review-no-expense-account")) =~ "chart of accounts"
+    end
+
     test "an invoice issued by the company keeps the sales invoice form" do
       doc =
         render_purchase(

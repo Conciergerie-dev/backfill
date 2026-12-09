@@ -472,13 +472,19 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
             </div>
             <div class="col-span-2">
               <label for="doc-review-expense-account" class="block text-sm font-medium text-base-content mb-1">Expense Account</label>
-              <select id="doc-review-expense-account" name="expense_account_id" class="select select-bordered select-sm w-full">
-                <%= for account <- @expense_accounts do %>
-                  <option value={account.id} selected={@selected_expense_account == account.id}>
-                    {account_label(account)}
-                  </option>
-                <% end %>
-              </select>
+              <%= if @expense_accounts == [] do %>
+                <p id="doc-review-no-expense-account" class="text-sm text-warning">
+                  This company has no expense account yet. Add one in your chart of accounts, then come back to this bill.
+                </p>
+              <% else %>
+                <select id="doc-review-expense-account" name="expense_account_id" class="select select-bordered select-sm w-full">
+                  <%= for account <- @expense_accounts do %>
+                    <option value={account.id} selected={@selected_expense_account == account.id}>
+                      {account_label(account)}
+                    </option>
+                  <% end %>
+                </select>
+              <% end %>
             </div>
           </div>
         </div>

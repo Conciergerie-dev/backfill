@@ -1,0 +1,107 @@
+# Deployment by Komodo (Conciergerie, infra repo): the stack "backfill" builds this fork on the server.
+#
+# From the stack environment: APP_HOST (public hostname), APP_ROUTER (Traefik router and image name),
+# POSTGRES_PASSWORD (maintenance role, migrations only), BACKFILL_APP_DATABASE_PASSWORD (role the app serves with),
+# the persistent secrets of ops/README.md, the S3 bucket of the documents and MISTRAL_API_KEY. The database volume
+# is external, created before the first Deploy.
+
+x-app-env: &app-env
+  # The app serves as backfill_app; bin/server migrates first through BACKFILL_MIGRATION_DATABASE_URL.
+  DATABASE_URL: ecto://backfill_app:${BACKFILL_APP_DATABASE_PASSWORD:?}@db/backfill
+  BACKFILL_MIGRATION_DATABASE_URL: ecto://postgres:${POSTGRES_PASSWORD:?}@db/backfill
+  BACKFILL_APP_DATABASE_PASSWORD: ${BACKFILL_APP_DATABASE_PASSWORD:?}
+  # Plain TCP only on the stack's internal network.
+  DATABASE_SSL: "false"
+  ALLOW_INSECURE_DATABASE_SSL: "true"
+  BACKFILL_PUBLIC_URL: https://${APP_HOST:?}
+  SECRET_KEY_BASE: ${SECRET_KEY_BASE:?}
+  CREDENTIALS_KEY: ${CREDENTIALS_KEY:?}
+  BACKFILL_SESSION_SIGNING_SALT: ${BACKFILL_SESSION_SIGNING_SALT:?}
+  BACKFILL_SESSION_ENCRYPTION_SALT: ${BACKFILL_SESSION_ENCRYPTION_SALT:?}
+  # Documents in Scaleway Object Storage (France); CSV exports stay local and are regenerated on demand.
+  STORAGE_BACKEND: s3
+  STORAGE_BUCKET: ${STORAGE_BUCKET:?}
+  SPACES_ENDPOINT: ${SPACES_ENDPOINT:-https://s3.fr-par.scw.cloud}
+  SPACES_REGION: ${SPACES_REGION:-fr-par}
+  SPACES_KEY: ${SPACES_KEY:?}
+  SPACES_SECRET: ${SPACES_SECRET:?}
+  CSV_EXPORTS_PATH: /data/exports
+  POOL_SIZE: ${POOL_SIZE:-10}
+  ERL_FLAGS: "+S 2:2"
+  MISTRAL_API_KEY: ${MISTRAL_API_KEY:?}
+  # Empty: the Backfill assistant stays off, nothing leaves Europe (FORK.md).
+  ANTHROPIC_API_KEY: ""
+  SMTP_HOST: ${SMTP_HOST:-}
+  SMTP_USERNAME: ${SMTP_USERNAME:-}
+  SMTP_PASSWORD: ${SMTP_PASSWORD:-}
+  SMTP_SECURITY: ${SMTP_SECURITY:-}
+  SMTP_PORT: ${SMTP_PORT:-}
+  BACKFILL_MAIL_FROM: ${BACKFILL_MAIL_FROM:-}
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: backfill-${APP_ROUTER:?}:latest
+    # Built on the server, never pulled.
+    pull_policy: build
+    restart: unless-stopped
+    environment: *app-env
+    volumes:
+      - files:/data
+    networks:
+      - default
+      - proxy
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      # Through eth0, not localhost: a wedged veth only shows from the bridged address (themisos, 2026-10-22).
+      test: ["CMD-SHELL", "curl --fail --silent --max-time 4 http://$(hostname -i | cut -d' ' -f1):4000/ready"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      # Includes the migrations bin/server runs first.
+      start_period: 90s
+    stop_grace_period: 60s
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=proxy
+      - traefik.http.routers.${APP_ROUTER}.rule=Host(`${APP_HOST:?}`)
+      - traefik.http.routers.${APP_ROUTER}.entrypoints=https
+      - traefik.http.routers.${APP_ROUTER}.tls.certresolver=letsencrypt
+      - traefik.http.routers.${APP_ROUTER}-http.rule=Host(`${APP_HOST}`)
+      - traefik.http.routers.${APP_ROUTER}-http.entrypoints=http
+      - traefik.http.routers.${APP_ROUTER}-http.middlewares=redirect-to-https@docker
+      - traefik.http.services.${APP_ROUTER}.loadbalancer.server.port=4000
+
+  db:
+    image: postgres:18.7-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: backfill
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+    volumes:
+      - database:/var/lib/postgresql
+      - dump:/dump
+    healthcheck:
+      test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U postgres -d backfill"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    labels:
+      # Archived by the backup stack (infra repo): a dump written just before each archive.
+      - docker-volume-backup.archive-pre=/bin/sh -c 'pg_dump -U postgres -d backfill --clean --if-exists > /dump/backfill.sql'
+
+networks:
+  proxy:
+    external: true
+
+volumes:
+  database:
+    name: ${APP_ROUTER}-db
+    external: true
+  dump:
+    name: ${APP_ROUTER}-dump
+  files: {}

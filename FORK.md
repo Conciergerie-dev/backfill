@@ -23,3 +23,14 @@ Fork AGPL de [backfill-io/backfill](https://github.com/backfill-io/backfill) qui
 | `MISTRAL_OCR_MODEL` | modèle d'OCR et d'annotation | `mistral-ocr-latest` |
 
 `ANTHROPIC_API_KEY` n'est plus lue pour l'extraction ; laissée vide, elle coupe aussi l'assistant de Backfill, ce que ce fork veut en production (rien ne part hors d'Europe).
+
+## Déploiement
+
+`compose.komodo.yml` : la stack `backfill` du dépôt `infra` (Komodo) construit ce fork sur le serveur, branche `main`. Base PostgreSQL dans un volume externe (`<APP_ROUTER>-db`), sauvegardée par la stack `backup` via un dump (`<APP_ROUTER>-dump`) ; pièces dans un bucket Scaleway Object Storage (fr-par), dont la conservation relève du bucket lui-même (versionnement), le script de sauvegarde de Backfill ne couvrant que le stockage local. Variables : voir l'en-tête du fichier et `ops/README.md`.
+
+## Pièges locaux (macOS)
+
+- `mix backfill.check --base upstream/main` : l'étape Credo clone le dépôt et ne voit pas `upstream/main`, et les messages de git en français cassent sa sortie. Lancer `LC_ALL=C mix credo diff --from-git-ref "$(git merge-base upstream/main HEAD)" --strict`, puis les autres étapes de `backfill.check` une à une.
+- Le stockage local refuse les racines sous `/var/folders` (lien symbolique) : `StorageLocalTest` et `CsvExportCleanupWorkerTest` échouent sauf avec `TMPDIR` sous `/private/tmp`. `Privacy.DeletionTest` échoue aussi sur la base amont, sur cette machine.
+- Client OpenAPI : `node scripts/generate-openapi-client.mjs` lit la sortie de `mix run`, qu'une ligne de journal au démarrage casse ; écrire la spec dans un fichier (`mix run -e 'File.write!(..., Jason.encode!(Backfill.OpenAPI.Builder.build_spec()))'`) puis `--input <fichier>`.
+- Les sauts de Sobelow (`apps/backfill_app/.sobelow-skips`) portent des numéros de ligne du routeur : après une modification au-dessus, `cd apps/backfill_app && mix sobelow --mark-skip-all`, puis ne garder que les nouvelles lignes.

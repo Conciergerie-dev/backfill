@@ -314,8 +314,11 @@ defmodule Backfill.Inbox.DocumentApproval do
           "effective_date" => bill_date,
           "bill_date" => bill_date,
           "due_date" => presence(payload["due_date"]) || bill_date,
-          "status" => "approved",
-          "approval_status" => "approved",
+          # One line, no tax line: the subtotal is the total.
+          "subtotal" => payload["total_amount"],
+          # Posting stays the bill's own lifecycle step (journal entries, approval settings).
+          "status" => "draft",
+          "approval_status" => "draft",
           "lines" => Enum.map(lines, &direct_line(&1, ["account_id"]))
         })
 

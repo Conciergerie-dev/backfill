@@ -55,6 +55,8 @@ defmodule Backfill.Inbox.DocumentApprovalPurchaseTest do
     assert bill.currency == "EUR"
     assert bill.due_date == ~D[2026-12-31]
     assert bill.vendor_id == vendor.id
+    assert bill.approval_status == :draft
+    assert Decimal.equal?(bill.subtotal, Decimal.new("24.00"))
     assert [%Attachment{record_type: "vendor_bill"}] = attachments(context.tenant.id, bill.id)
 
     task = Inbox.get_task!(task.id, tenant: context.tenant.id)

@@ -11,6 +11,7 @@ defmodule BackfillWeb.CompanySwitchController do
 
   alias Backfill.Accounts
   alias Backfill.TokenSalts
+  alias BackfillWeb.CompanySwitch
   alias BackfillWeb.TenantResolver
 
   @doc """
@@ -38,7 +39,6 @@ defmodule BackfillWeb.CompanySwitchController do
 
   defp do_switch(conn, tenant_id) do
     user = conn.assigns.current_user
-
     primary_id = TenantResolver.primary_tenant_id()
 
     cond do
@@ -52,19 +52,18 @@ defmodule BackfillWeb.CompanySwitchController do
         |> put_flash(:error, "This installation is configured for one company.")
         |> redirect(to: ~p"/dashboard")
 
-      true ->
-        case Accounts.get_tenant_user_for_user_and_tenant(user.id, tenant_id) do
-          {:ok, %{invite_status: :accepted} = tenant_user} ->
-            conn
-            |> put_session(:current_tenant_id, tenant_id)
-            |> put_flash(:info, "Switched to #{tenant_user.tenant.name}")
-            |> redirect(to: ~p"/dashboard")
+      CompanySwitch.allowed?(user, tenant_id) ->
+        {:ok, tenant_user} = Accounts.get_tenant_user_for_user_and_tenant(user.id, tenant_id)
 
-          _ ->
-            conn
-            |> put_flash(:error, "You don't have access to that company.")
-            |> redirect(to: ~p"/dashboard")
-        end
+        conn
+        |> put_session(:current_tenant_id, tenant_id)
+        |> put_flash(:info, "Switched to #{tenant_user.tenant.name}")
+        |> redirect(to: ~p"/dashboard")
+
+      true ->
+        conn
+        |> put_flash(:error, "You don't have access to that company.")
+        |> redirect(to: ~p"/dashboard")
     end
   end
 

@@ -48,6 +48,8 @@ defmodule BackfillWeb.Router do
     # Native auth - validates session and sets current_user/tenant_id
     plug(BackfillWeb.Plugs.UserAuth)
     plug(BackfillWeb.Plugs.TenantSetter)
+    # Fork: ?company=<tenant_id> deep links
+    plug(BackfillWeb.Plugs.CompanyParam)
   end
 
   pipeline :api do

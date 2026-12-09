@@ -16,6 +16,16 @@
     <:primary_action>
       <ListPageLayout.new_record_link navigate={~p"/quotes/new"} label="New Quote" />
     </:primary_action>
+    <:secondary_action>
+      <button
+        type="button"
+        phx-click={JS.dispatch("phx:trigger-upload", detail: %{document_type_hint: "quote"})}
+        class="btn btn-ghost btn-sm gap-2"
+      >
+        <.icon name="hero-document-magnifying-glass" class="size-4" />
+        <span class="hidden sm:inline">Scan</span>
+      </button>
+    </:secondary_action>
 
     <:toolbar>
       <ListPageLayout.list_toolbar

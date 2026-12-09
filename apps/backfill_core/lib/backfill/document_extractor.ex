@@ -26,7 +26,7 @@ defmodule Backfill.DocumentExtractor do
       properties: %{
         document_type: %{
           type: "string",
-          enum: ["invoice", "receipt", "bank_statement", "unknown"],
+          enum: ["invoice", "receipt", "bank_statement", "quote", "unknown"],
           description: "The type of financial document"
         },
         confidence: %{
@@ -44,6 +44,10 @@ defmodule Backfill.DocumentExtractor do
           description: "The party being billed (Bill To / Ship To)"
         },
         invoice_number: %{type: "string", description: "Invoice number/ID"},
+        # Quote fields (a quote reuses vendor_name, customer_name, amounts and line_items)
+        quote_number: %{type: "string", description: "Quote/estimate number"},
+        quote_date: %{type: "string", description: "Quote date (ISO 8601)"},
+        expiry_date: %{type: "string", description: "Date the quote expires (ISO 8601)"},
         invoice_date: %{type: "string", description: "Invoice date (ISO 8601)"},
         due_date: %{type: "string", description: "Payment due date (ISO 8601)"},
         terms: %{
@@ -122,7 +126,8 @@ defmodule Backfill.DocumentExtractor do
   all structured financial data matching the extract_document_data schema.
 
   Guidelines:
-  - Identify the document type: invoice, receipt, bank_statement, or unknown
+  - Identify the document type: invoice, receipt, bank_statement, quote, or unknown
+  - A quote ("Devis", estimate) proposes a price without billing it; vendor_name is its issuer
   - Extract ALL relevant fields for the identified document type
   - Dates should be in ISO 8601 format (YYYY-MM-DD)
   - Amounts should be numbers (not strings), without currency symbols

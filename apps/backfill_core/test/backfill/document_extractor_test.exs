@@ -108,6 +108,39 @@ defmodule Backfill.DocumentExtractorTest do
     end
   end
 
+  test "accepts a quote annotation", %{path: path} do
+    annotation = %{
+      "document_type" => "quote",
+      "quote_number" => "D-2026-014",
+      "quote_date" => "2026-11-20",
+      "expiry_date" => "2026-12-20",
+      "vendor_name" => "Conciergerie",
+      "customer_name" => "Client X",
+      "total_amount" => 4200.0
+    }
+
+    Req.Test.expect(__MODULE__, &respond(&1, Jason.encode!(annotation)))
+
+    assert {:ok, ^annotation} = DocumentExtractor.extract(path, content_type: "application/pdf")
+  end
+
+  test "the schema sent to mistral lists quote and its fields", %{path: path} do
+    Req.Test.expect(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      schema = Jason.decode!(body)["document_annotation_format"]["json_schema"]["schema"]
+
+      assert "quote" in schema["properties"]["document_type"]["enum"]
+      assert schema["properties"]["quote_number"]["type"] == "string"
+      assert schema["properties"]["quote_date"]["type"] == "string"
+      assert schema["properties"]["expiry_date"]["type"] == "string"
+      assert Jason.decode!(body)["document_annotation_prompt"] =~ "quote"
+
+      respond(conn, Jason.encode!(%{"document_type" => "unknown"}))
+    end)
+
+    assert {:ok, _} = DocumentExtractor.extract(path, content_type: "application/pdf")
+  end
+
   test "configured? follows the mistral key" do
     assert DocumentExtractor.configured?()
     Application.put_env(:backfill, MistralClient, api_key: "")

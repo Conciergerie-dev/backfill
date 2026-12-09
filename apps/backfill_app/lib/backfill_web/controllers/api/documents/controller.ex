@@ -115,11 +115,7 @@ defmodule BackfillWeb.Api.Documents.Controller do
       |> require_string(params, "external_reference", 255)
       |> check(params["content_type"] in @content_types, "content_type", "is not supported")
       |> check(params["document_type_hint"] in [nil | @hints], "document_type_hint", "is invalid")
-      |> check(
-        params["source"] in [nil] or is_map(params["source"]),
-        "source",
-        "must be an object"
-      )
+      |> check(valid_source?(params["source"]), "source", "must be an object of at most 4 KB")
 
     content = decode(params["base64_content"])
     errors = check(errors, content != :error, "base64_content", "is not valid base64")
@@ -150,6 +146,10 @@ defmodule BackfillWeb.Api.Documents.Controller do
       _invalid -> [{key, ["must be a string of 1 to #{max} characters"]} | errors]
     end
   end
+
+  defp valid_source?(nil), do: true
+  defp valid_source?(source) when is_map(source), do: byte_size(Jason.encode!(source)) <= 4_096
+  defp valid_source?(_source), do: false
 
   defp check(errors, true, _key, _message), do: errors
   defp check(errors, false, key, message), do: [{key, [message]} | errors]

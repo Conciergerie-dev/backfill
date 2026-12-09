@@ -62,7 +62,8 @@ defmodule BackfillWeb.Api.Documents.ControllerTest do
           body(%{"external_reference" => String.duplicate("x", 256)}),
           body(%{"content_type" => "application/zip"}),
           body(%{"base64_content" => "not base64 !!"}),
-          body(%{"document_type_hint" => "bank_statement"})
+          body(%{"document_type_hint" => "bank_statement"}),
+          body(%{"source" => %{"note" => String.duplicate("x", 4_100)}})
         ] do
       assert build_conn()
              |> bearer_auth(client)
@@ -81,6 +82,18 @@ defmodule BackfillWeb.Api.Documents.ControllerTest do
       conn |> bearer_auth(client) |> post("/v1/documents", body(%{"base64_content" => big}))
 
     assert json_response(response, 413)["code"] == "document_too_large"
+    assert TenantRecords.count(client.tenant.id, Upload) == 0
+  end
+
+  test "a body over the request parser limit is refused with 413", %{client: client} do
+    big = Jason.encode!(body(%{"base64_content" => :binary.copy("A", 8_100_000)}))
+
+    assert_error_sent(413, fn ->
+      build_conn()
+      |> bearer_auth(client)
+      |> post("/v1/documents", big)
+    end)
+
     assert TenantRecords.count(client.tenant.id, Upload) == 0
   end
 

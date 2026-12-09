@@ -50,6 +50,20 @@ defmodule BackfillWeb.Plugs.CompanyParamTest do
       end
     end
 
+    test "a path starting with // is redirected to the dashboard, never to another host", %{
+      user: user,
+      second: second
+    } do
+      conn =
+        Phoenix.ConnTest.build_conn(:get, "/inbox?company=#{second.id}")
+        |> Map.put(:request_path, "//evil.example/inbox")
+        |> Plug.Test.init_test_session(%{})
+        |> Plug.Conn.assign(:current_user, user)
+        |> BackfillWeb.Plugs.CompanyParam.call([])
+
+      assert redirected_to(conn) == "/dashboard"
+    end
+
     test "a POST carrying company does not switch", %{conn: conn, tenant: tenant, second: second} do
       conn = post(conn, "/companies/switch/#{tenant.id}?company=#{second.id}")
 

@@ -39,6 +39,9 @@ defmodule BackfillWeb.Plugs.CompanyParam do
 
   defp maybe_switch(conn, _user, _company), do: conn
 
+  # "//host/..." would be another origin: fall back to the dashboard.
+  defp path_without_company(%{request_path: "//" <> _}), do: "/dashboard"
+
   defp path_without_company(conn) do
     case conn.query_params |> Map.delete("company") |> URI.encode_query() do
       "" -> conn.request_path

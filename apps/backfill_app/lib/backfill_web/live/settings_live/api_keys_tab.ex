@@ -15,13 +15,15 @@ defmodule BackfillWeb.SettingsLive.ApiKeysTab do
      "Read invoices, customers, accounts, and other entities"},
     {"finance:write", "Financial data (write)",
      "Create and update invoices, customers, accounts, and other entities"},
-    {"reports:read", "Reports", "Access profit & loss, balance sheet, and other reports"}
+    {"reports:read", "Reports", "Access profit & loss, balance sheet, and other reports"},
+    {"documents:write", "Deposit documents", "Send invoices, receipts, and quotes to the inbox"}
   ]
 
   @scope_labels %{
     "finance:read" => "finance:read",
     "finance:write" => "finance:write",
-    "reports:read" => "reports:read"
+    "reports:read" => "reports:read",
+    "documents:write" => "documents:write"
   }
 
   @impl true
@@ -385,7 +387,7 @@ defmodule BackfillWeb.SettingsLive.ApiKeysTab do
     name = String.trim(params["name"] || "")
 
     scopes =
-      ["finance:read", "finance:write", "reports:read"]
+      ["finance:read", "finance:write", "reports:read", "documents:write"]
       |> Enum.filter(fn scope -> get_in(params, ["scopes", scope]) == "true" end)
 
     with {:ok, expires_at} <- parse_expires_at(params["expires_at"]),
@@ -436,7 +438,7 @@ defmodule BackfillWeb.SettingsLive.ApiKeysTab do
     name = String.trim(params["name"] || "")
 
     scopes =
-      ["finance:read", "finance:write", "reports:read"]
+      ["finance:read", "finance:write", "reports:read", "documents:write"]
       |> Enum.filter(fn scope -> get_in(params, ["scopes", scope]) == "true" end)
 
     token_data = ApiClients.generate_token()

@@ -1,0 +1,121 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule Backfill.Documents.Deposit do
+  @moduledoc """
+  Deposits a document for extraction on behalf of an API client, idempotently on the
+  client's external reference.
+  """
+
+  import Ecto.Query
+
+  alias Backfill.Actor
+  alias Backfill.DocumentExtractor
+  alias Backfill.Domains.Import
+  alias Backfill.Permissions
+  alias Backfill.Repo
+  alias Backfill.Resources.Upload
+  alias Backfill.Storage
+  alias Backfill.Workers.DocumentExtractionWorker
+
+  @type attrs :: %{
+          required(:filename) => String.t(),
+          required(:content_type) => String.t(),
+          required(:content) => binary(),
+          required(:external_reference) => String.t(),
+          optional(:document_type_hint) => String.t() | nil,
+          optional(:source) => map() | nil
+        }
+
+  @spec deposit(map(), attrs(), Backfill.Actor.t()) ::
+          {:created, Upload.t()} | {:existing, Upload.t()} | {:error, term()}
+  def deposit(tenant, attrs, actor) do
+    cond do
+      not authorized?(tenant, actor) ->
+        {:error, :forbidden}
+
+      upload = get_by_external_reference(tenant, attrs.external_reference) ->
+        {:existing, upload}
+
+      not DocumentExtractor.configured?() ->
+        {:error, :extraction_unavailable}
+
+      true ->
+        create(tenant, attrs, actor)
+    end
+  end
+
+  defp authorized?(tenant, %Actor{} = actor),
+    do: Permissions.permitted_in_tenant?(actor, tenant.id, "documents:write")
+
+  defp authorized?(_tenant, _actor), do: false
+
+  @spec get_by_external_reference(map(), String.t()) :: Upload.t() | nil
+  def get_by_external_reference(tenant, reference) when is_binary(reference) do
+    Repo.with_tenant(tenant.id, fn ->
+      Upload
+      |> where(
+        [upload],
+        upload.tenant_id == ^tenant.id and
+          fragment("?->>'external_reference' = ?", upload.meta, ^reference)
+      )
+      |> Repo.one()
+    end)
+  end
+
+  defp create(tenant, attrs, actor) do
+    meta =
+      %{"upload_type" => "document_extraction", "external_reference" => attrs.external_reference}
+      |> put_present("source", Map.get(attrs, :source))
+
+    # documents:write is checked above; the generic Upload policy would demand finance:write.
+    opts = [tenant: tenant.id, actor: actor, authorize?: false]
+
+    case insert(tenant, attrs, meta, opts) do
+      {:ok, upload} ->
+        {:ok, key} = Storage.put_upload(tenant.id, upload.id, upload.filename, attrs.content)
+
+        upload =
+          Import.mark_upload_uploaded!(
+            upload,
+            %{
+              storage_path: key,
+              sha256: :crypto.hash(:sha256, attrs.content) |> Base.encode16(case: :lower),
+              byte_size: byte_size(attrs.content)
+            },
+            opts
+          )
+
+        enqueue(tenant, upload, Map.get(attrs, :document_type_hint))
+        {:created, upload}
+
+      {:error, _reason} = error ->
+        # The unique index on the reference settles concurrent deposits: the loser reads the winner.
+        case get_by_external_reference(tenant, attrs.external_reference) do
+          %Upload{} = upload -> {:existing, upload}
+          nil -> error
+        end
+    end
+  end
+
+  defp insert(tenant, attrs, meta, opts) do
+    Import.create_upload(
+      %{
+        tenant_id: tenant.id,
+        filename: attrs.filename,
+        content_type: attrs.content_type,
+        meta: meta
+      },
+      opts
+    )
+  end
+
+  defp enqueue(tenant, upload, hint) do
+    %{upload_id: upload.id, tenant_id: tenant.id}
+    |> put_present(:document_type_hint, hint)
+    |> DocumentExtractionWorker.new(meta: %{tenant_id: tenant.id})
+    |> Oban.insert!()
+  end
+
+  defp put_present(map, _key, value) when value in [nil, "", %{}], do: map
+  defp put_present(map, key, value), do: Map.put(map, key, value)
+end

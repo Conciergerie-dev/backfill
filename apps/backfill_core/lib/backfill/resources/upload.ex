@@ -29,6 +29,14 @@ defmodule Backfill.Resources.Upload do
   postgres do
     table("uploads")
     repo(Backfill.Repo)
+
+    custom_indexes do
+      index(["tenant_id", "(meta->>'external_reference')"],
+        name: "uploads_tenant_external_reference_index",
+        unique: true,
+        where: "meta ? 'external_reference'"
+      )
+    end
   end
 
   multitenancy do

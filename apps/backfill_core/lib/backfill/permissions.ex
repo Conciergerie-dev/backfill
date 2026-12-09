@@ -45,7 +45,8 @@ defmodule Backfill.Permissions do
     "connectors:read",
     "banking:read",
     "banking:write",
-    "files:read"
+    "files:read",
+    "documents:write"
   ]
   @accountant_permissions [
     "finance:read",
@@ -227,6 +228,7 @@ defmodule Backfill.Permissions do
       %{key: "connectors:write", description: "Add, configure, and remove connectors"},
       %{key: "banking:read", description: "View linked bank accounts"},
       %{key: "banking:write", description: "Link, configure, and remove bank accounts"},
+      %{key: "documents:write", description: "Deposit documents for extraction"},
       %{key: "reports:read", description: "View financial reports"},
       %{key: "reports:write", description: "Create and export reports"},
       # Admin-scoped tenant configuration permissions are intentionally only

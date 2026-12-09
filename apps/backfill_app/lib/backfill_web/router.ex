@@ -571,6 +571,9 @@ defmodule BackfillWeb.Router do
     post("/invoices/:id/mark_paid", Invoices.Controller, :mark_paid)
     post("/invoices/:id/confirm", Invoices.Controller, :confirm)
 
+    # Documents deposited for extraction (fork)
+    post("/documents", Documents.Controller, :create)
+
     # Record attachments (polymorphic across finance record types)
     get("/attachments", Attachments.Controller, :index)
     post("/attachments", Attachments.Controller, :create)

@@ -574,6 +574,16 @@ defmodule Backfill.OpenAPI.RouteRegistry do
             required_scopes: ["finance:write"]
           )
       },
+      "/v1/documents" => %{
+        "post" =>
+          secured_operation("Documents", "Deposit a document for extraction", "createDocument",
+            request_body: json_request_body(document_create_schema()),
+            success_description: "Deposited document (200 when the external reference exists)",
+            success_status: "201",
+            success_schema: document_response_schema(),
+            required_scopes: ["documents:write"]
+          )
+      },
       "/v1/attachments" => %{
         "get" =>
           secured_operation("Attachments", "List record attachments", "listAttachments",
@@ -990,6 +1000,40 @@ defmodule Backfill.OpenAPI.RouteRegistry do
         "object" => %{"type" => "string", "enum" => ["list"]},
         "data" => %{"type" => "array", "items" => recurring_template_response_schema()},
         "pagination" => pagination_schema()
+      }
+    }
+  end
+
+  defp document_create_schema do
+    %{
+      "type" => "object",
+      "required" => ["filename", "content_type", "base64_content", "external_reference"],
+      "properties" => %{
+        "filename" => %{"type" => "string", "maxLength" => 255},
+        "content_type" => %{
+          "type" => "string",
+          "enum" => ["application/pdf", "image/jpeg", "image/png", "image/webp"]
+        },
+        "base64_content" => %{"type" => "string"},
+        "external_reference" => %{"type" => "string", "minLength" => 1, "maxLength" => 255},
+        "document_type_hint" => %{"type" => "string", "enum" => ["invoice", "receipt", "quote"]},
+        "source" => %{"type" => "object", "additionalProperties" => true}
+      }
+    }
+  end
+
+  defp document_response_schema do
+    %{
+      "type" => "object",
+      "required" => ["id", "object", "external_reference", "status"],
+      "properties" => %{
+        "id" => uuid_schema(),
+        "object" => %{"type" => "string", "enum" => ["document"]},
+        "external_reference" => %{"type" => "string"},
+        "status" => %{
+          "type" => "string",
+          "enum" => ["processing", "failed", "awaiting_review", "approved", "dismissed"]
+        }
       }
     }
   end

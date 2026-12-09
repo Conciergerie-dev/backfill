@@ -1437,7 +1437,6 @@ export interface Components {
       document_date?: string;
       effective_date?: string;
       entry_date: string;
-      entry_number?: string;
       functional_currency?: string;
       lines: Array<{
         account_code?: string;
@@ -3058,6 +3057,27 @@ export interface OperationMap {
       data?: ComponentSchemas["DepositRecord"];
       object?: "deposit";
     });
+  };
+
+  createDocument: {
+    method: "POST";
+    path: "/v1/documents";
+    pathParams: Record<string, never>;
+    query: Record<string, never>;
+    body: {
+      base64_content: string;
+      content_type: "application/pdf" | "image/jpeg" | "image/png" | "image/webp";
+      document_type_hint?: "invoice" | "receipt" | "quote";
+      external_reference: string;
+      filename: string;
+      source?: Record<string, unknown>;
+    };
+    response: {
+      external_reference: string;
+      id: string;
+      object: "document";
+      status: "processing" | "failed" | "awaiting_review" | "approved" | "dismissed";
+    };
   };
 
   createExpense: {
@@ -5478,6 +5498,7 @@ export const operations = {
   createCreditMemo: { method: "POST", path: "/v1/credit_memos" },
   createCustomer: { method: "POST", path: "/v1/customers" },
   createDeposit: { method: "POST", path: "/v1/deposits" },
+  createDocument: { method: "POST", path: "/v1/documents" },
   createExpense: { method: "POST", path: "/v1/expenses" },
   createInvoice: { method: "POST", path: "/v1/invoices" },
   createItem: { method: "POST", path: "/v1/items" },

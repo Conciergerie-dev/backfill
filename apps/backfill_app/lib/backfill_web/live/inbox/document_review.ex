@@ -439,6 +439,114 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
       Enum.find_value(assigns.expense_accounts, &(Map.get(&1, :slot) == "expense" && &1.id))
   end
 
+  @doc "Fork: the VAT fields of a purchase form, the reviewer's edits over the extraction."
+  def vat_form(metadata, document_form, total_key) do
+    metadata = metadata || %{}
+    document_form = document_form || %{}
+
+    extracted_rates =
+      metadata
+      |> Map.get("tax_breakdown")
+      |> List.wrap()
+      |> Enum.filter(&is_map/1)
+      |> Enum.with_index()
+      |> Map.new(fn {rate, i} ->
+        {Integer.to_string(i), Map.new(rate, fn {k, v} -> {k, to_string(v)} end)}
+      end)
+
+    form = %{
+      "total_amount" => to_text(document_form[total_key] || metadata[total_key]),
+      "subtotal" => to_text(document_form["subtotal"] || metadata["subtotal"]),
+      "tax_amount" => to_text(document_form["tax_amount"] || metadata["tax_amount"]),
+      "vat_rates" => document_form["vat_rates"] || extracted_rates,
+      "vat_mention" => document_form["vat_mention"] || metadata["vat_mention"] || "none",
+      "vat_allocation" => document_form["vat_allocation"] || "shared"
+    }
+
+    amounts = Backfill.Vat.Amounts.from_form(form, "invoice")
+
+    to_check? =
+      amounts.mention == "none" and not Backfill.Vat.Lines.coherent?(amounts, "EUR")
+
+    Map.put(form, "to_check", to_check?)
+  end
+
+  defp to_text(nil), do: nil
+  defp to_text(value), do: to_string(value)
+
+  attr(:form, :map, required: true)
+
+  defp vat_fields(assigns) do
+    assigns =
+      assign(
+        assigns,
+        :rates,
+        Enum.sort_by(assigns.form["vat_rates"] || %{}, fn {i, _} -> String.to_integer(i) end)
+      )
+
+    ~H"""
+    <div id="doc-review-vat" class="mt-4 border-t border-neutral pt-4 space-y-3">
+      <div class="flex items-center gap-2">
+        <h4 class="text-sm font-medium text-base-content">VAT</h4>
+        <span :if={@form["to_check"]} id="doc-review-vat-to-check" class="badge badge-warning badge-sm">
+          VAT to check
+        </span>
+      </div>
+      <div class="grid grid-cols-2 gap-4">
+        <div>
+          <label for="doc-review-subtotal" class="block text-sm font-medium text-base-content mb-1">Amount before tax</label>
+          <input type="number" step="0.01" id="doc-review-subtotal" name="subtotal" value={@form["subtotal"]} class="input input-bordered input-sm w-full" />
+        </div>
+        <div>
+          <label for="doc-review-tax-amount" class="block text-sm font-medium text-base-content mb-1">VAT</label>
+          <input type="number" step="0.01" id="doc-review-tax-amount" name="tax_amount" value={@form["tax_amount"]} class="input input-bordered input-sm w-full" />
+        </div>
+      </div>
+      <%= for {index, rate} <- @rates do %>
+        <div id={"doc-review-vat-rate-#{index}"} class="grid grid-cols-[1fr_1fr_1fr_auto] gap-2 items-end">
+          <div>
+            <label class="block text-xs text-base-content/60 mb-1">Rate %</label>
+            <input type="number" step="0.1" name={"vat_rates[#{index}][rate]"} value={rate["rate"]} class="input input-bordered input-sm w-full" />
+          </div>
+          <div>
+            <label class="block text-xs text-base-content/60 mb-1">Before tax</label>
+            <input type="number" step="0.01" name={"vat_rates[#{index}][taxable_amount]"} value={rate["taxable_amount"]} class="input input-bordered input-sm w-full" />
+          </div>
+          <div>
+            <label class="block text-xs text-base-content/60 mb-1">VAT</label>
+            <input type="number" step="0.01" name={"vat_rates[#{index}][tax_amount]"} value={rate["tax_amount"]} class="input input-bordered input-sm w-full" />
+          </div>
+          <button type="button" id={"doc-review-remove-vat-rate-#{index}"} phx-click="remove_vat_rate" phx-value-index={index} class="btn btn-ghost btn-sm" aria-label="Remove this VAT rate">
+            <.icon name="hero-x-mark" class="size-4" />
+          </button>
+        </div>
+      <% end %>
+      <button type="button" id="doc-review-add-vat-rate" phx-click="add_vat_rate" class="btn btn-ghost btn-xs">
+        <.icon name="hero-plus" class="size-3" /> Add VAT rate
+      </button>
+      <div class="grid grid-cols-2 gap-4">
+        <div>
+          <label for="doc-review-vat-mention" class="block text-sm font-medium text-base-content mb-1">VAT mention</label>
+          <select id="doc-review-vat-mention" name="vat_mention" class="select select-bordered select-sm w-full">
+            <option value="none" selected={@form["vat_mention"] == "none"}>None</option>
+            <option value="reverse_charge" selected={@form["vat_mention"] == "reverse_charge"}>Reverse charge</option>
+            <option value="not_applicable_293b" selected={@form["vat_mention"] == "not_applicable_293b"}>VAT not applicable (art. 293 B)</option>
+            <option value="exempt" selected={@form["vat_mention"] == "exempt"}>Exempt</option>
+          </select>
+        </div>
+        <div>
+          <label for="doc-review-vat-allocation" class="block text-sm font-medium text-base-content mb-1">VAT allocation</label>
+          <select id="doc-review-vat-allocation" name="vat_allocation" class="select select-bordered select-sm w-full">
+            <option value="shared" selected={@form["vat_allocation"] == "shared"}>Shared activity</option>
+            <option value="taxed" selected={@form["vat_allocation"] == "taxed"}>Taxed activity</option>
+            <option value="exempt" selected={@form["vat_allocation"] == "exempt"}>Exempt activity</option>
+          </select>
+        </div>
+      </div>
+    </div>
+    """
+  end
+
   # Fork: a receipt is a paid supplier invoice; it can be recorded as a supplier bill instead.
   def receipt_as(document_form),
     do:
@@ -506,6 +614,7 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
               selected={@selected_expense_account}
             />
           </div>
+          <.vat_fields form={vat_form(@metadata, @document_form, "total_amount")} />
         </div>
 
         <.source_attachment metadata={@metadata} record_label="bill" />
@@ -687,6 +796,10 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
             selected={@selected_expense_account}
           />
         </div>
+        <.vat_fields
+          :if={@receipt_as == :vendor_bill}
+          form={vat_form(@metadata, @document_form, "receipt_total")}
+        />
 
         <.source_attachment
           metadata={@metadata}

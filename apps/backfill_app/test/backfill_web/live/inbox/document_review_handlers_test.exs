@@ -673,6 +673,105 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlersTest do
       assert Status.for_upload(tenant, upload).proof == "receipt"
     end
 
+    test "create_vendor_bill with edited vat rates creates charge and tax lines" do
+      tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
+      {user, _tenant, tenant_user} = AccountsFixtures.user_with_tenant_fixture(%{tenant: tenant})
+      actor = Actor.new(user, tenant, tenant_user)
+      expense_account = account_by_slot!(tenant, "expense")
+
+      {task, _upload} =
+        document_task!(tenant, %{
+          "document_type" => "invoice",
+          "vendor_name" => "Le Bistrot",
+          "invoice_date" => "2026-12-01",
+          "total_amount" => "32.50",
+          "currency" => "EUR"
+        })
+
+      socket = review_socket(tenant, user, actor, task)
+
+      assert {:noreply, _updated} =
+               DocumentReviewHandlers.handle_approve(
+                 %{
+                   "action" => "create_vendor_bill",
+                   "task_id" => task.id,
+                   "vendor_name" => "Le Bistrot",
+                   "invoice_date" => "2026-12-01",
+                   "total_amount" => "32.50",
+                   "subtotal" => "28.18",
+                   "tax_amount" => "4.32",
+                   "vat_rates" => %{
+                     "0" => %{"rate" => "10", "taxable_amount" => "18.18", "tax_amount" => "1.82"},
+                     "1" => %{"rate" => "20", "taxable_amount" => "10.00", "tax_amount" => "2.50"}
+                   },
+                   "vat_mention" => "none",
+                   "vat_allocation" => "taxed",
+                   "currency" => "EUR",
+                   "expense_account_id" => expense_account.id
+                 },
+                 socket
+               )
+
+      assert_receive :reload_and_advance
+      assert [bill] = TenantRecords.all(tenant.id, from(row in VendorBill))
+      assert Decimal.equal?(bill.subtotal, Decimal.new("28.18"))
+      assert Decimal.equal?(bill.tax_amount, Decimal.new("4.32"))
+      assert bill.metadata["vat_allocation"] == "taxed"
+      assert bill.metadata["vat_to_check"] == false
+    end
+
+    test "create_receipt_bill keeps HT and VAT" do
+      tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
+      {user, _tenant, tenant_user} = AccountsFixtures.user_with_tenant_fixture(%{tenant: tenant})
+      actor = Actor.new(user, tenant, tenant_user)
+      expense_account = account_by_slot!(tenant, "expense")
+
+      {task, _upload} =
+        document_task!(tenant, %{
+          "document_type" => "receipt",
+          "merchant_name" => "SNCF",
+          "receipt_date" => "2026-12-01",
+          "receipt_total" => "120.00",
+          "currency" => "EUR"
+        })
+
+      socket = review_socket(tenant, user, actor, task)
+
+      assert {:noreply, _updated} =
+               DocumentReviewHandlers.handle_approve(
+                 %{
+                   "action" => "create_receipt_bill",
+                   "task_id" => task.id,
+                   "merchant_name" => "SNCF",
+                   "receipt_date" => "2026-12-01",
+                   "receipt_total" => "120.00",
+                   "subtotal" => "100.00",
+                   "tax_amount" => "20.00",
+                   "expense_account_id" => expense_account.id
+                 },
+                 socket
+               )
+
+      assert_receive :reload_and_advance
+      assert [bill] = TenantRecords.all(tenant.id, from(row in VendorBill))
+      assert Decimal.equal?(bill.subtotal, Decimal.new("100.00"))
+      assert Decimal.equal?(bill.tax_amount, Decimal.new("20.00"))
+      assert bill.metadata["proof"] == "receipt"
+      assert bill.metadata["vat_allocation"] == "shared"
+    end
+
+    test "add_vat_rate then remove_vat_rate updates the form" do
+      socket = socket(%{document_form: %{"vat_rates" => %{"0" => %{"rate" => "20"}}}})
+
+      {:noreply, socket} = DocumentReviewHandlers.handle_add_vat_rate(socket)
+      assert map_size(socket.assigns.document_form["vat_rates"]) == 2
+
+      {:noreply, socket} =
+        DocumentReviewHandlers.handle_remove_vat_rate(%{"index" => "1"}, socket)
+
+      assert socket.assigns.document_form["vat_rates"] == %{"0" => %{"rate" => "20"}}
+    end
+
     test "create_quote creates a quote for the named customer" do
       tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
       {user, _tenant, tenant_user} = AccountsFixtures.user_with_tenant_fixture(%{tenant: tenant})

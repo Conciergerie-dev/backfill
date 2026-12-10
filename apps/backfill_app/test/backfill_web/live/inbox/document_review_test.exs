@@ -91,6 +91,44 @@ defmodule BackfillWeb.InboxLive.DocumentReviewTest do
       assert text(doc |> LazyHTML.query("#doc-review-no-expense-account")) =~ "chart of accounts"
     end
 
+    test "a supplier bill with two vat rates shows HT, VAT and the rates" do
+      doc =
+        render_purchase(
+          metadata("invoice", %{
+            "vendor_name" => "Le Bistrot",
+            "customer_name" => "Conciergerie Dev",
+            "total_amount" => 32.5,
+            "subtotal" => 28.18,
+            "tax_amount" => 4.32,
+            "tax_breakdown" => [
+              %{"rate" => 10, "taxable_amount" => 18.18, "tax_amount" => 1.82},
+              %{"rate" => 20, "taxable_amount" => 10.0, "tax_amount" => 2.5}
+            ]
+          })
+        )
+
+      assert value(doc, "doc-review-subtotal") == "28.18"
+      assert value(doc, "doc-review-tax-amount") == "4.32"
+      refute doc |> LazyHTML.query("#doc-review-vat-rate-0") |> Enum.empty?()
+      refute doc |> LazyHTML.query("#doc-review-vat-rate-1") |> Enum.empty?()
+      refute doc |> LazyHTML.query("#doc-review-vat-allocation") |> Enum.empty?()
+      assert doc |> LazyHTML.query("#doc-review-vat-to-check") |> Enum.empty?()
+    end
+
+    test "an incoherent vat breakdown shows the vat to check badge" do
+      doc =
+        render_purchase(
+          metadata("invoice", %{
+            "vendor_name" => "Le Bistrot",
+            "customer_name" => "Conciergerie Dev",
+            "total_amount" => 33.0,
+            "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 10.0, "tax_amount" => 2.5}]
+          })
+        )
+
+      refute doc |> LazyHTML.query("#doc-review-vat-to-check") |> Enum.empty?()
+    end
+
     test "an invoice issued by the company keeps the sales invoice form" do
       doc =
         render_purchase(

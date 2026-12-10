@@ -563,6 +563,12 @@ defmodule BackfillWeb.InboxLive do
   @impl true
   def handle_event("add_line", _, socket), do: DocumentReviewHandlers.handle_add_line(socket)
 
+  def handle_event("add_vat_rate", _, socket),
+    do: DocumentReviewHandlers.handle_add_vat_rate(socket)
+
+  def handle_event("remove_vat_rate", params, socket),
+    do: DocumentReviewHandlers.handle_remove_vat_rate(params, socket)
+
   @impl true
   def handle_event("remove_line", params, socket),
     do: DocumentReviewHandlers.handle_remove_line(params, socket)

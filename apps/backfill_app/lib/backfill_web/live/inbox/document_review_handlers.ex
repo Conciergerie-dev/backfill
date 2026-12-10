@@ -544,50 +544,96 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
 
   def handle_approve(%{"action" => "create_vendor_bill"} = params, socket) do
     metadata = socket.assigns.detail.metadata || %{}
-    total = review_value(params, metadata, "total_amount")
     bill_date = review_value(params, metadata, "invoice_date")
+    vendor_name = review_value(params, metadata, "vendor_name")
 
-    payload = %{
-      "vendor_name" => review_value(params, metadata, "vendor_name"),
-      "document_number" => review_value(params, metadata, "invoice_number"),
-      "currency" => review_value(params, metadata, "currency"),
-      "total_amount" => total,
-      "bill_date" => bill_date,
-      "due_date" => presence(params["due_date"]) || metadata["due_date"],
-      "lines" => [
-        %{
-          "line_key" => "document-review-line-1",
-          "description" => review_value(params, metadata, "vendor_name") || "Supplier bill",
-          "amount" => total,
-          "account_id" => presence(params["expense_account_id"])
-        }
-      ]
-    }
+    payload =
+      %{
+        "vendor_name" => vendor_name,
+        "document_number" => review_value(params, metadata, "invoice_number"),
+        "currency" => review_value(params, metadata, "currency"),
+        "total_amount" => review_value(params, metadata, "total_amount"),
+        "bill_date" => bill_date,
+        "due_date" => presence(params["due_date"]) || metadata["due_date"]
+      }
+      |> Map.merge(vat_payload(params, metadata, "total_amount", vendor_name))
 
     approve_and_report(socket, params, :vendor_bill, payload, "Bill")
   end
 
   def handle_approve(%{"action" => "create_receipt_bill"} = params, socket) do
     metadata = socket.assigns.detail.metadata || %{}
-    total = review_value(params, metadata, "receipt_total")
     vendor_name = review_value(params, metadata, "merchant_name")
 
-    payload = %{
-      "vendor_name" => vendor_name,
-      "currency" => review_value(params, metadata, "currency"),
-      "total_amount" => total,
-      "bill_date" => review_value(params, metadata, "receipt_date"),
-      "lines" => [
-        %{
-          "line_key" => "document-review-line-1",
-          "description" => vendor_name || "Supplier bill",
-          "amount" => total,
-          "account_id" => presence(params["expense_account_id"])
-        }
-      ]
-    }
+    payload =
+      %{
+        "vendor_name" => vendor_name,
+        "currency" => review_value(params, metadata, "currency"),
+        "total_amount" => review_value(params, metadata, "receipt_total"),
+        "bill_date" => review_value(params, metadata, "receipt_date")
+      }
+      |> Map.merge(vat_payload(params, metadata, "receipt_total", vendor_name))
 
     approve_and_report(socket, params, :vendor_bill, payload, "Bill")
+  end
+
+  # Fork: charge lines at HT and one tax line per rate, from the reviewer's VAT fields.
+  defp vat_payload(params, metadata, total_key, vendor_name) do
+    form = DocumentReview.vat_form(metadata, params, total_key)
+    currency = review_value(params, metadata, "currency") || "EUR"
+
+    vat =
+      form
+      |> Backfill.Vat.Amounts.from_form("invoice")
+      |> Backfill.Vat.Lines.build(currency, vendor_name || "Supplier bill")
+
+    account_id = presence(params["expense_account_id"])
+
+    lines =
+      vat.lines
+      |> Enum.with_index(1)
+      |> Enum.map(fn {line, n} ->
+        line = Map.put(line, "line_key", "document-review-line-#{n}")
+        if line["line_type"] == "tax", do: line, else: Map.put(line, "account_id", account_id)
+      end)
+
+    allocation =
+      if params["vat_allocation"] in ~w(taxed exempt shared),
+        do: params["vat_allocation"],
+        else: "shared"
+
+    %{
+      "subtotal" => vat.subtotal,
+      "tax_amount" => vat.tax_amount,
+      "lines" => lines,
+      "metadata" => Map.put(vat.metadata, "vat_allocation", allocation)
+    }
+  end
+
+  # Until the reviewer edits them, the rates are the extracted ones.
+  defp current_vat_rates(socket) do
+    socket.assigns.document_form["vat_rates"] ||
+      DocumentReview.vat_form(
+        get_in(socket.assigns, [:detail, Access.key(:metadata)]),
+        %{},
+        "total_amount"
+      )["vat_rates"]
+  end
+
+  def handle_add_vat_rate(socket) do
+    rates = current_vat_rates(socket)
+    next = rates |> Map.keys() |> Enum.map(&String.to_integer/1) |> Enum.max(fn -> -1 end)
+    rates = Map.put(rates, Integer.to_string(next + 1), %{})
+
+    {:noreply,
+     assign(socket, :document_form, Map.put(socket.assigns.document_form, "vat_rates", rates))}
+  end
+
+  def handle_remove_vat_rate(%{"index" => index}, socket) do
+    rates = Map.delete(current_vat_rates(socket), index)
+
+    {:noreply,
+     assign(socket, :document_form, Map.put(socket.assigns.document_form, "vat_rates", rates))}
   end
 
   def handle_approve(%{"action" => "create_quote"} = params, socket) do

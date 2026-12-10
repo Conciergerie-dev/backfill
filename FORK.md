@@ -26,7 +26,7 @@ Fork AGPL de [backfill-io/backfill](https://github.com/backfill-io/backfill) qui
 
 ## Déploiement
 
-`compose.komodo.yml` : la stack `backfill` du dépôt `infra` (Komodo) construit ce fork sur le serveur, branche `main`. Base PostgreSQL dans un volume externe (`<APP_ROUTER>-db`), sauvegardée par la stack `backup` via un dump (`<APP_ROUTER>-dump`) ; pièces dans un bucket Scaleway Object Storage (fr-par), dont la conservation relève du bucket lui-même (versionnement), le script de sauvegarde de Backfill ne couvrant que le stockage local. Variables : voir l'en-tête du fichier et `ops/README.md`.
+`compose.komodo.yml` : la stack `backfill` du dépôt `infra` (Komodo) construit ce fork sur le serveur, branche `main`. Base PostgreSQL dans le volume `<APP_ROUTER>-db`, créé par le compose, sauvegardée par la stack `backup` via un dump (`<APP_ROUTER>-dump`) ; pièces dans un bucket Scaleway Object Storage (fr-par), dont la conservation relève du bucket lui-même (versionnement), le script de sauvegarde de Backfill ne couvrant que le stockage local. Variables : voir l'en-tête du fichier et `ops/README.md`.
 
 ## Pièges locaux (macOS)
 

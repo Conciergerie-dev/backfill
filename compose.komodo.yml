@@ -2,8 +2,7 @@
 #
 # From the stack environment: APP_HOST (public hostname), APP_ROUTER (Traefik router and image name),
 # POSTGRES_PASSWORD (maintenance role, migrations only), BACKFILL_APP_DATABASE_PASSWORD (role the app serves with),
-# the persistent secrets of ops/README.md, the S3 bucket of the documents and MISTRAL_API_KEY. The database volume
-# is external, created before the first Deploy.
+# the persistent secrets of ops/README.md, the S3 bucket of the documents and MISTRAL_API_KEY.
 
 x-app-env: &app-env
   # The app serves as backfill_app; bin/server migrates first through BACKFILL_MIGRATION_DATABASE_URL.
@@ -101,7 +100,6 @@ networks:
 volumes:
   database:
     name: ${APP_ROUTER}-db
-    external: true
   dump:
     name: ${APP_ROUTER}-dump
   files: {}

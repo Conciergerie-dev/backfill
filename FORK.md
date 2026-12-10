@@ -14,6 +14,7 @@ Fork AGPL de [backfill-io/backfill](https://github.com/backfill-io/backfill) qui
 4. Type « devis » à l'extraction ; valider une pièce comme facture fournisseur ou comme devis.
 5. Lire où en est une pièce déposée (`GET /v1/documents`).
 6. Valider par la clé d'API une facture d'achat ou un reçu extrait (`POST /v1/documents/:id/approve`, `documents:write`) : facture fournisseur brouillon, ou rattachement à celle du même achat (même fournisseur, devise et montant, à 7 jours près). Marqueur `proof` (`invoice` | `receipt`) sur la pièce (`GET /v1/documents`) et sur la facture fournisseur (`?proof=receipt` : celles qui attendent encore leur facture) ; un reçu peut aussi devenir facture fournisseur dans la boîte de réception.
+7. TVA des pièces : Mistral extrait HT, TVA par taux et mention (autoliquidation, 293 B, exonération) ; une facture fournisseur validée porte une ligne de charge HT et une ligne `tax` par taux, sinon une ligne au TTC marquée `vat_to_check` ; affectation `vat_allocation` (`taxed` | `exempt` | `shared`).
 
 ## Variables d'environnement ajoutées
 

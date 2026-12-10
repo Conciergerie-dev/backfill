@@ -131,6 +131,39 @@ defmodule BackfillWeb.Api.VendorBills.ControllerTest do
                |> json_response(422)
     end
 
+    test "exposes vat_mention, vat_to_check and vat_allocation from the bill metadata",
+         %{conn: conn} do
+      client = api_client_fixture()
+
+      marked =
+        vendor_bill_fixture(client, %{
+          "metadata" => %{
+            "vat_mention" => "reverse_charge",
+            "vat_to_check" => false,
+            "vat_allocation" => "shared"
+          }
+        })
+
+      plain = vendor_bill_fixture(client)
+
+      shown =
+        conn |> bearer_auth(client) |> get("/v1/vendor_bills/#{marked.id}") |> json_response(200)
+
+      assert shown["data"]["vat_mention"] == "reverse_charge"
+      assert shown["data"]["vat_to_check"] == false
+      assert shown["data"]["vat_allocation"] == "shared"
+
+      bare =
+        build_conn()
+        |> bearer_auth(client)
+        |> get("/v1/vendor_bills/#{plain.id}")
+        |> json_response(200)
+
+      assert bare["data"]["vat_mention"] == nil
+      assert bare["data"]["vat_to_check"] == nil
+      assert bare["data"]["vat_allocation"] == nil
+    end
+
     test "rejects an unreadable start_date on bills", %{conn: conn} do
       client = api_client_fixture()
 

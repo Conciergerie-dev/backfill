@@ -2572,6 +2572,9 @@ export interface Components {
       status: "draft" | "pending_approval" | "approved" | "rejected" | "void" | "open" | "paid" | "unpaid" | "partially_paid" | "overdue";
       total_amount: string;
       updated_at?: string;
+      vat_allocation?: "taxed" | "exempt" | "shared";
+      vat_mention?: "none" | "reverse_charge" | "not_applicable_293b" | "exempt";
+      vat_to_check?: boolean;
       vendor_id: string;
       vendor_name?: string;
     };

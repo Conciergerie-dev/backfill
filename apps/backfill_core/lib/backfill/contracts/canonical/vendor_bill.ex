@@ -61,6 +61,14 @@ defmodule Backfill.Contracts.Canonical.VendorBill do
 
     # Fork: what the bill rests on; a receipt still waits for the supplier's invoice.
     field(:proof, :string, label: "Proof", enum: ~w(invoice receipt))
+    # Fork: VAT as read on the document, and how much of it the company may deduct.
+    field(:vat_mention, :string,
+      label: "VAT Mention",
+      enum: ~w(none reverse_charge not_applicable_293b exempt)
+    )
+
+    field(:vat_to_check, :boolean, label: "VAT To Check")
+    field(:vat_allocation, :string, label: "VAT Allocation", enum: ~w(taxed exempt shared))
     field(:purchase_order_id, :string, label: "Purchase Order ID")
     field(:is_1099_eligible, :boolean, default: false, label: "1099 Eligible")
     field(:form_1099_type, :string, label: "1099 Form Type")

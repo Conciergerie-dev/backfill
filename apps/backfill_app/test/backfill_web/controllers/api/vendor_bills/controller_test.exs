@@ -85,6 +85,52 @@ defmodule BackfillWeb.Api.VendorBills.ControllerTest do
       assert bill["id"] == may.id
     end
 
+    test "lists the proof of each bill and filters by proof", %{conn: conn} do
+      client = api_client_fixture()
+      receipt = vendor_bill_fixture(client, %{"metadata" => %{"proof" => "receipt"}})
+      invoice = vendor_bill_fixture(client, %{"metadata" => %{"proof" => "invoice"}})
+      _unmarked = vendor_bill_fixture(client)
+
+      assert %{"data" => bills} =
+               conn |> bearer_auth(client) |> get("/v1/vendor_bills") |> json_response(200)
+
+      assert bills |> Enum.map(& &1["data"]["proof"]) |> Enum.sort() == [
+               nil,
+               "invoice",
+               "receipt"
+             ]
+
+      assert %{"data" => [only]} =
+               build_conn()
+               |> bearer_auth(client)
+               |> get("/v1/vendor_bills?proof=receipt")
+               |> json_response(200)
+
+      assert only["id"] == receipt.id
+
+      assert %{"data" => [only]} =
+               build_conn()
+               |> bearer_auth(client)
+               |> get("/v1/vendor_bills?proof=invoice")
+               |> json_response(200)
+
+      assert only["id"] == invoice.id
+
+      shown =
+        build_conn()
+        |> bearer_auth(client)
+        |> get("/v1/vendor_bills/#{receipt.id}")
+        |> json_response(200)
+
+      assert shown["data"]["proof"] == "receipt"
+
+      assert %{"code" => "validation_error", "details" => %{"proof" => _}} =
+               build_conn()
+               |> bearer_auth(client)
+               |> get("/v1/vendor_bills?proof=photo")
+               |> json_response(422)
+    end
+
     test "rejects an unreadable start_date on bills", %{conn: conn} do
       client = api_client_fixture()
 

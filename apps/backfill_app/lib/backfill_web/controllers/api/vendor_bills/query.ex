@@ -14,6 +14,8 @@ defmodule BackfillWeb.Api.VendorBills.Query do
                        &{&1, String.to_existing_atom(&1)}
                      )
 
+  @proofs ~w(invoice receipt)
+
   def build_index_query(params, %{limit: limit, offset: offset}) do
     base =
       VendorBill
@@ -28,10 +30,19 @@ defmodule BackfillWeb.Api.VendorBills.Query do
              params["status"],
              @approval_statuses,
              "status"
-           ) do
+           ),
+         {:ok, query} <- apply_proof(query, params["proof"]) do
       ListFilters.apply_date_range(query, :bill_date, params["start_date"], params["end_date"])
     end
   end
+
+  defp apply_proof(query, value) when value in [nil, ""], do: {:ok, query}
+
+  defp apply_proof(query, value) when value in @proofs,
+    do: {:ok, filter(query, fragment("?->>'proof' = ?", metadata, ^value))}
+
+  defp apply_proof(_query, _value),
+    do: {:error, {:invalid_payload, %{"proof" => "must be one of: invoice, receipt"}}}
 
   def load_relationships(query) do
     load(query, :document_lines)

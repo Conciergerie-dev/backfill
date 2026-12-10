@@ -162,6 +162,7 @@ defmodule Backfill.OpenAPI.RouteRegistry do
           custom_actions: document_lifecycle_actions(),
           query_params: [
             query_param("status", "string", "Filter by approval status"),
+            query_param("proof", "string", "Filter by proof (invoice or receipt)"),
             query_param("start_date", "string", "Filter by bill_date >= (YYYY-MM-DD)"),
             query_param("end_date", "string", "Filter by bill_date <= (YYYY-MM-DD)")
           ]
@@ -630,6 +631,21 @@ defmodule Backfill.OpenAPI.RouteRegistry do
             scope_mode: "any"
           )
       },
+      "/v1/documents/{id}/approve" => %{
+        "post" =>
+          secured_operation(
+            "Documents",
+            "Approve an extracted purchase invoice or receipt as a vendor bill",
+            "approveDocument",
+            parameters: [path_param("id", "Document ID")],
+            success_description:
+              "Approved document; `merged` when it joined the vendor bill of the same purchase. " <>
+                "409 `document_not_awaiting_review` (with the document `status`) or " <>
+                "`probable_duplicate`; 422 `document_type_not_supported` or `no_expense_account`.",
+            success_schema: document_approval_response_schema(),
+            required_scopes: ["documents:write"]
+          )
+      },
       "/v1/attachments" => %{
         "get" =>
           secured_operation("Attachments", "List record attachments", "listAttachments",
@@ -1090,10 +1106,16 @@ defmodule Backfill.OpenAPI.RouteRegistry do
     properties =
       Map.merge(schema["properties"], %{
         "record_type" => nullable_string_schema(),
-        "record_id" => nullable_string_schema()
+        "record_id" => nullable_string_schema(),
+        "proof" => %{"type" => ["string", "null"], "enum" => ["invoice", "receipt", nil]}
       })
 
     Map.put(schema, "properties", properties)
+  end
+
+  defp document_approval_response_schema do
+    schema = document_status_response_schema()
+    put_in(schema, ["properties", "merged"], %{"type" => "boolean"})
   end
 
   defp attachment_create_schema do

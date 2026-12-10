@@ -1440,7 +1440,6 @@ export interface Components {
       document_date?: string;
       effective_date?: string;
       entry_date: string;
-      entry_number?: string;
       functional_currency?: string;
       lines: Array<{
         account_code?: string;
@@ -2566,6 +2565,7 @@ export interface Components {
       metadata?: Record<string, unknown>;
       paid_date?: string;
       payment_status?: "unpaid" | "partially_paid" | "paid" | "uncollectible";
+      proof?: "invoice" | "receipt";
       purchase_order_id?: string;
       source_id: string;
       source_system: string;
@@ -2782,6 +2782,26 @@ export interface OperationMap {
       data?: ComponentSchemas["CreditMemoRecord"];
       object?: "credit_memo";
     });
+  };
+
+  approveDocument: {
+    method: "POST";
+    path: "/v1/documents/{id}/approve";
+    pathParams: {
+      id: string;
+    };
+    query: Record<string, never>;
+    body: never;
+    response: {
+      external_reference: string;
+      id: string;
+      merged?: boolean;
+      object: "document";
+      proof?: "invoice" | "receipt" | null | null;
+      record_id?: string | null;
+      record_type?: string | null;
+      status: "processing" | "failed" | "awaiting_review" | "approved" | "dismissed";
+    };
   };
 
   approveExpense: {
@@ -4015,6 +4035,7 @@ export interface OperationMap {
       external_reference: string;
       id: string;
       object: "document";
+      proof?: "invoice" | "receipt" | null | null;
       record_id?: string | null;
       record_type?: string | null;
       status: "processing" | "failed" | "awaiting_review" | "approved" | "dismissed";
@@ -4552,6 +4573,7 @@ export interface OperationMap {
       external_reference: string;
       id: string;
       object: "document";
+      proof?: "invoice" | "receipt" | null | null;
       record_id?: string | null;
       record_type?: string | null;
       status: "processing" | "failed" | "awaiting_review" | "approved" | "dismissed";
@@ -4871,6 +4893,7 @@ export interface OperationMap {
       page?: number;
       sort?: string;
       status?: string;
+      proof?: string;
       start_date?: string;
       end_date?: string;
     };
@@ -5542,6 +5565,7 @@ export type OperationResponse<K extends OperationId> = OperationMap[K]["response
 
 export const operations = {
   approveCreditMemo: { method: "POST", path: "/v1/credit_memos/{id}/approve" },
+  approveDocument: { method: "POST", path: "/v1/documents/{id}/approve" },
   approveExpense: { method: "POST", path: "/v1/expenses/{id}/approve" },
   approveInvoice: { method: "POST", path: "/v1/invoices/{id}/approve" },
   approveSalesReceipt: { method: "POST", path: "/v1/sales_receipts/{id}/approve" },

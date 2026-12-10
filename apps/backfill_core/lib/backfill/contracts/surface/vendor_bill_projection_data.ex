@@ -32,6 +32,7 @@ defmodule Backfill.Contracts.Surface.VendorBillProjectionData do
       "due_date" => Map.get(document, :due_date),
       "vendor_id" => Map.get(document, :vendor_id),
       "vendor_name" => nil,
+      "proof" => (Map.get(document, :metadata) || %{})["proof"],
       "is_1099_eligible" => Map.get(document, :is_1099_eligible),
       "form_1099_type" => Map.get(document, :form_1099_type),
       "lines" => Enum.map(List.wrap(lines), &build_line/1),

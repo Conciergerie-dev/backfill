@@ -38,6 +38,7 @@ defmodule Backfill.Contracts.Surface.VendorBillProjections do
         :paid_date,
         :vendor_id,
         :vendor_name,
+        :proof,
         :purchase_order_id,
         :is_1099_eligible,
         :form_1099_type,

@@ -58,6 +58,9 @@ defmodule Backfill.Contracts.Canonical.VendorBill do
     field(:paid_date, :date, label: "Paid Date")
     field(:vendor_id, :string, required: true, label: "Vendor ID")
     field(:vendor_name, :string, label: "Vendor Name")
+
+    # Fork: what the bill rests on; a receipt still waits for the supplier's invoice.
+    field(:proof, :string, label: "Proof", enum: ~w(invoice receipt))
     field(:purchase_order_id, :string, label: "Purchase Order ID")
     field(:is_1099_eligible, :boolean, default: false, label: "1099 Eligible")
     field(:form_1099_type, :string, label: "1099 Form Type")

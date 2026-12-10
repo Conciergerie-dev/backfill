@@ -141,6 +141,57 @@ defmodule Backfill.DocumentExtractorTest do
     assert {:ok, _} = DocumentExtractor.extract(path, content_type: "application/pdf")
   end
 
+  test "the schema sent to mistral lists the vat fields", %{path: path} do
+    Req.Test.expect(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      decoded = Jason.decode!(body)
+      schema = decoded["document_annotation_format"]["json_schema"]["schema"]
+      breakdown = schema["properties"]["tax_breakdown"]
+
+      assert breakdown["type"] == "array"
+
+      for key <- ~w(rate taxable_amount tax_amount) do
+        assert breakdown["items"]["properties"][key]["type"] == "number"
+      end
+
+      assert schema["properties"]["vat_mention"]["enum"] ==
+               ["none", "reverse_charge", "not_applicable_293b", "exempt"]
+
+      assert decoded["document_annotation_prompt"] =~ "never invent a rate"
+      assert decoded["document_annotation_prompt"] =~ "art. 293 B"
+
+      respond(conn, Jason.encode!(%{"document_type" => "unknown"}))
+    end)
+
+    assert {:ok, _} = DocumentExtractor.extract(path, content_type: "application/pdf")
+  end
+
+  test "accepts an invoice annotation with two vat rates", %{path: path} do
+    annotation = %{
+      "document_type" => "invoice",
+      "total_amount" => 32.5,
+      "subtotal" => 28.18,
+      "tax_amount" => 4.32,
+      "tax_breakdown" => [
+        %{"rate" => 10, "taxable_amount" => 18.18, "tax_amount" => 1.82},
+        %{"rate" => 20, "taxable_amount" => 10.0, "tax_amount" => 2.5}
+      ],
+      "vat_mention" => "none"
+    }
+
+    Req.Test.expect(__MODULE__, &respond(&1, Jason.encode!(annotation)))
+
+    assert {:ok, ^annotation} = DocumentExtractor.extract(path, content_type: "application/pdf")
+  end
+
+  test "a vat_mention outside the enum is invalid_response", %{path: path} do
+    annotation = %{"document_type" => "invoice", "vat_mention" => "maybe"}
+    Req.Test.expect(__MODULE__, &respond(&1, Jason.encode!(annotation)))
+
+    assert {:error, :invalid_response} =
+             DocumentExtractor.extract(path, content_type: "application/pdf")
+  end
+
   test "null optional fields from the annotation are dropped, not rejected", %{path: path} do
     annotation = %{"document_type" => "invoice", "vendor_name" => "OVH", "due_date" => nil}
     Req.Test.expect(__MODULE__, &respond(&1, Jason.encode!(annotation)))

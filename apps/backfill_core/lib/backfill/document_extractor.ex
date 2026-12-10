@@ -14,7 +14,7 @@ defmodule Backfill.DocumentExtractor do
 
   require Logger
 
-  @extraction_schema_version 1
+  @extraction_schema_version 2
 
   @extraction_tool %{
     name: "extract_document_data",
@@ -57,8 +57,25 @@ defmodule Backfill.DocumentExtractor do
         },
         currency: %{type: "string", description: "Currency code (e.g., USD)"},
         total_amount: %{type: "number", description: "Total invoice amount"},
-        subtotal: %{type: "number", description: "Subtotal before tax"},
-        tax_amount: %{type: "number", description: "Tax amount"},
+        subtotal: %{type: "number", description: "Amount before tax, for invoices and receipts"},
+        tax_amount: %{type: "number", description: "Total tax, for invoices and receipts"},
+        tax_breakdown: %{
+          type: "array",
+          description: "VAT summary per rate, as printed on the document",
+          items: %{
+            type: "object",
+            properties: %{
+              rate: %{type: "number", description: "VAT rate in percent (20, 10, 5.5, 2.1)"},
+              taxable_amount: %{type: "number", description: "Amount before tax at this rate"},
+              tax_amount: %{type: "number", description: "VAT at this rate"}
+            }
+          }
+        },
+        vat_mention: %{
+          type: "string",
+          enum: ["none", "reverse_charge", "not_applicable_293b", "exempt"],
+          description: "VAT mention printed on the document"
+        },
         notes: %{type: "string", description: "Additional notes or memo on the document"},
         line_items: %{
           type: "array",
@@ -142,6 +159,13 @@ defmodule Backfill.DocumentExtractor do
     "medium" if some fields are uncertain, "low" if the document is unclear
   - Documents are often French: "Facture" is an invoice, "Reçu"/"Ticket" a receipt
   - Amounts written "1 234,56 €" are numbers (1234.56); dates written DD/MM/YYYY become YYYY-MM-DD
+  - VAT, for invoices and receipts:
+    - Fill subtotal (before tax), tax_amount (total VAT) and the total
+    - When the document prints a VAT summary per rate, fill tax_breakdown with one entry per
+      rate (rate in percent: 20, 10, 5.5, 2.1), its amount before tax and its VAT
+    - Only report rates printed on the document: never invent a rate
+    - vat_mention: "Autoliquidation" -> reverse_charge; "TVA non applicable, art. 293 B du CGI"
+      -> not_applicable_293b; "Exonération" or "exonéré" -> exempt; otherwise none
   """
 
   @doc """

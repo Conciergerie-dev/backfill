@@ -6,6 +6,7 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlersTest do
   alias Backfill.AccountsFixtures
   alias Backfill.Actor
   alias Backfill.DocumentExtractionEvidence
+  alias Backfill.Documents.Status
   alias Backfill.Domains.Banking
   alias Backfill.Domains.Finance
   alias Backfill.Domains.Import
@@ -619,7 +620,7 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlersTest do
       assert bill.currency == "EUR"
       assert bill.metadata["proof"] == "receipt"
       assert Inbox.get_task!(task.id, tenant: tenant.id, actor: actor).status == :resolved
-      assert Backfill.Documents.Status.for_upload(tenant, upload).proof == "receipt"
+      assert Status.for_upload(tenant, upload).proof == "receipt"
     end
 
     test "create_quote creates a quote for the named customer" do

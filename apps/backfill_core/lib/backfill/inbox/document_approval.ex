@@ -15,9 +15,9 @@ defmodule Backfill.Inbox.DocumentApproval do
 
   alias Backfill.Accounts.User
   alias Backfill.Actor
+  alias Backfill.ApiClients.ApiClient
   alias Backfill.DocumentExtractionEvidence
   alias Backfill.Domains.{Document, Finance, Inbox, Ledger}
-  alias Backfill.ApiClients.ApiClient
   alias Backfill.Inbox.DocumentApproval.{Evidence, ExtractedBill}
   alias Backfill.Permissions
 
@@ -105,12 +105,7 @@ defmodule Backfill.Inbox.DocumentApproval do
     with :ok <- validate_api_actor(actor, tenant.id),
          :ok <- validate_request_identity(request_identity) do
       TenantContext.with(tenant.id, fn ->
-        Repo.transaction(fn ->
-          Repo.put_tenant(tenant.id)
-
-          finish_approval(approve_extracted_locked(tenant.id, task_id, actor, request_identity))
-        end)
-        |> Repo.unwrap_transaction()
+        run_extracted_transaction(tenant.id, task_id, actor, request_identity)
       end)
     end
   end
@@ -290,6 +285,14 @@ defmodule Backfill.Inbox.DocumentApproval do
       nil -> {:error, :document_approval_authority_missing}
       {:error, _reason} = error -> error
     end
+  end
+
+  defp run_extracted_transaction(tenant_id, task_id, actor, request_identity) do
+    Repo.transaction(fn ->
+      Repo.put_tenant(tenant_id)
+      finish_approval(approve_extracted_locked(tenant_id, task_id, actor, request_identity))
+    end)
+    |> Repo.unwrap_transaction()
   end
 
   defp approve_extracted_locked(tenant_id, task_id, actor, request_identity) do

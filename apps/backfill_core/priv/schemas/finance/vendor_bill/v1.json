@@ -420,6 +420,14 @@
       ],
       "type": "string"
     },
+    "proof": {
+      "description": "Proof",
+      "enum": [
+        "invoice",
+        "receipt"
+      ],
+      "type": "string"
+    },
     "purchase_order_id": {
       "description": "Identifier for the related purchase order record.",
       "type": "string"
@@ -475,6 +483,10 @@
     },
     "vendor_id": {
       "description": "Identifier for the related vendor record.",
+      "type": "string"
+    },
+    "vendor_name": {
+      "description": "Vendor Name",
       "type": "string"
     }
   },

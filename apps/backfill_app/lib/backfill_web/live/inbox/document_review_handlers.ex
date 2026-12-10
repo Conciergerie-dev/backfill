@@ -94,7 +94,8 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
     |> assign(:document_preview_content_type, metadata["content_type"])
   end
 
-  defp expense_account_options(tenant_id, %{"document_type" => "invoice"}) do
+  defp expense_account_options(tenant_id, %{"document_type" => type})
+       when type in ["invoice", "receipt"] do
     case Ledger.list_accounts_by_type("expense", tenant: tenant_id) do
       {:ok, accounts} -> Enum.filter(accounts, & &1.active)
       _ -> []
@@ -557,6 +558,29 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
         %{
           "line_key" => "document-review-line-1",
           "description" => review_value(params, metadata, "vendor_name") || "Supplier bill",
+          "amount" => total,
+          "account_id" => presence(params["expense_account_id"])
+        }
+      ]
+    }
+
+    approve_and_report(socket, params, :vendor_bill, payload, "Bill")
+  end
+
+  def handle_approve(%{"action" => "create_receipt_bill"} = params, socket) do
+    metadata = socket.assigns.detail.metadata || %{}
+    total = review_value(params, metadata, "receipt_total")
+    vendor_name = review_value(params, metadata, "merchant_name")
+
+    payload = %{
+      "vendor_name" => vendor_name,
+      "currency" => review_value(params, metadata, "currency"),
+      "total_amount" => total,
+      "bill_date" => review_value(params, metadata, "receipt_date"),
+      "lines" => [
+        %{
+          "line_key" => "document-review-line-1",
+          "description" => vendor_name || "Supplier bill",
           "amount" => total,
           "account_id" => presence(params["expense_account_id"])
         }

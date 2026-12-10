@@ -582,6 +582,46 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlersTest do
       assert Inbox.get_task!(task.id, tenant: tenant.id, actor: actor).status == :resolved
     end
 
+    test "create_receipt_bill records a receipt as a supplier bill marked proof receipt" do
+      tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
+      {user, _tenant, tenant_user} = AccountsFixtures.user_with_tenant_fixture(%{tenant: tenant})
+      actor = Actor.new(user, tenant, tenant_user)
+      expense_account = account_by_slot!(tenant, "expense")
+
+      {task, upload} =
+        document_task!(tenant, %{
+          "document_type" => "receipt",
+          "merchant_name" => "OVH",
+          "receipt_date" => "2026-12-01",
+          "receipt_total" => "24.00",
+          "currency" => "EUR"
+        })
+
+      socket = review_socket(tenant, user, actor, task)
+
+      assert {:noreply, _updated} =
+               DocumentReviewHandlers.handle_approve(
+                 %{
+                   "action" => "create_receipt_bill",
+                   "task_id" => task.id,
+                   "merchant_name" => "OVH",
+                   "receipt_date" => "2026-12-01",
+                   "receipt_total" => "24.00",
+                   "expense_account_id" => expense_account.id
+                 },
+                 socket
+               )
+
+      assert_receive :reload_and_advance
+      assert [bill] = TenantRecords.all(tenant.id, from(row in VendorBill))
+      assert Decimal.equal?(bill.total_amount, Decimal.new("24.00"))
+      assert bill.bill_date == ~D[2026-12-01]
+      assert bill.currency == "EUR"
+      assert bill.metadata["proof"] == "receipt"
+      assert Inbox.get_task!(task.id, tenant: tenant.id, actor: actor).status == :resolved
+      assert Backfill.Documents.Status.for_upload(tenant, upload).proof == "receipt"
+    end
+
     test "create_quote creates a quote for the named customer" do
       tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
       {user, _tenant, tenant_user} = AccountsFixtures.user_with_tenant_fixture(%{tenant: tenant})

@@ -130,6 +130,30 @@ defmodule BackfillWeb.InboxLive.DocumentReviewTest do
       assert value(doc, "doc-review-expires-at") == "2026-12-20"
     end
 
+    test "a receipt is an expense by default and can be recorded as a supplier bill" do
+      receipt = metadata("receipt", %{"merchant_name" => "OVH", "receipt_total" => "24.00"})
+
+      doc = render_purchase(receipt)
+      assert action(doc) == "create_expense"
+      assert checked?(doc, "doc-review-receipt-as-expense")
+      assert doc |> LazyHTML.query("#doc-review-expense-account") |> Enum.empty?()
+
+      doc = render_purchase(receipt, %{"receipt_as" => "vendor_bill"})
+      assert action(doc) == "create_receipt_bill"
+      assert checked?(doc, "doc-review-receipt-as-vendor-bill")
+      refute doc |> LazyHTML.query("#doc-review-expense-account") |> Enum.empty?()
+
+      footer =
+        render_component(&DocumentReview.footer_actions/1,
+          task: %{id: Ecto.UUID.generate(), metadata: receipt},
+          tenant: @tenant,
+          document_form: %{"receipt_as" => "vendor_bill"}
+        )
+        |> LazyHTML.from_fragment()
+
+      assert text(footer) =~ "Create Supplier Bill"
+    end
+
     test "a received quote is kept as a document without a create action" do
       metadata =
         metadata("quote", %{"vendor_name" => "Plombier", "customer_name" => "Conciergerie"})

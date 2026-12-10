@@ -133,7 +133,10 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
           </button>
         <% "receipt" -> %>
           <button type="submit" form="doc-review-form" class="btn btn-primary btn-sm">
-            <.icon name="hero-check" class="size-4" /> Create Expense
+            <.icon name="hero-check" class="size-4" />
+            {if receipt_as(@document_form) == :vendor_bill,
+              do: "Create Supplier Bill",
+              else: "Create Expense"}
           </button>
         <% "bank_statement" -> %>
           <button type="submit" form="doc-review-form" class="btn btn-primary btn-sm">
@@ -407,14 +410,42 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
     """
   end
 
+  attr(:expense_accounts, :list, required: true)
+  attr(:selected, :any, default: nil)
+
+  defp expense_account_field(assigns) do
+    ~H"""
+    <div class="col-span-2">
+      <label for="doc-review-expense-account" class="block text-sm font-medium text-base-content mb-1">Expense Account</label>
+      <%= if @expense_accounts == [] do %>
+        <p id="doc-review-no-expense-account" class="text-sm text-warning">
+          This company has no expense account yet. Add one in your chart of accounts, then come back to this bill.
+        </p>
+      <% else %>
+        <select id="doc-review-expense-account" name="expense_account_id" class="select select-bordered select-sm w-full">
+          <%= for account <- @expense_accounts do %>
+            <option value={account.id} selected={@selected == account.id}>
+              {account_label(account)}
+            </option>
+          <% end %>
+        </select>
+      <% end %>
+    </div>
+    """
+  end
+
+  defp selected_expense_account(assigns) do
+    assigns.document_form["expense_account_id"] ||
+      Enum.find_value(assigns.expense_accounts, &(Map.get(&1, :slot) == "expense" && &1.id))
+  end
+
+  # Fork: a receipt is a paid supplier invoice; it can be recorded as a supplier bill instead.
+  def receipt_as(document_form),
+    do:
+      if((document_form || %{})["receipt_as"] == "vendor_bill", do: :vendor_bill, else: :expense)
+
   defp vendor_bill_form(assigns) do
-    assigns =
-      assign(
-        assigns,
-        :selected_expense_account,
-        assigns.document_form["expense_account_id"] ||
-          Enum.find_value(assigns.expense_accounts, &(Map.get(&1, :slot) == "expense" && &1.id))
-      )
+    assigns = assign(assigns, :selected_expense_account, selected_expense_account(assigns))
 
     ~H"""
     <div class="space-y-5">
@@ -470,22 +501,10 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
                 <% end %>
               </select>
             </div>
-            <div class="col-span-2">
-              <label for="doc-review-expense-account" class="block text-sm font-medium text-base-content mb-1">Expense Account</label>
-              <%= if @expense_accounts == [] do %>
-                <p id="doc-review-no-expense-account" class="text-sm text-warning">
-                  This company has no expense account yet. Add one in your chart of accounts, then come back to this bill.
-                </p>
-              <% else %>
-                <select id="doc-review-expense-account" name="expense_account_id" class="select select-bordered select-sm w-full">
-                  <%= for account <- @expense_accounts do %>
-                    <option value={account.id} selected={@selected_expense_account == account.id}>
-                      {account_label(account)}
-                    </option>
-                  <% end %>
-                </select>
-              <% end %>
-            </div>
+            <.expense_account_field
+              expense_accounts={@expense_accounts}
+              selected={@selected_expense_account}
+            />
           </div>
         </div>
 
@@ -581,6 +600,11 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
   end
 
   defp receipt_form(assigns) do
+    assigns =
+      assigns
+      |> assign(:receipt_as, receipt_as(assigns.document_form))
+      |> assign(:selected_expense_account, selected_expense_account(assigns))
+
     ~H"""
     <div class="space-y-6">
       <div class="flex items-center gap-2 mb-2">
@@ -594,8 +618,20 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
       </div>
 
       <form id="doc-review-form" phx-submit="approve_document" phx-change="document_form_change" class="space-y-4">
-        <input type="hidden" name="action" value="create_expense" />
+        <input :if={@receipt_as == :expense} type="hidden" name="action" value="create_expense" />
+        <input :if={@receipt_as == :vendor_bill} type="hidden" name="action" value="create_receipt_bill" />
         <input type="hidden" name="task_id" value={@task.id} />
+
+        <div id="doc-review-receipt-as" class="flex items-center gap-4 text-sm" role="radiogroup" aria-label="Record the receipt as">
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input type="radio" id="doc-review-receipt-as-expense" name="receipt_as" value="expense" class="radio radio-sm" checked={@receipt_as == :expense} />
+            Expense
+          </label>
+          <label class="flex items-center gap-2 cursor-pointer">
+            <input type="radio" id="doc-review-receipt-as-vendor-bill" name="receipt_as" value="vendor_bill" class="radio radio-sm" checked={@receipt_as == :vendor_bill} />
+            Supplier bill (paid, invoice to come)
+          </label>
+        </div>
 
         <div class="grid grid-cols-2 gap-4">
           <div>
@@ -645,9 +681,17 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
               class="input input-bordered input-sm w-full"
             />
           </div>
+          <.expense_account_field
+            :if={@receipt_as == :vendor_bill}
+            expense_accounts={@expense_accounts}
+            selected={@selected_expense_account}
+          />
         </div>
 
-        <.source_attachment metadata={@metadata} record_label="expense" />
+        <.source_attachment
+          metadata={@metadata}
+          record_label={if @receipt_as == :vendor_bill, do: "bill", else: "expense"}
+        />
       </form>
     </div>
     """

@@ -276,10 +276,15 @@ defmodule Backfill.Inbox.DocumentApproval do
          {:ok, blob} <- verify_blob(upload),
          :ok <- verify_task_state(task, kind, actor),
          command_key = command_key(task, kind, verified.authority),
-         payload = prepare_direct_payload(reviewed_payload, tenant, task, kind),
+         proof = direct_proof(kind, verified.result),
+         payload =
+           reviewed_payload
+           |> prepare_direct_payload(tenant, task, kind)
+           |> put_proof(proof),
          {:ok, result} <- direct_target(tenant, task, kind, payload, actor, command_key),
          :ok <- attach_source_file(tenant.id, kind, upload, blob, result, actor),
-         {:ok, _task} <- resolve_direct_task(task, kind, result, actor, tenant.id, command_key) do
+         {:ok, _task} <-
+           resolve_direct_task(task, kind, result, actor, tenant.id, command_key, proof: proof) do
       {:ok, result}
     else
       nil -> {:error, :document_approval_authority_missing}
@@ -320,6 +325,7 @@ defmodule Backfill.Inbox.DocumentApproval do
          :ok <- attach_source_file(tenant.id, :vendor_bill, upload, blob, result, actor),
          {:ok, _task} <-
            resolve_direct_task(task, :vendor_bill, result, actor, tenant.id, command_key,
+             proof: proof,
              metadata: %{"api_approval" => api_approval(actor, request_identity, proof, outcome)},
              notes_suffix: ":api-client:#{actor.api_client_id}"
            ) do
@@ -463,6 +469,16 @@ defmodule Backfill.Inbox.DocumentApproval do
       _unauthorized -> {:error, :document_approval_actor_unauthorized}
     end
   end
+
+  # What the source document proves: a receipt is a paid supplier invoice still lacking the invoice.
+  defp direct_proof(:vendor_bill, %{"document_type" => "receipt"}), do: "receipt"
+  defp direct_proof(:vendor_bill, _extracted), do: "invoice"
+  defp direct_proof(_kind, _extracted), do: nil
+
+  defp put_proof(payload, nil), do: payload
+
+  defp put_proof(payload, proof),
+    do: Map.update(payload, "metadata", %{"proof" => proof}, &Map.put(&1 || %{}, "proof", proof))
 
   defp prepare_direct_payload(payload, tenant, task, kind) do
     payload
@@ -642,8 +658,6 @@ defmodule Backfill.Inbox.DocumentApproval do
     ]
   end
 
-  defp resolve_direct_task(task, kind, result, actor, tenant_id, command_key, extra \\ [])
-
   defp resolve_direct_task(
          %Task{status: :resolved} = task,
          _kind,
@@ -669,7 +683,10 @@ defmodule Backfill.Inbox.DocumentApproval do
         Keyword.get(extra, :notes_suffix, "")
 
     with %CanonicalVersion{} = version <- lock_target_head(tenant_id, document_id),
-         state = completed_target_state(kind, %{id: document_id}, version, command_key),
+         state =
+           kind
+           |> completed_target_state(%{id: document_id}, version, command_key)
+           |> then(&if(proof = extra[:proof], do: Map.put(&1, "proof", proof), else: &1)),
          completion = %{
            "schema_version" => @schema_version,
            "state" => state,
@@ -735,7 +752,11 @@ defmodule Backfill.Inbox.DocumentApproval do
 
   defp verify_document_kind(:invoice, %{"document_type" => "invoice"}), do: :ok
   defp verify_document_kind(:expense, %{"document_type" => "receipt"}), do: :ok
-  defp verify_document_kind(:vendor_bill, %{"document_type" => "invoice"}), do: :ok
+
+  defp verify_document_kind(:vendor_bill, %{"document_type" => type})
+       when type in ["invoice", "receipt"],
+       do: :ok
+
   defp verify_document_kind(:quote, %{"document_type" => "quote"}), do: :ok
   defp verify_document_kind(_kind, _result), do: {:error, :document_approval_kind_changed}
 

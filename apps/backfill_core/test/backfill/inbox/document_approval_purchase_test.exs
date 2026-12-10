@@ -9,6 +9,7 @@ defmodule Backfill.Inbox.DocumentApprovalPurchaseTest do
   alias Backfill.AccountsFixtures
   alias Backfill.Actor
   alias Backfill.DocumentExtractionEvidence
+  alias Backfill.Documents.Status
   alias Backfill.Domains.{Finance, Import, Inbox, Ledger, Procurement}
   alias Backfill.Inbox.{DocumentApproval, TaskGenerator}
   alias Backfill.Resources.Attachment
@@ -38,7 +39,7 @@ defmodule Backfill.Inbox.DocumentApprovalPurchaseTest do
         actor: context.actor
       )
 
-    {task, _upload} = document_task!(context.tenant, %{"document_type" => "invoice"})
+    {task, upload} = document_task!(context.tenant, %{"document_type" => "invoice"})
 
     assert {:ok, result} =
              DocumentApproval.approve(
@@ -64,6 +65,30 @@ defmodule Backfill.Inbox.DocumentApprovalPurchaseTest do
     state = task.metadata["document_approval_completion"]["state"]
     assert state["document_kind"] == "vendor_bill"
     assert state["document_id"] == bill.id
+    assert Status.for_upload(context.tenant, upload).proof == "invoice"
+  end
+
+  test "approves a receipt document as a vendor bill marked proof receipt", context do
+    expense = account_by_slot!(context.tenant, "expense")
+    {task, upload} = document_task!(context.tenant, %{"document_type" => "receipt"})
+
+    assert {:ok, result} =
+             DocumentApproval.approve(
+               context.tenant,
+               task.id,
+               :vendor_bill,
+               vendor_bill_payload(expense.id, %{
+                 "vendor_name" => "Boulangerie",
+                 "metadata" => %{"proof" => "receipt"}
+               }),
+               context.actor,
+               @request
+             )
+
+    bill = Procurement.get_canonical_vendor_bill!(result.document_id, tenant: context.tenant.id)
+    assert bill.metadata["proof"] == "receipt"
+    assert bill.approval_status == :draft
+    assert Status.for_upload(context.tenant, upload).proof == "receipt"
   end
 
   test "a vendor bill without due date falls back to the bill date and creates its vendor",
@@ -109,7 +134,7 @@ defmodule Backfill.Inbox.DocumentApprovalPurchaseTest do
         actor: context.actor
       )
 
-    {task, _upload} = document_task!(context.tenant, %{"document_type" => "quote"})
+    {task, upload} = document_task!(context.tenant, %{"document_type" => "quote"})
 
     payload = %{
       "document_number" => "D-2026-014",
@@ -145,17 +170,19 @@ defmodule Backfill.Inbox.DocumentApprovalPurchaseTest do
 
     assert state["document_kind"] == "quote"
     assert state["document_id"] == quote.id
+    assert Status.for_upload(context.tenant, upload).proof == nil
   end
 
-  test "vendor_bill requires an invoice document and quote a quote document", context do
+  test "vendor_bill requires an invoice or receipt document and quote a quote document",
+       context do
     expense = account_by_slot!(context.tenant, "expense")
-    {receipt_task, _} = document_task!(context.tenant, %{"document_type" => "receipt"})
+    {quote_task, _} = document_task!(context.tenant, %{"document_type" => "quote"})
     {invoice_task, _} = document_task!(context.tenant, %{"document_type" => "invoice"})
 
     assert {:error, :document_approval_kind_changed} =
              DocumentApproval.approve(
                context.tenant,
-               receipt_task.id,
+               quote_task.id,
                :vendor_bill,
                vendor_bill_payload(expense.id, %{"vendor_name" => "X"}),
                context.actor,

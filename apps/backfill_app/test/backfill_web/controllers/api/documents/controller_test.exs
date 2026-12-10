@@ -123,6 +123,8 @@ defmodule BackfillWeb.Api.Documents.ControllerTest do
       assert shown["status"] == "processing"
       assert Map.has_key?(shown, "record_type")
       assert Map.has_key?(shown, "record_id")
+      assert Map.has_key?(shown, "proof")
+      assert shown["proof"] == nil
 
       found =
         build_conn()
@@ -224,6 +226,7 @@ defmodule BackfillWeb.Api.Documents.ControllerTest do
       assert body["status"] == "approved"
       assert body["record_type"] == "vendor_bill"
       assert is_binary(body["record_id"])
+      assert body["proof"] == "invoice"
       refute Map.has_key?(body, "merged")
 
       shown =
@@ -259,6 +262,15 @@ defmodule BackfillWeb.Api.Documents.ControllerTest do
       body = client |> approve(receipt.id) |> json_response(200)
       assert body["record_id"] == bill_id
       assert body["merged"] == true
+      assert body["proof"] == "receipt"
+
+      found =
+        build_conn()
+        |> bearer_auth(client)
+        |> get("/v1/documents", %{"external_reference" => "mail:recu.pdf"})
+        |> json_response(200)
+
+      assert found["proof"] == "receipt"
     end
 
     test "answers 409 with the status of a document not awaiting review", %{client: client} do

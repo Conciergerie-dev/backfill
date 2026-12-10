@@ -10,7 +10,7 @@ defmodule Backfill.Documents.ApprovalTest do
 
   alias Backfill.AccountsFixtures
   alias Backfill.Actor
-  alias Backfill.Documents.Approval
+  alias Backfill.Documents.{Approval, Status}
   alias Backfill.Domains.{Inbox, Procurement}
   alias Backfill.Inbox.DocumentApproval
   alias Backfill.Resources.{Attachment, CanonicalVersion}
@@ -88,6 +88,8 @@ defmodule Backfill.Documents.ApprovalTest do
     {bill!(context, id).metadata["proof"], get_in(version.payload, ["metadata", "proof"])}
   end
 
+  defp document_proof(context, upload), do: Status.for_upload(context.tenant, upload).proof
+
   defp line_account(context, id) do
     TenantRecords.all(
       context.tenant.id,
@@ -163,6 +165,7 @@ defmodule Backfill.Documents.ApprovalTest do
       assert bill.due_date == ~D[2026-12-31]
       assert bill.document_number == "F-2026-77"
       assert proof(context, id) == {"invoice", "invoice"}
+      assert document_proof(context, upload) == "invoice"
       assert line_account(context, id) == account_by_slot!(context.tenant, "expense").id
 
       [%Vendor{id: vendor_id}] =
@@ -194,6 +197,7 @@ defmodule Backfill.Documents.ApprovalTest do
       assert bill.due_date == ~D[2026-12-01]
       assert bill.approval_status == :draft
       assert proof(context, id) == {"receipt", "receipt"}
+      assert document_proof(context, upload) == "receipt"
     end
 
     test "retrying with the same key returns the same bill", context do
@@ -227,6 +231,7 @@ defmodule Backfill.Documents.ApprovalTest do
 
         assert {:error, :document_type_not_supported} = approve(context, upload)
         assert task_status(context, task) == :open
+        assert document_proof(context, upload) == nil
       end
 
       assert TenantRecords.count(context.tenant.id, VendorBill) == 0
@@ -302,6 +307,7 @@ defmodule Backfill.Documents.ApprovalTest do
       assert TenantRecords.count(context.tenant.id, VendorBill) == 1
       assert length(attachments(context, bill_id)) == 2
       assert proof(context, bill_id) == {"invoice", "invoice"}
+      assert document_proof(context, receipt_upload) == "receipt"
 
       task = Inbox.get_task!(task.id, tenant: context.tenant.id)
       assert task.status == :resolved
@@ -320,6 +326,8 @@ defmodule Backfill.Documents.ApprovalTest do
       assert TenantRecords.count(context.tenant.id, VendorBill) == 1
       assert length(attachments(context, bill_id)) == 2
       assert proof(context, bill_id) == {"invoice", "invoice"}
+      assert document_proof(context, invoice_upload) == "invoice"
+      assert document_proof(context, receipt_upload) == "receipt"
     end
 
     test "a second invoice for the same purchase is a probable duplicate", context do

@@ -179,7 +179,11 @@ defmodule BackfillWeb.Api.Documents.Controller do
 
     upload
     |> document_body(status)
-    |> Map.merge(%{"record_type" => status.record_type, "record_id" => status.record_id})
+    |> Map.merge(%{
+      "record_type" => status.record_type,
+      "record_id" => status.record_id,
+      "proof" => status.proof
+    })
   end
 
   defp validate(params) do

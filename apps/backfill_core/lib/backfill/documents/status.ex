@@ -5,7 +5,12 @@ defmodule Backfill.Documents.Status do
 
   alias Backfill.Domains.Inbox
 
-  @type t :: %{status: String.t(), record_type: String.t() | nil, record_id: String.t() | nil}
+  @type t :: %{
+          status: String.t(),
+          record_type: String.t() | nil,
+          record_id: String.t() | nil,
+          proof: String.t() | nil
+        }
 
   @spec for_upload(map(), map()) :: t()
   def for_upload(tenant, upload) do
@@ -25,8 +30,9 @@ defmodule Backfill.Documents.Status do
 
   def classify(_upload, %{status: :resolved, metadata: metadata}) do
     case get_in(metadata || %{}, ["document_approval_completion", "state"]) do
-      %{"document_kind" => kind, "document_id" => id} when is_binary(kind) and is_binary(id) ->
-        %{status: "approved", record_type: kind, record_id: id}
+      %{"document_kind" => kind, "document_id" => id} = state
+      when is_binary(kind) and is_binary(id) ->
+        %{status: "approved", record_type: kind, record_id: id, proof: proof(kind, state)}
 
       _no_record ->
         result("dismissed")
@@ -35,5 +41,9 @@ defmodule Backfill.Documents.Status do
 
   def classify(_upload, _task), do: result("dismissed")
 
-  defp result(status), do: %{status: status, record_type: nil, record_id: nil}
+  # The document's own nature; before the marker only invoices could become vendor bills.
+  defp proof("vendor_bill", state), do: state["proof"] || "invoice"
+  defp proof(_kind, _state), do: nil
+
+  defp result(status), do: %{status: status, record_type: nil, record_id: nil, proof: nil}
 end

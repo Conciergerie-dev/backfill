@@ -10,10 +10,10 @@ defmodule Backfill.Documents.StatusTest do
   defp upload(status), do: %{status: status}
   defp task(status, metadata \\ %{}), do: %{status: status, metadata: metadata}
 
-  defp completed(kind, id),
+  defp completed(kind, id, extra \\ %{}),
     do: %{
       "document_approval_completion" => %{
-        "state" => %{"document_kind" => kind, "document_id" => id}
+        "state" => Map.merge(%{"document_kind" => kind, "document_id" => id}, extra)
       }
     }
 
@@ -32,15 +32,31 @@ defmodule Backfill.Documents.StatusTest do
   test "an open task awaits review" do
     for status <- [:open, :in_progress, :snoozed] do
       assert Status.classify(upload(:committed), task(status)) ==
-               %{status: "awaiting_review", record_type: nil, record_id: nil}
+               %{status: "awaiting_review", record_type: nil, record_id: nil, proof: nil}
     end
   end
 
   test "a resolved task with a completion is approved with its record" do
-    for kind <- ~w(invoice expense vendor_bill quote) do
+    for kind <- ~w(invoice expense quote) do
       assert Status.classify(upload(:committed), task(:resolved, completed(kind, "rec-1"))) ==
-               %{status: "approved", record_type: kind, record_id: "rec-1"}
+               %{status: "approved", record_type: kind, record_id: "rec-1", proof: nil}
     end
+  end
+
+  test "a document that became a vendor bill reports its own proof" do
+    receipt = completed("vendor_bill", "rec-1", %{"proof" => "receipt"})
+
+    assert Status.classify(upload(:committed), task(:resolved, receipt)) ==
+             %{
+               status: "approved",
+               record_type: "vendor_bill",
+               record_id: "rec-1",
+               proof: "receipt"
+             }
+
+    # Before the marker only invoices could become vendor bills.
+    assert Status.classify(upload(:committed), task(:resolved, completed("vendor_bill", "rec-1"))).proof ==
+             "invoice"
   end
 
   test "a dismissed task, or a resolved one without completion, is dismissed" do

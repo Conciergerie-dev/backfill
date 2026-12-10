@@ -20,7 +20,8 @@ defmodule Backfill.Tenants do
                         :nav_visibility,
                         :dashboard_config,
                         :timezone,
-                        :digest_settings
+                        :digest_settings,
+                        :vat_settings
                       ])
 
   @doc """
@@ -429,6 +430,7 @@ defmodule Backfill.Tenants do
   defp normalize_key("dashboard_config"), do: :dashboard_config
   defp normalize_key("timezone"), do: :timezone
   defp normalize_key("digest_settings"), do: :digest_settings
+  defp normalize_key("vat_settings"), do: :vat_settings
   defp normalize_key("onboarding_step"), do: :onboarding_step
   defp normalize_key("onboarding_completed_at"), do: :onboarding_completed_at
   defp normalize_key("industry"), do: :industry

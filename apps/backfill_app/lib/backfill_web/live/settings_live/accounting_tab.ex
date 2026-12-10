@@ -263,6 +263,53 @@ defmodule BackfillWeb.SettingsLive.AccountingTab do
       </.settings_card>
 
       <.settings_card
+        title="VAT"
+        description="Whether this company deducts the VAT it pays on purchases."
+      >
+        <p :if={Backfill.Vat.Deduction.setting(@tenant.vat_settings) == :unset} id="vat-settings-unset" class="text-sm text-warning mb-3">
+          Not set: purchases with VAT cannot be posted until you choose.
+        </p>
+        <.form
+          for={%{}}
+          as={:vat}
+          id="vat-settings-form"
+          phx-submit="update_vat_settings"
+          phx-target={@myself}
+          class="space-y-3"
+        >
+          <div class="flex flex-wrap items-center gap-4 text-sm" role="radiogroup" aria-label="Deducts VAT">
+            <label :for={{value, label} <- [{"full", "Yes"}, {"none", "No"}, {"partial", "Partially"}]} class="flex items-center gap-2 cursor-pointer">
+              <input
+                type="radio"
+                id={"vat-deduction-#{value}"}
+                name="vat[deduction]"
+                value={value}
+                class="radio radio-sm"
+                checked={@tenant.vat_settings["deduction"] == value}
+              />
+              {label}
+            </label>
+          </div>
+          <div>
+            <label for="vat-coefficient" class="block text-sm font-medium text-base-content mb-1">
+              Deduction coefficient (%), when partially
+            </label>
+            <input
+              type="number"
+              id="vat-coefficient"
+              name="vat[coefficient]"
+              min="0"
+              max="100"
+              step="0.01"
+              value={@tenant.vat_settings["coefficient"]}
+              class="input input-bordered input-sm w-32"
+            />
+          </div>
+          <button type="submit" id="vat-settings-save" class="btn btn-primary btn-sm">Save</button>
+        </.form>
+      </.settings_card>
+
+      <.settings_card
         title="Approval Settings"
         description="Configure which document types require approval before journal entries are posted."
       >
@@ -620,6 +667,60 @@ defmodule BackfillWeb.SettingsLive.AccountingTab do
     end
   end
 
+  def handle_event("update_vat_settings", %{"vat" => params}, socket) do
+    tenant = socket.assigns.tenant
+
+    with {:ok, vat_settings} <- Backfill.Vat.Deduction.from_form(params),
+         {:ok, updated_tenant} <-
+           Tenants.update_tenant(tenant, %{vat_settings: vat_settings},
+             actor: socket.assigns[:actor]
+           ) do
+      send(self(), {:tenant_updated, updated_tenant})
+
+      Backfill.Audit.log(tenant.id, %{
+        actor_type: "user",
+        actor_id: actor_id(socket),
+        actor_label: actor_label(socket),
+        action: "settings.vat_updated",
+        resource_type: "tenant",
+        resource_id: tenant.id,
+        summary: "Updated VAT deduction",
+        metadata: %{vat_settings: vat_settings},
+        ip_address: actor_ip(socket)
+      })
+
+      socket = assign(socket, :tenant, updated_tenant)
+
+      case ensure_vat_accounts(vat_settings, tenant.id, socket.assigns[:actor]) do
+        :ok ->
+          {:noreply, notify_flash(socket, :success, "VAT settings updated")}
+
+        {:error, {:vat_account_conflict, code}} ->
+          {:noreply,
+           notify_flash(
+             socket,
+             :error,
+             "Account #{code} exists under another name: assign the VAT recoverable slot in the chart of accounts."
+           )}
+
+        {:error, _reason} ->
+          {:noreply,
+           notify_flash(
+             socket,
+             :error,
+             "VAT settings saved, but the VAT accounts could not be created"
+           )}
+      end
+    else
+      {:error, :invalid_coefficient} ->
+        {:noreply,
+         notify_flash(socket, :error, "The deduction coefficient must be between 0 and 100")}
+
+      {:error, _reason} ->
+        {:noreply, notify_flash(socket, :error, "Failed to update VAT settings")}
+    end
+  end
+
   def handle_event("update_approval_settings", %{"approval" => params}, socket) do
     tenant = socket.assigns.tenant
 
@@ -895,6 +996,18 @@ defmodule BackfillWeb.SettingsLive.AccountingTab do
     |> Enum.map(fn {name, required} ->
       missing = Enum.reject(required, &MapSet.member?(assigned, &1))
       {name, missing == [], missing}
+    end)
+  end
+
+  # Fork: the 445xx accounts a deducting company needs, created outside any transaction for the audit log.
+  defp ensure_vat_accounts(%{"deduction" => "none"}, _tenant_id, _actor), do: :ok
+
+  defp ensure_vat_accounts(_settings, tenant_id, actor) do
+    Enum.reduce_while(["tax_recoverable", "tax"], :ok, fn slot, :ok ->
+      case Backfill.Vat.Accounts.ensure(tenant_id, slot, actor) do
+        {:ok, _account} -> {:cont, :ok}
+        {:error, _reason} = error -> {:halt, error}
+      end
     end)
   end
 end

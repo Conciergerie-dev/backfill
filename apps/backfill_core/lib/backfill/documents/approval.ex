@@ -1,0 +1,61 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule Backfill.Documents.Approval do
+  @moduledoc """
+  Fork: approves a deposited document on behalf of the API key, as extracted.
+
+  An extracted purchase invoice or receipt becomes a draft vendor bill, or joins the bill
+  of the same purchase. Only a document awaiting review can be approved.
+  """
+
+  alias Backfill.Actor
+  alias Backfill.Documents.Status
+  alias Backfill.Domains.Inbox
+  alias Backfill.Inbox.DocumentApproval
+  alias Backfill.Permissions
+
+  @type result :: %{record_type: String.t(), record_id: Ecto.UUID.t(), merged: boolean()}
+
+  @spec approve(map(), map(), Actor.t(), DocumentApproval.request_identity()) ::
+          {:ok, result()}
+          | {:error,
+             :forbidden
+             | {:not_awaiting_review, String.t()}
+             | :document_type_not_supported
+             | :no_expense_account
+             | :probable_duplicate
+             | term()}
+  def approve(tenant, upload, actor, request_identity) do
+    task = Inbox.get_task_for_source!("upload", upload.id, tenant: tenant.id, authorize?: false)
+
+    cond do
+      not authorized?(tenant, actor) ->
+        {:error, :forbidden}
+
+      # An approved document still answers its own key's retry with the same record.
+      Status.classify(upload, task).status in ["awaiting_review", "approved"] ->
+        tenant
+        |> DocumentApproval.approve_extracted(task.id, actor, request_identity)
+        |> result(upload, task)
+
+      true ->
+        {:error, {:not_awaiting_review, Status.classify(upload, task).status}}
+    end
+  end
+
+  defp authorized?(tenant, %Actor{} = actor),
+    do: Permissions.permitted_in_tenant?(actor, tenant.id, "documents:write")
+
+  defp authorized?(_tenant, _actor), do: false
+
+  defp result({:ok, %{document_id: id, merged: merged}}, _upload, _task),
+    do: {:ok, %{record_type: "vendor_bill", record_id: id, merged: merged}}
+
+  defp result({:error, :document_not_awaiting_review}, upload, task),
+    do: {:error, {:not_awaiting_review, Status.classify(upload, task).status}}
+
+  defp result({:error, :document_approval_actor_unauthorized}, _upload, _task),
+    do: {:error, :forbidden}
+
+  defp result({:error, _reason} = error, _upload, _task), do: error
+end

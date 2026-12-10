@@ -17,7 +17,9 @@ defmodule Backfill.Inbox.DocumentApproval do
   alias Backfill.Actor
   alias Backfill.DocumentExtractionEvidence
   alias Backfill.Domains.{Document, Finance, Inbox, Ledger}
-  alias Backfill.Inbox.DocumentApproval.Evidence
+  alias Backfill.ApiClients.ApiClient
+  alias Backfill.Inbox.DocumentApproval.{Evidence, ExtractedBill}
+  alias Backfill.Permissions
 
   alias Backfill.Inbound.Finance.{
     ExpenseReactor,
@@ -88,6 +90,33 @@ defmodule Backfill.Inbox.DocumentApproval do
 
   def approve(_tenant, _task_id, _kind, _reviewed_payload, _actor, _request_identity),
     do: {:error, :document_approval_request_invalid}
+
+  @doc """
+  Fork: approves an extracted purchase invoice or receipt as a draft vendor bill on behalf of
+  an API key, as extracted, or attaches it to the bill of the same purchase.
+
+  The key must belong to the tenant and carry `documents:write`. A retry by the same key
+  returns the same record.
+  """
+  @spec approve_extracted(map(), Ecto.UUID.t(), Actor.t(), request_identity()) ::
+          {:ok, %{document_id: Ecto.UUID.t(), merged: boolean()}} | {:error, term()}
+  def approve_extracted(tenant, task_id, %Actor{} = actor, request_identity)
+      when is_binary(task_id) and is_map(request_identity) do
+    with :ok <- validate_api_actor(actor, tenant.id),
+         :ok <- validate_request_identity(request_identity) do
+      TenantContext.with(tenant.id, fn ->
+        Repo.transaction(fn ->
+          Repo.put_tenant(tenant.id)
+
+          finish_approval(approve_extracted_locked(tenant.id, task_id, actor, request_identity))
+        end)
+        |> Repo.unwrap_transaction()
+      end)
+    end
+  end
+
+  def approve_extracted(_tenant, _task_id, _actor, _request_identity),
+    do: {:error, :document_approval_actor_unauthorized}
 
   defdelegate valid_source_evidence?(evidence), to: Evidence
 
@@ -258,6 +287,183 @@ defmodule Backfill.Inbox.DocumentApproval do
     end
   end
 
+  defp approve_extracted_locked(tenant_id, task_id, actor, request_identity) do
+    with {:ok, tenant, actor} <- reconstruct_api_actor(tenant_id, actor),
+         %Task{} = task <- lock_task(tenant_id, task_id),
+         %Upload{} = upload <- lock_upload(tenant_id, task.source_id) do
+      case api_completion(task, actor) do
+        {:ok, result} -> {:ok, result}
+        :none -> approve_extracted_task(tenant, task, upload, actor, request_identity)
+      end
+    else
+      nil -> {:error, :document_approval_authority_missing}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp approve_extracted_task(tenant, task, upload, actor, request_identity) do
+    with :ok <- api_task_open(task),
+         {:ok, verified} <- DocumentExtractionEvidence.verify(task, upload),
+         {:ok, proof} <- ExtractedBill.proof(verified.result, tenant),
+         {:ok, blob} <- verify_blob(upload),
+         command_key = command_key(task, :vendor_bill, verified.authority),
+         payload =
+           verified.result
+           |> ExtractedBill.payload(proof, tenant)
+           |> then(&prepare_direct_payload(&1, tenant, task, :vendor_bill)),
+         {:ok, vendor, _read} <-
+           authorize_party(tenant.id, Vendor, nil, payload["vendor_name"]),
+         provenance = api_provenance(request_identity),
+         {:ok, outcome} <-
+           api_bill(tenant, task, payload, vendor, proof, actor, command_key, provenance),
+         result = %{document_id: outcome.document_id},
+         :ok <- attach_source_file(tenant.id, :vendor_bill, upload, blob, result, actor),
+         {:ok, _task} <-
+           resolve_direct_task(task, :vendor_bill, result, actor, tenant.id, command_key,
+             metadata: %{"api_approval" => api_approval(actor, request_identity, proof, outcome)},
+             notes_suffix: ":api-client:#{actor.api_client_id}"
+           ) do
+      {:ok, %{document_id: outcome.document_id, merged: outcome.merged}}
+    end
+  end
+
+  # Before creating anything, a receipt or invoice of an already recorded purchase joins its bill.
+  defp api_bill(tenant, task, payload, vendor, proof, actor, command_key, provenance) do
+    case {ExtractedBill.matches(tenant.id, vendor, payload), proof} do
+      {[], _proof} ->
+        create_api_bill(tenant, task, payload, vendor, actor, command_key, provenance)
+
+      {[bill], "receipt"} ->
+        {:ok, %{document_id: bill.id, merged: true}}
+
+      {[bill], "invoice"} ->
+        if ExtractedBill.bill_proof(bill) == "receipt",
+          do: upgrade_proof(tenant, bill, actor, command_key, provenance),
+          else: {:error, :probable_duplicate}
+
+      _ambiguous ->
+        {:error, :probable_duplicate}
+    end
+  end
+
+  defp create_api_bill(tenant, task, payload, vendor, actor, command_key, provenance) do
+    with {:ok, account_id} <- ExtractedBill.expense_account(tenant.id, vendor),
+         payload =
+           Map.update!(payload, "lines", fn lines ->
+             Enum.map(lines, &Map.put(&1, "account_id", account_id))
+           end),
+         {:ok, %{document_id: document_id}} <-
+           create_direct(tenant, task, :vendor_bill, payload, actor, command_key, provenance) do
+      {:ok, %{document_id: document_id, merged: false}}
+    end
+  end
+
+  # The invoice replaces the receipt as the bill's proof: a new canonical version records it.
+  defp upgrade_proof(tenant, bill, actor, command_key, provenance) do
+    with %CanonicalVersion{payload: current} <- lock_target_head(tenant.id, bill.id),
+         payload =
+           current
+           |> Map.update(
+             "metadata",
+             %{"proof" => "invoice"},
+             &Map.put(&1 || %{}, "proof", "invoice")
+           )
+           |> Map.put("bill_id", bill.source_id)
+           |> Map.put("source_id", bill.source_id)
+           |> Map.put("source_system", bill.source_system)
+           |> Map.put("connection_id", bill.connection_id),
+         {:ok, _result} <-
+           VendorBillWorkflow.process(tenant, payload,
+             actor: actor,
+             actor_provenance:
+               Keyword.merge(provenance,
+                 action: :update,
+                 target_document_id: bill.id,
+                 idempotency_scope: "document-review:vendor_bill:proof",
+                 idempotency_key: command_key,
+                 executor_id: "Backfill.Inbox.DocumentApproval/vendor_bill/proof"
+               ),
+             quarantine?: false,
+             reactor_async?: false,
+             workflow_tracking?: false
+           ) do
+      {:ok, %{document_id: bill.id, merged: true}}
+    else
+      nil -> {:error, :document_approval_target_changed}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp api_provenance(request_identity),
+    do: [surface: :api, correlation_id: request_identity.request_id]
+
+  defp api_approval(actor, request_identity, proof, outcome) do
+    %{
+      "api_client_id" => actor.api_client_id,
+      "api_client_name" => actor.api_client_name,
+      "request_id" => request_identity.request_id,
+      "proof" => proof,
+      "merged" => outcome.merged
+    }
+  end
+
+  # Snoozed still waits for review, as `Backfill.Documents.Status` reports it.
+  defp api_task_open(%Task{status: status}) when status in [:open, :in_progress, :snoozed],
+    do: :ok
+
+  defp api_task_open(_task), do: {:error, :document_not_awaiting_review}
+
+  defp api_completion(%Task{status: :resolved, metadata: metadata} = task, actor) do
+    approval = Map.get(metadata || %{}, "api_approval") || %{}
+    completion = get_in(metadata || %{}, [@completion_key, "state"]) || %{}
+
+    if approval["api_client_id"] == actor.api_client_id and
+         completion["document_kind"] == "vendor_bill" and
+         completed_record?(task.tenant_id, :vendor_bill, completion["document_id"]),
+       do: {:ok, %{document_id: completion["document_id"], merged: approval["merged"] == true}},
+       else: :none
+  end
+
+  defp api_completion(_task, _actor), do: :none
+
+  defp validate_api_actor(%Actor{user: nil} = actor, tenant_id) do
+    if is_binary(actor.api_client_id) and Actor.tenant_id(actor) == tenant_id,
+      do: :ok,
+      else: {:error, :document_approval_actor_unauthorized}
+  end
+
+  defp validate_api_actor(_actor, _tenant_id), do: {:error, :document_approval_actor_unauthorized}
+
+  # documents:write is the authority to approve; the writes it commits need finance:write.
+  defp reconstruct_api_actor(tenant_id, actor) do
+    now = DateTime.utc_now()
+
+    with %ApiClient{} = client <-
+           ApiClient
+           |> where(
+             [row],
+             row.tenant_id == ^tenant_id and row.id == ^actor.api_client_id and
+               is_nil(row.revoked_at) and (is_nil(row.expires_at) or row.expires_at > ^now)
+           )
+           |> lock("FOR SHARE")
+           |> Repo.one(),
+         true <- Permissions.permission_matches?(client.scopes || [], "documents:write"),
+         %Tenant{} = tenant <-
+           Tenant
+           |> where([row], row.id == ^tenant_id)
+           |> lock("FOR SHARE")
+           |> Repo.one() do
+      {:ok, tenant,
+       Actor.for_api_client(tenant,
+         scopes: Enum.uniq((client.scopes || []) ++ ["finance:write"]),
+         api_client_id: client.id,
+         api_client_name: client.name
+       )}
+    else
+      _unauthorized -> {:error, :document_approval_actor_unauthorized}
+    end
+  end
+
   defp prepare_direct_payload(payload, tenant, task, kind) do
     payload
     |> Map.put("source_system", "ui")
@@ -293,7 +499,10 @@ defmodule Backfill.Inbox.DocumentApproval do
 
   defp completed_record?(_tenant_id, _kind, _document_id), do: false
 
-  defp create_direct(tenant, task, :vendor_bill, payload, actor, command_key) do
+  defp create_direct(tenant, task, kind, payload, actor, command_key),
+    do: create_direct(tenant, task, kind, payload, actor, command_key, [])
+
+  defp create_direct(tenant, task, :vendor_bill, payload, actor, command_key, provenance) do
     lines = Map.get(payload, "lines", [])
 
     with true <- valid_lines?(lines) || {:error, :document_approval_vendor_bill_lines_required},
@@ -305,7 +514,7 @@ defmodule Backfill.Inbox.DocumentApproval do
       workflow_payload =
         payload
         |> Map.take(
-          ~w(source_system source_id connection_id document_number currency total_amount)
+          ~w(source_system source_id connection_id document_number currency total_amount metadata)
         )
         |> Map.merge(%{
           "bill_id" => payload["source_id"],
@@ -325,12 +534,12 @@ defmodule Backfill.Inbox.DocumentApproval do
       VendorBillWorkflow.process(
         tenant,
         workflow_payload,
-        direct_opts(:vendor_bill, actor, command_key)
+        direct_opts(:vendor_bill, actor, command_key, provenance)
       )
     end
   end
 
-  defp create_direct(tenant, task, :quote, payload, actor, command_key) do
+  defp create_direct(tenant, task, :quote, payload, actor, command_key, _provenance) do
     lines = Map.get(payload, "lines", [])
 
     with true <- valid_lines?(lines) || {:error, :document_approval_quote_lines_required},
@@ -357,7 +566,7 @@ defmodule Backfill.Inbox.DocumentApproval do
           "lines" => Enum.map(lines, &direct_line(&1, []))
         })
 
-      QuoteWorkflow.process(tenant, workflow_payload, direct_opts(:quote, actor, command_key))
+      QuoteWorkflow.process(tenant, workflow_payload, direct_opts(:quote, actor, command_key, []))
     end
   end
 
@@ -412,22 +621,28 @@ defmodule Backfill.Inbox.DocumentApproval do
     )
   end
 
-  defp direct_opts(kind, actor, command_key) do
+  defp direct_opts(kind, actor, command_key, provenance) do
     [
       actor: actor,
-      actor_provenance: [
-        surface: :ui,
-        action: :create,
-        idempotency_scope: "document-review:#{kind}:create",
-        idempotency_key: command_key,
-        correlation_id: command_key,
-        executor_id: "Backfill.Inbox.DocumentApproval/#{kind}/create"
-      ],
+      actor_provenance:
+        Keyword.merge(
+          [
+            surface: :ui,
+            action: :create,
+            idempotency_scope: "document-review:#{kind}:create",
+            idempotency_key: command_key,
+            correlation_id: command_key,
+            executor_id: "Backfill.Inbox.DocumentApproval/#{kind}/create"
+          ],
+          provenance
+        ),
       quarantine?: false,
       reactor_async?: false,
       workflow_tracking?: false
     ]
   end
+
+  defp resolve_direct_task(task, kind, result, actor, tenant_id, command_key, extra \\ [])
 
   defp resolve_direct_task(
          %Task{status: :resolved} = task,
@@ -435,13 +650,23 @@ defmodule Backfill.Inbox.DocumentApproval do
          _result,
          _actor,
          _tenant_id,
-         _key
+         _key,
+         _extra
        ),
        do: {:ok, task}
 
-  defp resolve_direct_task(task, kind, %{document_id: document_id}, actor, tenant_id, command_key) do
+  defp resolve_direct_task(
+         task,
+         kind,
+         %{document_id: document_id},
+         actor,
+         tenant_id,
+         command_key,
+         extra
+       ) do
     notes =
-      "document-approval:v1:#{kind}:#{CanonicalJSON.sha256(%{"key" => command_key})}:#{document_id}"
+      "document-approval:v1:#{kind}:#{CanonicalJSON.sha256(%{"key" => command_key})}:#{document_id}" <>
+        Keyword.get(extra, :notes_suffix, "")
 
     with %CanonicalVersion{} = version <- lock_target_head(tenant_id, document_id),
          state = completed_target_state(kind, %{id: document_id}, version, command_key),
@@ -450,13 +675,12 @@ defmodule Backfill.Inbox.DocumentApproval do
            "state" => state,
            "digest" => CanonicalJSON.sha256(%{"document_approval_completion" => state})
          },
+         metadata =
+           (task.metadata || %{})
+           |> Map.put(@completion_key, completion)
+           |> Map.merge(Keyword.get(extra, :metadata, %{})),
          {:ok, task} <-
-           Inbox.update_task(
-             task,
-             %{metadata: Map.put(task.metadata || %{}, @completion_key, completion)},
-             tenant: tenant_id,
-             actor: actor
-           ) do
+           Inbox.update_task(task, %{metadata: metadata}, tenant: tenant_id, actor: actor) do
       Inbox.resolve_task(
         task,
         %{resolved_by_id: Actor.user_id(actor), resolution_notes: notes},

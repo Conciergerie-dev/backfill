@@ -580,6 +580,7 @@ defmodule BackfillWeb.Router do
     get("/documents", Documents.Controller, :index)
     post("/documents", Documents.Controller, :create)
     get("/documents/:id", Documents.Controller, :show)
+    post("/documents/:id/approve", Documents.Controller, :approve)
 
     # Record attachments (polymorphic across finance record types)
     get("/attachments", Attachments.Controller, :index)

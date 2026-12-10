@@ -9,7 +9,10 @@ defmodule BackfillWeb.Api.Documents.Controller do
   """
   use BackfillWeb, :controller
 
-  plug(BackfillWeb.Plugs.RequireScope, [scope: "documents:write"] when action == :create)
+  plug(
+    BackfillWeb.Plugs.RequireScope,
+    [scope: "documents:write"] when action in [:create, :approve]
+  )
 
   plug(
     BackfillWeb.Plugs.RequireScope,
@@ -18,7 +21,7 @@ defmodule BackfillWeb.Api.Documents.Controller do
 
   plug(BackfillWeb.Plugs.Idempotency)
 
-  alias Backfill.Documents.{Deposit, Status}
+  alias Backfill.Documents.{Approval, Deposit, Status}
   alias BackfillWeb.Api.ResponseHelpers
 
   @content_types ~w(application/pdf image/jpeg image/png image/webp)
@@ -94,18 +97,89 @@ defmodule BackfillWeb.Api.Documents.Controller do
   def index(_conn, _params),
     do: {:error, {:invalid_payload, %{"external_reference" => ["is required"]}}}
 
+  @doc "POST /v1/documents/:id/approve"
+  def approve(conn, %{"id" => id}) do
+    tenant = conn.assigns.current_tenant
+
+    case Deposit.get(tenant, id) do
+      nil -> error(conn, :not_found, "not_found", "Document not found")
+      upload -> approve_upload(conn, tenant, upload)
+    end
+  end
+
+  defp approve_upload(conn, tenant, upload) do
+    case Approval.approve(tenant, upload, conn.assigns.actor, request_identity(conn)) do
+      {:ok, %{merged: merged}} ->
+        body =
+          upload
+          |> found_body(tenant)
+          |> then(&if(merged, do: Map.put(&1, "merged", true), else: &1))
+
+        conn |> put_status(:ok) |> json(body)
+
+      {:error, {:not_awaiting_review, status}} ->
+        conn
+        |> put_status(:conflict)
+        |> json(
+          ResponseHelpers.with_request_id(conn, %{
+            status: status,
+            code: "document_not_awaiting_review",
+            message: "Only a document awaiting review can be approved"
+          })
+        )
+
+      {:error, :document_type_not_supported} ->
+        error(
+          conn,
+          :unprocessable_entity,
+          "document_type_not_supported",
+          "Only an extracted purchase invoice or receipt can be approved"
+        )
+
+      {:error, :no_expense_account} ->
+        error(
+          conn,
+          :unprocessable_entity,
+          "no_expense_account",
+          "No expense account for this vendor or the company"
+        )
+
+      {:error, :probable_duplicate} ->
+        error(
+          conn,
+          :conflict,
+          "probable_duplicate",
+          "A vendor bill of the same vendor, amount and date already exists"
+        )
+
+      {:error, :forbidden} ->
+        error(conn, :forbidden, "forbidden", "This endpoint requires the documents:write scope")
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp request_identity(conn) do
+    %{
+      request_id: conn |> get_resp_header("x-request-id") |> List.first(),
+      session_digest:
+        :crypto.hash(:sha256, conn.assigns.actor.api_client_id) |> Base.encode16(case: :lower)
+    }
+  end
+
   defp render_found(conn, _tenant, nil),
     do: error(conn, :not_found, "not_found", "Document not found")
 
-  defp render_found(conn, tenant, upload) do
+  defp render_found(conn, tenant, upload),
+    do: conn |> put_status(:ok) |> json(found_body(upload, tenant))
+
+  defp found_body(upload, tenant) do
     status = Status.for_upload(tenant, upload)
 
-    conn
-    |> put_status(:ok)
-    |> json(
-      document_body(upload, status)
-      |> Map.merge(%{"record_type" => status.record_type, "record_id" => status.record_id})
-    )
+    upload
+    |> document_body(status)
+    |> Map.merge(%{"record_type" => status.record_type, "record_id" => status.record_id})
   end
 
   defp validate(params) do

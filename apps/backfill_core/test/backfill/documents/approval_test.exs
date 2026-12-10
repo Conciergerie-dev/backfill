@@ -20,7 +20,7 @@ defmodule Backfill.Documents.ApprovalTest do
 
   setup do
     tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true, name: "Conciergerie Dev"})
-    client = api_client_fixture(%{tenant: tenant, scopes: ["documents:write", "finance:read"]})
+    client = api_client_fixture(%{tenant: tenant, scopes: ["documents:write"]})
     %{tenant: tenant, client: client}
   end
 

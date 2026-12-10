@@ -434,7 +434,7 @@ defmodule Backfill.Inbox.DocumentApproval do
 
   defp validate_api_actor(_actor, _tenant_id), do: {:error, :document_approval_actor_unauthorized}
 
-  # documents:write is the authority to approve; the writes it commits need finance:write.
+  # documents:write is the authority to approve; the records it reads and writes need finance:*.
   defp reconstruct_api_actor(tenant_id, actor) do
     now = DateTime.utc_now()
 
@@ -455,7 +455,7 @@ defmodule Backfill.Inbox.DocumentApproval do
            |> Repo.one() do
       {:ok, tenant,
        Actor.for_api_client(tenant,
-         scopes: Enum.uniq((client.scopes || []) ++ ["finance:write"]),
+         scopes: Enum.uniq((client.scopes || []) ++ ["finance:read", "finance:write"]),
          api_client_id: client.id,
          api_client_name: client.name
        )}

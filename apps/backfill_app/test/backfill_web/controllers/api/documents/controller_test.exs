@@ -4,6 +4,8 @@ defmodule BackfillWeb.Api.Documents.ControllerTest do
   use BackfillWeb.ConnCase, async: false
 
   import Backfill.ApiClientsFixtures
+  import Backfill.DocumentReviewFixtures
+  import Backfill.TenantsFixtures, only: [create_default_chart: 1]
 
   alias Backfill.Resources.Upload
   alias Backfill.Test.TenantRecords
@@ -175,6 +177,135 @@ defmodule BackfillWeb.Api.Documents.ControllerTest do
              |> bearer_auth(reports)
              |> get("/v1/documents", %{"external_reference" => @ref})
              |> json_response(403)
+    end
+  end
+
+  describe "POST /v1/documents/:id/approve" do
+    setup %{client: client} do
+      tenant = client.tenant
+      create_default_chart(tenant.id)
+      %{tenant: tenant}
+    end
+
+    defp extracted_invoice(overrides \\ %{}) do
+      Map.merge(
+        %{
+          "document_type" => "invoice",
+          "vendor_name" => "OVH",
+          "customer_name" => "Client",
+          "invoice_number" => "F-1",
+          "invoice_date" => "2026-12-01",
+          "currency" => "EUR",
+          "total_amount" => 24.0
+        },
+        overrides
+      )
+    end
+
+    defp deposited!(tenant, extracted, ref \\ @ref) do
+      {_task, upload} =
+        document_task!(tenant, extracted, meta: %{"external_reference" => ref})
+
+      upload
+    end
+
+    defp approve(client, id) do
+      build_conn() |> bearer_auth(client) |> post("/v1/documents/#{id}/approve", %{})
+    end
+
+    test "approves a purchase invoice as a vendor bill", %{client: client, tenant: tenant} do
+      upload = deposited!(tenant, extracted_invoice())
+
+      body = client |> approve(upload.id) |> json_response(200)
+
+      assert body["id"] == upload.id
+      assert body["object"] == "document"
+      assert body["external_reference"] == @ref
+      assert body["status"] == "approved"
+      assert body["record_type"] == "vendor_bill"
+      assert is_binary(body["record_id"])
+      refute Map.has_key?(body, "merged")
+
+      shown =
+        build_conn()
+        |> bearer_auth(client)
+        |> get("/v1/documents/#{upload.id}")
+        |> json_response(200)
+
+      assert shown["record_id"] == body["record_id"]
+      assert client |> approve(upload.id) |> json_response(200) == body
+    end
+
+    test "a receipt of an approved invoice is merged into its bill", %{
+      client: client,
+      tenant: tenant
+    } do
+      invoice = deposited!(tenant, extracted_invoice())
+      %{"record_id" => bill_id} = client |> approve(invoice.id) |> json_response(200)
+
+      receipt =
+        deposited!(
+          tenant,
+          %{
+            "document_type" => "receipt",
+            "merchant_name" => "OVH",
+            "receipt_date" => "2026-12-02",
+            "currency" => "EUR",
+            "receipt_total" => 24.0
+          },
+          "mail:recu.pdf"
+        )
+
+      body = client |> approve(receipt.id) |> json_response(200)
+      assert body["record_id"] == bill_id
+      assert body["merged"] == true
+    end
+
+    test "answers 409 with the status of a document not awaiting review", %{client: client} do
+      %{"id" => id} =
+        build_conn() |> bearer_auth(client) |> post("/v1/documents", body()) |> json_response(201)
+
+      response = client |> approve(id) |> json_response(409)
+      assert response["code"] == "document_not_awaiting_review"
+      assert response["status"] == "processing"
+    end
+
+    test "answers 422 for a document that is not a purchase", %{client: client, tenant: tenant} do
+      upload = deposited!(tenant, extracted_invoice(%{"vendor_name" => tenant.name}))
+
+      assert client |> approve(upload.id) |> json_response(422) |> Map.fetch!("code") ==
+               "document_type_not_supported"
+    end
+
+    test "answers 422 when the company has no expense account", %{client: client} do
+      bare = api_client_fixture(%{scopes: ["documents:write"]})
+      upload = deposited!(bare.tenant, extracted_invoice())
+
+      assert bare |> approve(upload.id) |> json_response(422) |> Map.fetch!("code") ==
+               "no_expense_account"
+
+      _ = client
+    end
+
+    test "answers 409 for a probable duplicate", %{client: client, tenant: tenant} do
+      first = deposited!(tenant, extracted_invoice())
+      client |> approve(first.id) |> json_response(200)
+      second = deposited!(tenant, extracted_invoice(%{"invoice_number" => "F-2"}), "mail:f2.pdf")
+
+      assert client |> approve(second.id) |> json_response(409) |> Map.fetch!("code") ==
+               "probable_duplicate"
+    end
+
+    test "unknown documents are 404 and approving requires documents:write", %{
+      client: client,
+      tenant: tenant
+    } do
+      assert client |> approve(Ecto.UUID.generate()) |> json_response(404) |> Map.fetch!("code") ==
+               "not_found"
+
+      upload = deposited!(tenant, extracted_invoice())
+      reader = api_client_fixture(%{scopes: ["finance:read"], tenant: tenant})
+      assert reader |> approve(upload.id) |> json_response(403)
     end
   end
 

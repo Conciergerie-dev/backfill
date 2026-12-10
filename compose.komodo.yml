@@ -6,7 +6,8 @@
 
 x-app-env: &app-env
   # The app serves as backfill_app; bin/server migrates first through BACKFILL_MIGRATION_DATABASE_URL.
-  DATABASE_URL: ecto://backfill_app:${BACKFILL_APP_DATABASE_PASSWORD:?}@db/backfill
+  # Backfill adds BACKFILL_APP_DATABASE_PASSWORD to this URL itself, encoded: special characters stay safe.
+  DATABASE_URL: ecto://backfill_app@db/backfill
   BACKFILL_MIGRATION_DATABASE_URL: ecto://postgres:${POSTGRES_PASSWORD:?}@db/backfill
   BACKFILL_APP_DATABASE_PASSWORD: ${BACKFILL_APP_DATABASE_PASSWORD:?}
   # Plain TCP only on the stack's internal network.

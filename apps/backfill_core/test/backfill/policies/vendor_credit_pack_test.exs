@@ -228,4 +228,78 @@ defmodule Backfill.Policies.VendorCreditPackTest do
       assert Decimal.equal?(debits, credits)
     end
   end
+
+  describe "vat" do
+    defp credit_with_vat do
+      version_fixture(%{
+        currency: "EUR",
+        total_amount: Decimal.new("120.00"),
+        payload: %{
+          "vendor" => %{"name" => "Acme Supplies"},
+          "vendor_id" => "vendor_123",
+          "bill_id" => "bill_456",
+          "applied_document_currency" => "EUR",
+          "metadata" => %{"vat_allocation" => "shared"},
+          "lines" => [
+            %{
+              "line_key" => "l1",
+              "description" => "Return",
+              "amount" => "100.00",
+              "line_type" => "product"
+            },
+            %{
+              "line_key" => "l2",
+              "description" => "TVA 20 %",
+              "amount" => "20.00",
+              "line_type" => "tax"
+            }
+          ]
+        }
+      })
+    end
+
+    defp vat_config(vat_settings) do
+      recoverable = Ecto.UUID.generate()
+
+      valid_config()
+      |> put_in([:account_map, "tax_recoverable"], %{id: recoverable, code: nil})
+      |> Map.put(:tax_recoverable_id, recoverable)
+      |> Map.put(:tenant_settings, %{vat_settings: vat_settings})
+    end
+
+    defp credits(lines, account_id) do
+      lines
+      |> Enum.filter(&(&1.account_id == account_id and &1.credit_amount))
+      |> Enum.map(&Decimal.to_string(&1.credit_amount))
+      |> Enum.sort()
+    end
+
+    defp balanced?(lines) do
+      sum = fn field ->
+        lines
+        |> Enum.map(&(Map.get(&1, field) || Decimal.new(0)))
+        |> Enum.reduce(Decimal.new(0), &Decimal.add/2)
+      end
+
+      Decimal.equal?(sum.(:debit_amount), sum.(:credit_amount))
+    end
+
+    test "full deduction credits tax lines back to tax_recoverable" do
+      config = vat_config(%{"deduction" => "full"})
+      assert {:ok, result} = VendorCreditPack.execute(credit_with_vat(), config)
+
+      assert credits(result.lines, config.tax_recoverable_id) == ["20.00"]
+      assert credits(result.lines, config.expense_id) == ["100.00"]
+      assert balanced?(result.lines)
+    end
+
+    test "partial 60 % splits the reversed VAT" do
+      config = vat_config(%{"deduction" => "partial", "coefficient" => "60"})
+      assert {:ok, result} = VendorCreditPack.execute(credit_with_vat(), config)
+
+      assert credits(result.lines, config.tax_recoverable_id) == ["12.00"]
+      assert credits(result.lines, config.expense_id) == ["100.00", "8.00"]
+      assert balanced?(result.lines)
+    end
+  end
 end

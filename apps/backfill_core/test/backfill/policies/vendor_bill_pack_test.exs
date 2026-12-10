@@ -444,4 +444,198 @@ defmodule Backfill.Policies.VendorBillPackTest do
       end
     end
   end
+
+  describe "vat" do
+    defp vat_version(attrs \\ %{}) do
+      version_fixture(
+        Map.merge(
+          %{
+            currency: "EUR",
+            total_amount: Decimal.new("32.50"),
+            payload: %{
+              "vendor_name" => "Le Bistrot",
+              "vendor_id" => "vendor_bistrot",
+              "tax_amount" => "4.32",
+              "metadata" => %{"vat_allocation" => "shared"},
+              "lines" => [
+                %{
+                  "line_key" => "l1",
+                  "description" => "Food",
+                  "amount" => "18.18",
+                  "line_type" => "product"
+                },
+                %{
+                  "line_key" => "l2",
+                  "description" => "Wine",
+                  "amount" => "10.00",
+                  "line_type" => "product"
+                },
+                %{
+                  "line_key" => "l3",
+                  "description" => "TVA 10 %",
+                  "amount" => "1.82",
+                  "line_type" => "tax",
+                  "tax_rate" => "10"
+                },
+                %{
+                  "line_key" => "l4",
+                  "description" => "TVA 20 %",
+                  "amount" => "2.50",
+                  "line_type" => "tax",
+                  "tax_rate" => "20"
+                }
+              ]
+            }
+          },
+          attrs
+        )
+      )
+    end
+
+    defp vat_config(vat_settings) do
+      config = valid_config()
+      recoverable = Ecto.UUID.generate()
+
+      config
+      |> put_in([:account_map, "tax_recoverable"], %{id: recoverable, code: nil})
+      |> Map.put(:tax_recoverable_id, recoverable)
+      |> Map.put(:tenant_settings, %{vat_settings: vat_settings})
+    end
+
+    defp with_allocation(version, allocation),
+      do: put_in(version.payload["metadata"]["vat_allocation"], allocation)
+
+    defp debits(lines, account_id) do
+      lines
+      |> Enum.filter(&(&1.account_id == account_id and &1.debit_amount))
+      |> Enum.map(&Decimal.to_string(&1.debit_amount))
+      |> Enum.sort()
+    end
+
+    defp assert_balanced(lines) do
+      sum = fn field ->
+        lines
+        |> Enum.map(&(Map.get(&1, field) || Decimal.new(0)))
+        |> Enum.reduce(Decimal.new(0), &Decimal.add/2)
+      end
+
+      assert Decimal.equal?(sum.(:debit_amount), sum.(:credit_amount))
+    end
+
+    test "full deduction debits tax lines to tax_recoverable" do
+      config = vat_config(%{"deduction" => "full"})
+      assert {:ok, result} = VendorBillPack.execute(vat_version(), config)
+
+      assert debits(result.lines, config.expense_id) == ["10.00", "18.18"]
+      assert debits(result.lines, config.tax_recoverable_id) == ["1.82", "2.50"]
+      ap = Enum.find(result.lines, &(&1.account_id == config.ap_id))
+      assert Decimal.equal?(ap.credit_amount, Decimal.new("32.50"))
+      assert_balanced(result.lines)
+    end
+
+    test "partial 60 % on a shared bill splits each tax line" do
+      config = vat_config(%{"deduction" => "partial", "coefficient" => "60"})
+      assert {:ok, result} = VendorBillPack.execute(vat_version(), config)
+
+      assert debits(result.lines, config.tax_recoverable_id) == ["1.09", "1.50"]
+      assert debits(result.lines, config.expense_id) == ["0.73", "1.00", "10.00", "18.18"]
+      assert_balanced(result.lines)
+    end
+
+    test "a taxed bill is fully deductible under partial" do
+      config = vat_config(%{"deduction" => "partial", "coefficient" => "60"})
+
+      assert {:ok, result} =
+               VendorBillPack.execute(with_allocation(vat_version(), "taxed"), config)
+
+      assert debits(result.lines, config.tax_recoverable_id) == ["1.82", "2.50"]
+    end
+
+    test "an exempt bill puts all VAT in expense under partial" do
+      config = vat_config(%{"deduction" => "partial", "coefficient" => "60"})
+
+      assert {:ok, result} =
+               VendorBillPack.execute(with_allocation(vat_version(), "exempt"), config)
+
+      assert debits(result.lines, config.tax_recoverable_id) == []
+      assert debits(result.lines, config.expense_id) == ["1.82", "10.00", "18.18", "2.50"]
+      assert_balanced(result.lines)
+    end
+
+    test "no deduction puts all VAT in expense and needs no tax_recoverable slot" do
+      config =
+        vat_config(%{"deduction" => "none"})
+        |> update_in([:account_map], &Map.delete(&1, "tax_recoverable"))
+
+      assert {:ok, result} = VendorBillPack.execute(vat_version(), config)
+      assert debits(result.lines, config.expense_id) == ["1.82", "10.00", "18.18", "2.50"]
+      assert_balanced(result.lines)
+    end
+
+    test "unset deduction with VAT raises ConfigError" do
+      assert_raise ConfigError, ~r/VAT deduction is not set/, fn ->
+        VendorBillPack.execute(vat_version(), vat_config(%{}))
+      end
+    end
+
+    test "unset deduction without VAT posts as before" do
+      assert {:ok, result} = VendorBillPack.execute(version_fixture(), vat_config(%{}))
+      assert length(result.lines) == 2
+    end
+
+    test "full deduction without the tax_recoverable slot raises ConfigError" do
+      config =
+        vat_config(%{"deduction" => "full"})
+        |> update_in([:account_map], &Map.delete(&1, "tax_recoverable"))
+
+      assert_raise ConfigError, ~r/tax_recoverable/, fn ->
+        VendorBillPack.execute(vat_version(), config)
+      end
+    end
+
+    test "header tax_amount without tax lines is one recoverable line" do
+      config = vat_config(%{"deduction" => "full"})
+
+      version =
+        vat_version(%{
+          total_amount: Decimal.new("120.00"),
+          payload: %{
+            "vendor_name" => "SNCF",
+            "vendor_id" => "vendor_sncf",
+            "tax_amount" => "20.00",
+            "lines" => [%{"line_key" => "l1", "description" => "Train", "amount" => "100.00"}]
+          }
+        })
+
+      assert {:ok, result} = VendorBillPack.execute(version, config)
+      assert debits(result.lines, config.tax_recoverable_id) == ["20.00"]
+      assert_balanced(result.lines)
+    end
+
+    test "a zero tax line posts nothing" do
+      config = vat_config(%{"deduction" => "full"})
+
+      version =
+        vat_version(%{
+          total_amount: Decimal.new("100.00"),
+          payload: %{
+            "vendor_name" => "Bakery",
+            "vendor_id" => "vendor_bakery",
+            "lines" => [
+              %{"line_key" => "l1", "description" => "Bread", "amount" => "100.00"},
+              %{
+                "line_key" => "l2",
+                "description" => "TVA 0 %",
+                "amount" => "0.00",
+                "line_type" => "tax"
+              }
+            ]
+          }
+        })
+
+      assert {:ok, result} = VendorBillPack.execute(version, config)
+      assert debits(result.lines, config.tax_recoverable_id) == []
+      assert length(result.lines) == 2
+    end
+  end
 end

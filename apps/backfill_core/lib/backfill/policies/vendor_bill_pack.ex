@@ -15,6 +15,7 @@ defmodule Backfill.Policies.VendorBillPack do
 
   alias Backfill.Policies.AccountResolver
   alias Backfill.Policies.DimensionExtractor
+  alias Backfill.Policies.VatPurchaseLines
 
   import Backfill.Policies.PackHelpers
 
@@ -59,6 +60,18 @@ defmodule Backfill.Policies.VendorBillPack do
     expense_lines = build_expense_lines(canonical_version, account_map, config)
     lines = lines ++ expense_lines
 
+    # Fork: deductible VAT to tax_recoverable, the rest as a cost.
+    vat_lines =
+      VatPurchaseLines.build(
+        canonical_version,
+        config,
+        account_map,
+        :debit,
+        first_account(expense_lines, account_map)
+      )
+
+    lines = lines ++ vat_lines
+
     # AP credit line
     ap_line = build_ap_line(canonical_version, account_map)
     lines = [ap_line | lines]
@@ -74,6 +87,11 @@ defmodule Backfill.Policies.VendorBillPack do
 
     {:ok, lines_with_numbers}
   end
+
+  defp first_account([%{account_id: account_id} | _], _map) when not is_nil(account_id),
+    do: account_id
+
+  defp first_account(_lines, account_map), do: get_in(account_map, ["expense", :id])
 
   defp build_ap_line(canonical_version, account_map) do
     total = get_total_amount(canonical_version)

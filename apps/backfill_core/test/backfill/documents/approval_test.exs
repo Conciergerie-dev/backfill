@@ -373,4 +373,117 @@ defmodule Backfill.Documents.ApprovalTest do
       refute other_id == bill_id
     end
   end
+
+  describe "vat lines" do
+    defp latest_lines(context, id) do
+      TenantRecords.all(
+        context.tenant.id,
+        from(row in CanonicalVersion, where: row.document_id == ^id and row.latest == true)
+      )
+      |> List.first()
+      |> then(& &1.payload["lines"])
+    end
+
+    defp two_rates(overrides \\ %{}) do
+      invoice(
+        Map.merge(
+          %{
+            "vendor_name" => "Le Bistrot",
+            "total_amount" => 32.5,
+            "subtotal" => 28.18,
+            "tax_amount" => 4.32,
+            "tax_breakdown" => [
+              %{"rate" => 10, "taxable_amount" => 18.18, "tax_amount" => 1.82},
+              %{"rate" => 20, "taxable_amount" => 10.0, "tax_amount" => 2.5}
+            ],
+            "vat_mention" => "none"
+          },
+          overrides
+        )
+      )
+    end
+
+    test "an invoice with two vat rates becomes charge lines at HT and tax lines", context do
+      {_task, upload} = document_task!(context.tenant, two_rates())
+
+      assert {:ok, %{record_id: id}} = approve(context, upload)
+
+      bill = bill!(context, id)
+      assert Decimal.equal?(bill.subtotal, Decimal.new("28.18"))
+      assert Decimal.equal?(bill.tax_amount, Decimal.new("4.32"))
+      assert Decimal.equal?(bill.total_amount, Decimal.new("32.50"))
+      assert bill.metadata["vat_to_check"] == false
+
+      lines = latest_lines(context, id)
+      assert length(lines) == 4
+      {taxes, charges} = Enum.split_with(lines, &(&1["line_type"] == "tax"))
+
+      assert taxes
+             |> Enum.map(&Decimal.new(to_string(&1["tax_rate"])))
+             |> Enum.map(&Decimal.to_integer(Decimal.round(&1))) ==
+               [10, 20]
+
+      expense = account_by_slot!(context.tenant, "expense").id
+      assert Enum.all?(charges, &(&1["account_id"] == expense))
+      assert Enum.all?(taxes, &is_nil(&1["account_id"]))
+    end
+
+    test "a reverse charge invoice has one line at the total and no tax line", context do
+      {_task, upload} =
+        document_task!(context.tenant, invoice(%{"vat_mention" => "reverse_charge"}))
+
+      assert {:ok, %{record_id: id}} = approve(context, upload)
+
+      assert bill!(context, id).metadata["vat_mention"] == "reverse_charge"
+      assert [line] = latest_lines(context, id)
+      assert line["tax_status"] == "reverse_charge"
+    end
+
+    test "an incoherent extraction is approved at the total and marked vat_to_check", context do
+      {_task, upload} = document_task!(context.tenant, two_rates(%{"total_amount" => 33.0}))
+
+      assert {:ok, %{record_id: id}} = approve(context, upload)
+
+      assert bill!(context, id).metadata["vat_to_check"] == true
+      assert [line] = latest_lines(context, id)
+      assert Decimal.equal?(Decimal.new(to_string(line["amount"])), Decimal.new("33.00"))
+    end
+
+    test "the vat allocation follows the vendor's latest bill, else shared", context do
+      {_task, first} = document_task!(context.tenant, invoice())
+      {:ok, %{record_id: first_id}} = approve(context, first)
+      assert bill!(context, first_id).metadata["vat_allocation"] == "shared"
+
+      Backfill.Repo.with_tenant(context.tenant.id, fn ->
+        Backfill.Repo.update_all(from(bill in VendorBill, where: bill.id == ^first_id),
+          set: [metadata: %{"proof" => "invoice", "vat_allocation" => "taxed"}]
+        )
+      end)
+
+      {_task, second} =
+        document_task!(
+          context.tenant,
+          invoice(%{"invoice_number" => "F-2", "total_amount" => 50.0})
+        )
+
+      {:ok, %{record_id: second_id}} = approve(context, second)
+      assert bill!(context, second_id).metadata["vat_allocation"] == "taxed"
+    end
+
+    test "a receipt with vat after its invoice still joins the invoice's bill", context do
+      {_task, invoice_upload} =
+        document_task!(context.tenant, invoice(%{"total_amount" => 120.0}))
+
+      {:ok, %{record_id: bill_id}} = approve(context, invoice_upload)
+
+      {_task, receipt_upload} =
+        document_task!(
+          context.tenant,
+          receipt(%{"receipt_total" => 120.0, "subtotal" => 100.0, "tax_amount" => 20.0})
+        )
+
+      assert {:ok, %{record_id: ^bill_id, merged: true}} = approve(context, receipt_upload)
+      assert TenantRecords.count(context.tenant.id, VendorBill) == 1
+    end
+  end
 end

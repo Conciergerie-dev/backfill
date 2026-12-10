@@ -358,8 +358,19 @@ defmodule Backfill.Inbox.DocumentApproval do
   defp create_api_bill(tenant, task, payload, vendor, actor, command_key, provenance) do
     with {:ok, account_id} <- ExtractedBill.expense_account(tenant.id, vendor),
          payload =
-           Map.update!(payload, "lines", fn lines ->
-             Enum.map(lines, &Map.put(&1, "account_id", account_id))
+           payload
+           |> Map.update!("lines", fn lines ->
+             Enum.map(
+               lines,
+               &if(tax_line?(&1), do: &1, else: Map.put(&1, "account_id", account_id))
+             )
+           end)
+           |> Map.update("metadata", %{}, fn metadata ->
+             Map.put(
+               metadata || %{},
+               "vat_allocation",
+               ExtractedBill.vat_allocation(tenant.id, vendor)
+             )
            end),
          {:ok, %{document_id: document_id}} <-
            create_direct(tenant, task, :vendor_bill, payload, actor, command_key, provenance) do
@@ -525,7 +536,11 @@ defmodule Backfill.Inbox.DocumentApproval do
     lines = Map.get(payload, "lines", [])
 
     with true <- valid_lines?(lines) || {:error, :document_approval_vendor_bill_lines_required},
-         {:ok, _accounts} <- authorize_accounts(tenant.id, Enum.map(lines, & &1["account_id"])),
+         {:ok, _accounts} <-
+           authorize_accounts(
+             tenant.id,
+             lines |> Enum.reject(&tax_line?/1) |> Enum.map(& &1["account_id"])
+           ),
          {:ok, vendor} <-
            ensure_party(tenant, task, Vendor, payload["vendor_id"], payload["vendor_name"], actor) do
       bill_date = presence(payload["bill_date"])
@@ -542,8 +557,9 @@ defmodule Backfill.Inbox.DocumentApproval do
           "effective_date" => bill_date,
           "bill_date" => bill_date,
           "due_date" => presence(payload["due_date"]) || bill_date,
-          # One line, no tax line: the subtotal is the total.
-          "subtotal" => payload["total_amount"],
+          # Without VAT lines, the subtotal is the total.
+          "subtotal" => presence(payload["subtotal"]) || payload["total_amount"],
+          "tax_amount" => presence(payload["tax_amount"]),
           # Posting stays the bill's own lifecycle step (journal entries, approval settings).
           "status" => "draft",
           "approval_status" => "draft",
@@ -591,17 +607,26 @@ defmodule Backfill.Inbox.DocumentApproval do
 
   defp valid_lines?(lines), do: is_list(lines) and lines != [] and Enum.all?(lines, &is_map/1)
 
+  defp direct_line(%{"line_type" => "tax"} = line, _extra_keys) do
+    Map.take(
+      line,
+      ~w(line_key description amount line_type tax_rate taxable_amount tax_amount tax_status)
+    )
+  end
+
   defp direct_line(line, extra_keys) do
     amount = line["amount"]
 
     line
-    |> Map.take(["line_key", "description", "amount" | extra_keys])
+    |> Map.take(["line_key", "description", "amount", "tax_status" | extra_keys])
     |> Map.merge(%{
       "line_type" => "product",
       "quantity" => presence(line["quantity"]) || "1",
       "unit_amount" => presence(line["unit_amount"]) || amount
     })
   end
+
+  defp tax_line?(line), do: line["line_type"] == "tax"
 
   # A party named on the document but unknown to the company is created like `/v1/vendors` does.
   defp ensure_party(tenant, task, resource, id, name, actor) do

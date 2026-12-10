@@ -15,6 +15,7 @@ defmodule Backfill.Inbox.DocumentApproval.ExtractedBill do
   alias Backfill.Repo
   alias Backfill.Resources.CanonicalVersion
   alias Backfill.Resources.Finance.{Account, VendorBill}
+  alias Backfill.Vat.{Amounts, Lines}
 
   # A receipt and its invoice rarely carry the same date: payment day versus issue day.
   @match_window_days 7
@@ -36,6 +37,7 @@ defmodule Backfill.Inbox.DocumentApproval.ExtractedBill do
   @spec payload(map(), String.t(), map()) :: map()
   def payload(extracted, "invoice", tenant) do
     bill(
+      extracted,
       extracted["vendor_name"],
       extracted["invoice_number"],
       currency(extracted, tenant),
@@ -48,6 +50,7 @@ defmodule Backfill.Inbox.DocumentApproval.ExtractedBill do
 
   def payload(extracted, "receipt", tenant) do
     bill(
+      extracted,
       extracted["merchant_name"],
       nil,
       currency(extracted, tenant),
@@ -58,22 +61,28 @@ defmodule Backfill.Inbox.DocumentApproval.ExtractedBill do
     )
   end
 
-  defp bill(vendor_name, number, currency, total, bill_date, due_date, proof) do
+  defp bill(extracted, vendor_name, number, currency, total, bill_date, due_date, proof) do
+    vat =
+      Lines.build(
+        Amounts.from_extraction(extracted, proof),
+        currency,
+        vendor_name || "Supplier bill"
+      )
+
     %{
       "vendor_name" => vendor_name,
       "document_number" => number,
       "currency" => currency,
       "total_amount" => total,
+      "subtotal" => vat.subtotal,
+      "tax_amount" => vat.tax_amount,
       "bill_date" => bill_date,
       "due_date" => due_date,
-      "metadata" => %{"proof" => proof},
-      "lines" => [
-        %{
-          "line_key" => "document-review-line-1",
-          "description" => vendor_name || "Supplier bill",
-          "amount" => total
-        }
-      ]
+      "metadata" => Map.put(vat.metadata, "proof", proof),
+      "lines" =>
+        vat.lines
+        |> Enum.with_index(1)
+        |> Enum.map(fn {line, n} -> Map.put(line, "line_key", "document-review-line-#{n}") end)
     }
   end
 
@@ -120,6 +129,24 @@ defmodule Backfill.Inbox.DocumentApproval.ExtractedBill do
       |> Repo.one()
 
     if is_binary(account_id) and active_account?(tenant_id, account_id), do: account_id
+  end
+
+  @doc "The VAT allocation of the vendor's latest bill, else `shared`."
+  @spec vat_allocation(String.t(), map() | nil) :: String.t()
+  def vat_allocation(_tenant_id, nil), do: "shared"
+
+  def vat_allocation(tenant_id, vendor) do
+    from(bill in VendorBill,
+      where: bill.tenant_id == ^tenant_id and bill.vendor_id == ^vendor.id,
+      order_by: [desc: coalesce(bill.approved_at, bill.inserted_at), desc: bill.id],
+      limit: 1,
+      select: fragment("?->>'vat_allocation'", bill.metadata)
+    )
+    |> Repo.one()
+    |> case do
+      allocation when allocation in ~w(taxed exempt shared) -> allocation
+      _none -> "shared"
+    end
   end
 
   defp active_account?(tenant_id, account_id) do

@@ -8,7 +8,7 @@ defmodule Backfill.Resources.Finance.Validations.SlotValidation do
 
   alias Ash.Error.Changes.InvalidAttribute
 
-  @valid_slots ~w(ar ap revenue cash bank credit_card owner_equity stripe_clearing stripe_fees tax
+  @valid_slots ~w(ar ap revenue cash bank credit_card owner_equity stripe_clearing stripe_fees tax tax_recoverable
                   refund_expense dispute_expense expense inventory discount shipping_income
                   shipping_cost cogs opening_balance_equity realized_fx_gain realized_fx_loss
                   unrealized_fx_gain unrealized_fx_loss)

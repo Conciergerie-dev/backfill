@@ -148,6 +148,10 @@ defmodule Backfill.Policies.Config do
         name: "Tax Payable/Collected",
         description: "Used for Invoice, SalesReceipt with tax"
       },
+      "tax_recoverable" => %{
+        name: "VAT Recoverable",
+        description: "Used for VendorBill, VendorCredit, Expense with deductible VAT"
+      },
       "refund_expense" => %{
         name: "Refund/Return Expense",
         description: "Used for Refund, CreditMemo"

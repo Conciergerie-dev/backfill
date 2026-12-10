@@ -47,6 +47,18 @@ defmodule Backfill.LedgerCI.ExecutionManifestsTest do
     refute baseline.composite_hash == clock_changed.composite_hash
   end
 
+  test "changing vat_settings changes the config hash" do
+    baseline = ExecutionManifests.build_components(manifest_inputs())
+
+    changed =
+      manifest_inputs()
+      |> put_in([:tenant, :vat_settings], %{"deduction" => "full"})
+      |> ExecutionManifests.build_components()
+
+    refute baseline.config_hash == changed.config_hash
+    assert changed.config_component["tenant_settings"]["vat_settings"] == %{"deduction" => "full"}
+  end
+
   test "document dates do not change the configuration-epoch manifest hash" do
     baseline = ExecutionManifests.build_components(manifest_inputs())
 

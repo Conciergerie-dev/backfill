@@ -121,7 +121,8 @@ defmodule Backfill.Policies.ExecutionInputs do
       approval_settings: field_or(tenant_settings, :approval_settings, %{}),
       dimension_settings: field_or(tenant_settings, :dimension_settings, %{}),
       posting_mode: enum(:posting_mode, field(tenant_settings, :posting_mode)),
-      timezone: field(clock, :tenant_timezone)
+      timezone: field(clock, :tenant_timezone),
+      vat_settings: field_or(tenant_settings, :vat_settings, nil)
     }
   end
 

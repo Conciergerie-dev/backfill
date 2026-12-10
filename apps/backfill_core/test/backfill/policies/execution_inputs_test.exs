@@ -47,6 +47,56 @@ defmodule Backfill.Policies.ExecutionInputsTest do
     assert Decimal.equal?(rate, "0.75")
   end
 
+  test "the manifest carries vat_settings to the policy inputs" do
+    manifest =
+      manifest_inputs()
+      |> put_in([:tenant, :vat_settings], %{"deduction" => "partial", "coefficient" => "60"})
+      |> ExecutionManifests.build_components()
+      |> Jason.encode!()
+      |> Jason.decode!()
+
+    assert {:ok, prepared} =
+             ExecutionInputs.from_manifest(manifest, %{
+               tenant_id: "10000000-0000-0000-0000-000000000001",
+               currency: "CAD"
+             })
+
+    assert prepared.execution_config.tenant_settings.vat_settings ==
+             %{"deduction" => "partial", "coefficient" => "60"}
+  end
+
+  test "a manifest captured without vat_settings replays with vat_settings nil" do
+    manifest = ExecutionManifests.build_components(manifest_inputs())
+
+    config =
+      update_in(manifest.config_component, ["tenant_settings"], &Map.delete(&1, "vat_settings"))
+
+    config_hash = CanonicalJSON.sha256(config)
+
+    composite_hash =
+      CanonicalJSON.sha256(%{
+        "schema_version" => manifest.schema_version,
+        "config_hash" => config_hash,
+        "code_hash" => manifest.code_hash,
+        "clock_hash" => manifest.clock_hash
+      })
+
+    old = %{
+      manifest
+      | config_component: config,
+        config_hash: config_hash,
+        composite_hash: composite_hash
+    }
+
+    assert {:ok, prepared} =
+             ExecutionInputs.from_manifest(old, %{
+               tenant_id: "10000000-0000-0000-0000-000000000001",
+               currency: "CAD"
+             })
+
+    assert prepared.execution_config.tenant_settings.vat_settings == nil
+  end
+
   test "rejects a component changed after its hashes were captured" do
     manifest = ExecutionManifests.build_components(manifest_inputs())
     tampered = put_in(manifest, [:config_component, "policy", "posting_mode"], :require_approval)

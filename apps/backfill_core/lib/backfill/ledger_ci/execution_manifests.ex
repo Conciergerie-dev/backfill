@@ -130,7 +130,8 @@ defmodule Backfill.LedgerCI.ExecutionManifests do
         approval_settings: tenant.approval_settings,
         dimension_settings: tenant.dimension_settings,
         posting_mode: tenant.posting_mode,
-        timezone: tenant.timezone
+        timezone: tenant.timezone,
+        vat_settings: tenant.vat_settings
       },
       manifest_components: components,
       planner_input?: true
@@ -173,7 +174,8 @@ defmodule Backfill.LedgerCI.ExecutionManifests do
           "currency_capability" => tenant.currency_capability,
           "dimension_settings" => tenant.dimension_settings,
           "functional_currency" => tenant.functional_currency,
-          "posting_mode" => tenant.posting_mode
+          "posting_mode" => tenant.posting_mode,
+          "vat_settings" => Map.get(tenant, :vat_settings)
         }
       })
 

@@ -749,7 +749,8 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
          payment_method,
          expense_account,
          payment_account
-       ), actor}
+       )
+       |> Map.update!("currency", &(&1 || Map.get(tenant, :functional_currency) || "EUR")), actor}
     end
   end
 
@@ -761,7 +762,8 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
     %{
       "amount" => amount,
       "total_amount" => amount,
-      "currency" => review_value(%{}, metadata, "currency", "USD"),
+      # Fork: a receipt without a printed currency is in the company's currency, not USD.
+      "currency" => review_value(%{}, metadata, "currency"),
       "vendor_id" => presence(params["vendor_id"]),
       "vendor_name" => merchant,
       "category" => review_value(params, metadata, "category"),

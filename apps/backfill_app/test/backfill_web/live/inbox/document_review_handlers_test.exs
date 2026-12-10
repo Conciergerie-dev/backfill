@@ -417,6 +417,56 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlersTest do
       refute message =~ ":document_approval"
     end
 
+    test "create_expense without an extracted currency uses the company's currency" do
+      tenant =
+        TenantsFixtures.tenant_fixture(%{with_default_chart: true, functional_currency: "EUR"})
+
+      {user, _tenant, tenant_user} = AccountsFixtures.user_with_tenant_fixture(%{tenant: tenant})
+      actor = Actor.new(user, tenant, tenant_user)
+
+      {task, _upload} =
+        document_task!(tenant, %{
+          "document_type" => "receipt",
+          "merchant_name" => "SNCF CONNECT",
+          "receipt_date" => "2026-06-30",
+          "receipt_total" => "168.00",
+          "payment_method" => "cash"
+        })
+
+      socket =
+        socket(%{
+          tenant: tenant,
+          current_user: user,
+          actor: actor,
+          detail: task,
+          inbox_request_id: "handler-expense-#{Ecto.UUID.generate()}",
+          inbox_session_digest: String.duplicate("b", 64)
+        })
+
+      assert {:noreply, _updated} =
+               DocumentReviewHandlers.handle_approve(
+                 %{
+                   "action" => "create_expense",
+                   "task_id" => task.id,
+                   "merchant_name" => "SNCF CONNECT",
+                   "receipt_date" => "2026-06-30",
+                   "receipt_total" => "168.00",
+                   "payment_method" => "cash"
+                 },
+                 socket
+               )
+
+      assert_receive :reload_and_advance
+
+      expense =
+        TenantRecords.one!(
+          tenant.id,
+          from(row in Expense, where: row.source_id == ^"document-review:#{task.id}:expense")
+        )
+
+      assert expense.currency == "EUR"
+    end
+
     test "create_expense submits exact header, line, and vendor UUID authority" do
       tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
       {user, _tenant, tenant_user} = AccountsFixtures.user_with_tenant_fixture(%{tenant: tenant})

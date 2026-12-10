@@ -12,6 +12,7 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
   import BackfillWeb.Components.AddressDisplay
   import BackfillWeb.CoreComponents, only: [icon: 1]
 
+  alias Backfill.Vat.{Amounts, Lines}
   alias Backfill.DocumentExtractionEvidence
   alias Backfill.Inbox.DocumentDirection
   alias BackfillWeb.Components.LineItemsColumns
@@ -444,32 +445,46 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
     metadata = metadata || %{}
     document_form = document_form || %{}
 
-    extracted_rates =
-      metadata
-      |> Map.get("tax_breakdown")
-      |> List.wrap()
-      |> Enum.filter(&is_map/1)
-      |> Enum.with_index()
-      |> Map.new(fn {rate, i} ->
-        {Integer.to_string(i), Map.new(rate, fn {k, v} -> {k, to_string(v)} end)}
-      end)
+    pick = fn key -> to_text(document_form[key] || metadata[key]) end
 
     form = %{
-      "total_amount" => to_text(document_form[total_key] || metadata[total_key]),
-      "subtotal" => to_text(document_form["subtotal"] || metadata["subtotal"]),
-      "tax_amount" => to_text(document_form["tax_amount"] || metadata["tax_amount"]),
-      "vat_rates" => document_form["vat_rates"] || extracted_rates,
-      "vat_mention" => document_form["vat_mention"] || metadata["vat_mention"] || "none",
+      "total_amount" => pick.(total_key),
+      "subtotal" => pick.("subtotal"),
+      "tax_amount" => pick.("tax_amount"),
+      "vat_rates" => document_form["vat_rates"] || extracted_rates(metadata),
+      "vat_mention" => pick.("vat_mention") || "none",
       "vat_allocation" => document_form["vat_allocation"] || "shared"
     }
 
-    amounts = Backfill.Vat.Amounts.from_form(form, "invoice")
+    amounts = Amounts.from_form(form, "invoice")
 
     to_check? =
-      amounts.mention == "none" and not Backfill.Vat.Lines.coherent?(amounts, "EUR")
+      amounts.mention == "none" and not Lines.coherent?(amounts, "EUR")
 
     Map.put(form, "to_check", to_check?)
   end
+
+  defp extracted_rates(metadata) do
+    metadata
+    |> Map.get("tax_breakdown")
+    |> List.wrap()
+    |> Enum.filter(&is_map/1)
+    |> Enum.with_index()
+    |> Map.new(fn {rate, i} -> {Integer.to_string(i), stringify_rate(rate)} end)
+  end
+
+  defp stringify_rate(rate), do: Map.new(rate, fn {key, value} -> {key, to_string(value)} end)
+
+  defp extracted_rates(metadata) do
+    metadata
+    |> Map.get("tax_breakdown")
+    |> List.wrap()
+    |> Enum.filter(&is_map/1)
+    |> Enum.with_index()
+    |> Map.new(fn {rate, i} -> {Integer.to_string(i), stringify_rate(rate)} end)
+  end
+
+  defp stringify_rate(rate), do: Map.new(rate, fn {key, value} -> {key, to_string(value)} end)
 
   defp to_text(nil), do: nil
   defp to_text(value), do: to_string(value)

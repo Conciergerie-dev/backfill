@@ -11,6 +11,7 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
   import Phoenix.LiveView, only: [put_flash: 3]
   import Phoenix.Component, only: [assign: 3]
 
+  alias Backfill.Vat.{Amounts, Lines}
   alias Backfill.DocumentExtractionEvidence
   alias Backfill.Domains.Banking
   alias Backfill.Domains.Inbox
@@ -584,8 +585,8 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
 
     vat =
       form
-      |> Backfill.Vat.Amounts.from_form("invoice")
-      |> Backfill.Vat.Lines.build(currency, vendor_name || "Supplier bill")
+      |> Amounts.from_form("invoice")
+      |> Lines.build(currency, vendor_name || "Supplier bill")
 
     account_id = presence(params["expense_account_id"])
 

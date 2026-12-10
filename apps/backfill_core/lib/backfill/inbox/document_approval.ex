@@ -359,19 +359,8 @@ defmodule Backfill.Inbox.DocumentApproval do
     with {:ok, account_id} <- ExtractedBill.expense_account(tenant.id, vendor),
          payload =
            payload
-           |> Map.update!("lines", fn lines ->
-             Enum.map(
-               lines,
-               &if(tax_line?(&1), do: &1, else: Map.put(&1, "account_id", account_id))
-             )
-           end)
-           |> Map.update("metadata", %{}, fn metadata ->
-             Map.put(
-               metadata || %{},
-               "vat_allocation",
-               ExtractedBill.vat_allocation(tenant.id, vendor)
-             )
-           end),
+           |> Map.update!("lines", &put_charge_account(&1, account_id))
+           |> put_metadata("vat_allocation", ExtractedBill.vat_allocation(tenant.id, vendor)),
          {:ok, %{document_id: document_id}} <-
            create_direct(tenant, task, :vendor_bill, payload, actor, command_key, provenance) do
       {:ok, %{document_id: document_id, merged: false}}
@@ -627,6 +616,15 @@ defmodule Backfill.Inbox.DocumentApproval do
   end
 
   defp tax_line?(line), do: line["line_type"] == "tax"
+
+  defp put_metadata(payload, key, value),
+    do: Map.update(payload, "metadata", %{key => value}, &Map.put(&1 || %{}, key, value))
+
+  defp put_charge_account(lines, account_id) do
+    Enum.map(lines, fn line ->
+      if tax_line?(line), do: line, else: Map.put(line, "account_id", account_id)
+    end)
+  end
 
   # A party named on the document but unknown to the company is created like `/v1/vendors` does.
   defp ensure_party(tenant, task, resource, id, name, actor) do

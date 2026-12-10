@@ -580,6 +580,23 @@ defmodule Backfill.OpenAPI.RouteRegistry do
             required_scopes: ["finance:write"]
           )
       },
+      "/v1/company" => %{
+        "get" =>
+          secured_operation("Company", "Get the company of the API key", "getCompany",
+            success_description: "Company the key belongs to",
+            success_schema: %{
+              "type" => "object",
+              "required" => ["object", "id", "name"],
+              "properties" => %{
+                "object" => %{"type" => "string", "enum" => ["company"]},
+                "id" => %{"type" => "string", "format" => "uuid"},
+                "name" => %{"type" => "string"}
+              }
+            },
+            required_scopes: ["finance:read", "finance:write", "reports:read", "documents:write"],
+            scope_mode: "any"
+          )
+      },
       "/v1/documents" => %{
         "get" =>
           secured_operation(

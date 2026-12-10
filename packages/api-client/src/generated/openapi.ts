@@ -1440,6 +1440,7 @@ export interface Components {
       document_date?: string;
       effective_date?: string;
       entry_date: string;
+      entry_number?: string;
       functional_currency?: string;
       lines: Array<{
         account_code?: string;
@@ -3921,6 +3922,19 @@ export interface OperationMap {
     };
   };
 
+  getCompany: {
+    method: "GET";
+    path: "/v1/company";
+    pathParams: Record<string, never>;
+    query: Record<string, never>;
+    body: never;
+    response: {
+      id: string;
+      name: string;
+      object: "company";
+    };
+  };
+
   getCreditMemo: {
     method: "GET";
     path: "/v1/credit_memos/{id}";
@@ -5597,6 +5611,7 @@ export const operations = {
   getBankTransfer: { method: "GET", path: "/v1/bank_transfers/{id}" },
   getBillPayment: { method: "GET", path: "/v1/bill_payments/{id}" },
   getCashFlow: { method: "GET", path: "/v1/reports/cash_flow" },
+  getCompany: { method: "GET", path: "/v1/company" },
   getCreditMemo: { method: "GET", path: "/v1/credit_memos/{id}" },
   getCustomer: { method: "GET", path: "/v1/customers/{id}" },
   getDataset: { method: "GET", path: "/v1/datasets/{id}" },

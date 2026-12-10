@@ -539,6 +539,9 @@ defmodule BackfillWeb.Router do
   scope "/v1", BackfillWeb.Api, as: :api do
     pipe_through([:api, :api_auth])
 
+    # The key's own company
+    get("/company", Company.Controller, :show)
+
     # Outbound webhooks
     get("/webhook_endpoints", WebhookEndpointsController, :index)
     post("/webhook_endpoints", WebhookEndpointsController, :create)

@@ -578,65 +578,6 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
     approve_and_report(socket, params, :vendor_bill, payload, "Bill")
   end
 
-  # Fork: charge lines at HT and one tax line per rate, from the reviewer's VAT fields.
-  defp vat_payload(params, metadata, total_key, vendor_name) do
-    form = DocumentReview.vat_form(metadata, params, total_key)
-    currency = review_value(params, metadata, "currency") || "EUR"
-
-    vat =
-      form
-      |> Amounts.from_form("invoice")
-      |> Lines.build(currency, vendor_name || "Supplier bill")
-
-    account_id = presence(params["expense_account_id"])
-
-    lines =
-      vat.lines
-      |> Enum.with_index(1)
-      |> Enum.map(fn {line, n} ->
-        line = Map.put(line, "line_key", "document-review-line-#{n}")
-        if line["line_type"] == "tax", do: line, else: Map.put(line, "account_id", account_id)
-      end)
-
-    allocation =
-      if params["vat_allocation"] in ~w(taxed exempt shared),
-        do: params["vat_allocation"],
-        else: "shared"
-
-    %{
-      "subtotal" => vat.subtotal,
-      "tax_amount" => vat.tax_amount,
-      "lines" => lines,
-      "metadata" => Map.put(vat.metadata, "vat_allocation", allocation)
-    }
-  end
-
-  # Until the reviewer edits them, the rates are the extracted ones.
-  defp current_vat_rates(socket) do
-    socket.assigns.document_form["vat_rates"] ||
-      DocumentReview.vat_form(
-        get_in(socket.assigns, [:detail, Access.key(:metadata)]),
-        %{},
-        "total_amount"
-      )["vat_rates"]
-  end
-
-  def handle_add_vat_rate(socket) do
-    rates = current_vat_rates(socket)
-    next = rates |> Map.keys() |> Enum.map(&String.to_integer/1) |> Enum.max(fn -> -1 end)
-    rates = Map.put(rates, Integer.to_string(next + 1), %{})
-
-    {:noreply,
-     assign(socket, :document_form, Map.put(socket.assigns.document_form, "vat_rates", rates))}
-  end
-
-  def handle_remove_vat_rate(%{"index" => index}, socket) do
-    rates = Map.delete(current_vat_rates(socket), index)
-
-    {:noreply,
-     assign(socket, :document_form, Map.put(socket.assigns.document_form, "vat_rates", rates))}
-  end
-
   def handle_approve(%{"action" => "create_quote"} = params, socket) do
     metadata = socket.assigns.detail.metadata || %{}
     total = review_value(params, metadata, "total_amount")
@@ -744,6 +685,65 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
         end
       end
     end
+  end
+
+  # Fork: charge lines at HT and one tax line per rate, from the reviewer's VAT fields.
+  defp vat_payload(params, metadata, total_key, vendor_name) do
+    form = DocumentReview.vat_form(metadata, params, total_key)
+    currency = review_value(params, metadata, "currency") || "EUR"
+
+    vat =
+      form
+      |> Amounts.from_form("invoice")
+      |> Lines.build(currency, vendor_name || "Supplier bill")
+
+    account_id = presence(params["expense_account_id"])
+
+    lines =
+      vat.lines
+      |> Enum.with_index(1)
+      |> Enum.map(fn {line, n} ->
+        line = Map.put(line, "line_key", "document-review-line-#{n}")
+        if line["line_type"] == "tax", do: line, else: Map.put(line, "account_id", account_id)
+      end)
+
+    allocation =
+      if params["vat_allocation"] in ~w(taxed exempt shared),
+        do: params["vat_allocation"],
+        else: "shared"
+
+    %{
+      "subtotal" => vat.subtotal,
+      "tax_amount" => vat.tax_amount,
+      "lines" => lines,
+      "metadata" => Map.put(vat.metadata, "vat_allocation", allocation)
+    }
+  end
+
+  # Until the reviewer edits them, the rates are the extracted ones.
+  defp current_vat_rates(socket) do
+    socket.assigns.document_form["vat_rates"] ||
+      DocumentReview.vat_form(
+        get_in(socket.assigns, [:detail, Access.key(:metadata)]),
+        %{},
+        "total_amount"
+      )["vat_rates"]
+  end
+
+  def handle_add_vat_rate(socket) do
+    rates = current_vat_rates(socket)
+    next = rates |> Map.keys() |> Enum.map(&String.to_integer/1) |> Enum.max(fn -> -1 end)
+    rates = Map.put(rates, Integer.to_string(next + 1), %{})
+
+    {:noreply,
+     assign(socket, :document_form, Map.put(socket.assigns.document_form, "vat_rates", rates))}
+  end
+
+  def handle_remove_vat_rate(%{"index" => index}, socket) do
+    rates = Map.delete(current_vat_rates(socket), index)
+
+    {:noreply,
+     assign(socket, :document_form, Map.put(socket.assigns.document_form, "vat_rates", rates))}
   end
 
   # ============================================================================

@@ -475,17 +475,6 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
 
   defp stringify_rate(rate), do: Map.new(rate, fn {key, value} -> {key, to_string(value)} end)
 
-  defp extracted_rates(metadata) do
-    metadata
-    |> Map.get("tax_breakdown")
-    |> List.wrap()
-    |> Enum.filter(&is_map/1)
-    |> Enum.with_index()
-    |> Map.new(fn {rate, i} -> {Integer.to_string(i), stringify_rate(rate)} end)
-  end
-
-  defp stringify_rate(rate), do: Map.new(rate, fn {key, value} -> {key, to_string(value)} end)
-
   defp to_text(nil), do: nil
   defp to_text(value), do: to_string(value)
 

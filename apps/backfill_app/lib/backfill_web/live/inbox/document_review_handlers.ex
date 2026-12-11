@@ -520,23 +520,16 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
 
   def handle_approve(%{"action" => "create_expense"} = params, socket) do
     case prepare_expense_approval(params, socket) do
-      {:ok, task, payload, actor} ->
-        Accounts.ensure_for_purchase(socket.assigns.tenant, actor, payload["lines"] || [])
-
-        case approve_document(task, params, :expense, payload, actor, socket) do
-          {:ok, _result} ->
-            {:noreply,
-             socket
-             |> put_flash(:success, "Expense created successfully")
-             |> load_tasks_and_advance()}
-
-          {:error, reason} ->
-            {:noreply,
-             put_flash(
-               socket,
-               :error,
-               "Failed to create expense. #{approval_error_message(reason)}"
-             )}
+      {:ok, _task, payload, _actor} = ready ->
+        if Accounts.deduction_missing?(socket.assigns.tenant, payload["lines"] || []) do
+          {:noreply,
+           put_flash(
+             socket,
+             :error,
+             "Choose whether this company deducts VAT in Settings > Accounting before posting."
+           )}
+        else
+          approve_expense(ready, params, socket)
         end
 
       {:error, reason} ->
@@ -751,6 +744,22 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
   # ============================================================================
   # Private Helpers
   # ============================================================================
+
+  defp approve_expense({:ok, task, payload, actor}, params, socket) do
+    Accounts.ensure_for_purchase(socket.assigns.tenant, actor, payload["lines"] || [])
+
+    case approve_document(task, params, :expense, payload, actor, socket) do
+      {:ok, _result} ->
+        {:noreply,
+         socket
+         |> put_flash(:success, "Expense created successfully")
+         |> load_tasks_and_advance()}
+
+      {:error, reason} ->
+        {:noreply,
+         put_flash(socket, :error, "Failed to create expense. #{approval_error_message(reason)}")}
+    end
+  end
 
   defp approve_and_report(socket, params, kind, payload, label) do
     # Fork: before the approval transaction, where Ash notifications (audit) would be lost.

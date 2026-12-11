@@ -52,10 +52,34 @@ defmodule Backfill.Policies.VatPurchaseLines do
       |> Enum.reject(fn {amount, _line} -> zero_decimal?(amount) end)
 
     case {line_taxes, get_payload_tax(canonical_version)} do
-      {[], nil} -> []
-      {[], header_tax} -> [{header_tax, %{}}]
-      {lines, _header} -> lines
+      {[], nil} ->
+        []
+
+      {[], header_tax} ->
+        if header_outside_lines?(canonical_version, header_tax),
+          do: [{header_tax, %{}}],
+          else: []
+
+      {lines, _header} ->
+        lines
     end
+  end
+
+  # A header tax only adds VAT when the lines are HT (lines + tax = total); over TTC lines,
+  # or on a document without lines, it is already inside the total, as before the fork.
+  defp header_outside_lines?(canonical_version, header_tax) do
+    charges =
+      canonical_version
+      |> get_all_lines()
+      |> Enum.reject(&(to_string(get_line_field(&1, :line_type)) == "tax"))
+
+    total = get_total_amount(canonical_version)
+
+    charges != [] and total != nil and
+      charges
+      |> Enum.map(&get_line_amount/1)
+      |> Enum.reduce(header_tax, &Decimal.add/2)
+      |> Decimal.equal?(total)
   end
 
   defp deduction_rate(canonical_version, config) do

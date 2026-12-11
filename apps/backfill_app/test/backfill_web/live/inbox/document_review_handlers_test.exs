@@ -593,6 +593,58 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlersTest do
   end
 
   describe "expense vat" do
+    test "create_expense with VAT is refused while the deduction is not set" do
+      tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
+      {user, _tenant, tenant_user} = AccountsFixtures.user_with_tenant_fixture(%{tenant: tenant})
+      actor = Actor.new(user, tenant, tenant_user)
+
+      {task, _upload} =
+        document_task!(tenant, %{
+          "document_type" => "receipt",
+          "merchant_name" => "SNCF",
+          "receipt_date" => "2026-12-01",
+          "receipt_total" => "120.00",
+          "payment_method" => "cash",
+          "currency" => "EUR"
+        })
+
+      socket =
+        socket(%{
+          tenant: tenant,
+          current_user: user,
+          actor: actor,
+          detail: task,
+          inbox_request_id: "handler-expense-#{Ecto.UUID.generate()}",
+          inbox_session_digest: String.duplicate("b", 64)
+        })
+
+      assert {:noreply, updated} =
+               DocumentReviewHandlers.handle_approve(
+                 %{
+                   "action" => "create_expense",
+                   "task_id" => task.id,
+                   "merchant_name" => "SNCF",
+                   "receipt_date" => "2026-12-01",
+                   "receipt_total" => "120.00",
+                   "payment_method" => "cash",
+                   "subtotal" => "100.00",
+                   "tax_amount" => "20.00",
+                   "vat_rates" => %{
+                     "0" => %{
+                       "rate" => "20",
+                       "taxable_amount" => "100.00",
+                       "tax_amount" => "20.00"
+                     }
+                   },
+                   "vat_mention" => "none"
+                 },
+                 socket
+               )
+
+      assert updated.assigns.flash["error"] =~ "Choose whether this company deducts VAT"
+      assert TenantRecords.all(tenant.id, from(row in Expense)) == []
+    end
+
     test "create_expense keeps HT, VAT lines and mention" do
       tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
 

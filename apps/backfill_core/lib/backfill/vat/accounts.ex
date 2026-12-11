@@ -58,6 +58,11 @@ defmodule Backfill.Vat.Accounts do
     :ok
   end
 
+  @doc "True when a purchase carries VAT and the company has not chosen whether it deducts it."
+  @spec deduction_missing?(map(), [map()]) :: boolean()
+  def deduction_missing?(tenant, lines),
+    do: Enum.any?(lines, &vat_line?/1) and current_setting(tenant) == :unset
+
   defp vat_line?(line) do
     line_type = line["line_type"] || line[:line_type]
     amount = line["tax_amount"] || line[:tax_amount] || line["amount"] || line[:amount]

@@ -54,6 +54,7 @@ defmodule Backfill.Vat.Estimate do
           not fragment("COALESCE((?->>'tombstone')::boolean, false)", version.payload),
       select: %{
         currency: version.currency,
+        total: version.total_amount,
         payload: version.payload,
         approval_status: record.approval_status
       }
@@ -63,6 +64,6 @@ defmodule Backfill.Vat.Estimate do
   # The resource's own approval status says whether the document is still a draft.
   defp to_doc(row, type) do
     payload = Map.put(row.payload || %{}, "approval_status", to_string(row.approval_status))
-    %{document_type: type, currency: row.currency, payload: payload}
+    %{document_type: type, currency: row.currency, total: row.total, payload: payload}
   end
 end

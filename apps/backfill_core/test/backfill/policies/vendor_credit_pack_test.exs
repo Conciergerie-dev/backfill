@@ -301,5 +301,37 @@ defmodule Backfill.Policies.VendorCreditPackTest do
       assert credits(result.lines, config.expense_id) == ["100.00", "8.00"]
       assert balanced?(result.lines)
     end
+
+    test "a credit with only a subtotal line still credits expense at the total" do
+      version =
+        put_in(credit_with_vat().payload["lines"], [
+          %{
+            "line_key" => "s",
+            "description" => "Sous-total",
+            "amount" => "120.00",
+            "line_type" => "subtotal"
+          }
+        ])
+
+      config = vat_config(%{"deduction" => "full"})
+      assert {:ok, result} = VendorCreditPack.execute(version, config)
+
+      assert credits(result.lines, config.expense_id) == ["120.00"]
+      assert balanced?(result.lines)
+    end
+
+    test "a credit with only a tax line credits expense with the rest of the total" do
+      version =
+        put_in(credit_with_vat().payload["lines"], [
+          %{"line_key" => "t", "description" => "TVA", "amount" => "20.00", "line_type" => "tax"}
+        ])
+
+      config = vat_config(%{"deduction" => "full"})
+      assert {:ok, result} = VendorCreditPack.execute(version, config)
+
+      assert credits(result.lines, config.tax_recoverable_id) == ["20.00"]
+      assert credits(result.lines, config.expense_id) == ["100.00"]
+      assert balanced?(result.lines)
+    end
   end
 end

@@ -82,6 +82,36 @@ defmodule Backfill.Vat.Estimate.SummaryTest do
            }
   end
 
+  test "a sale with a header tax and no tax lines is collected, as the invoice pack posts it" do
+    sale = %{
+      document_type: "invoice",
+      currency: "EUR",
+      total: Decimal.new("120.00"),
+      payload: %{"tax_amount" => "20.00", "lines" => [%{"amount" => "100.00"}]}
+    }
+
+    report = Summary.summarize([sale], @full, "EUR")
+    assert eq?(report.collected, "20.00")
+    assert report.not_covered.unknown_vat == 0
+  end
+
+  test "a purchase header tax counts only over HT lines" do
+    ht = %{
+      document_type: "vendor_bill",
+      currency: "EUR",
+      total: Decimal.new("120.00"),
+      payload: %{"tax_amount" => "20.00", "lines" => [%{"amount" => "100.00"}]}
+    }
+
+    ttc = put_in(ht.payload["lines"], [%{"amount" => "120.00"}])
+
+    assert eq?(Summary.summarize([ht], @full, "EUR").deductible, "20.00")
+
+    report = Summary.summarize([ttc], @full, "EUR")
+    assert eq?(report.deductible, "0")
+    assert report.not_covered.unknown_vat == 1
+  end
+
   test "a sale without tax lines is unknown VAT" do
     report = Summary.summarize([doc("invoice", [])], @full, "EUR")
     assert report.not_covered.unknown_vat == 1

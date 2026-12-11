@@ -12,7 +12,12 @@ defmodule Backfill.Vat.Estimate.Summary do
   @sales ~w(invoice sales_receipt credit_memo)
   @credits ~w(credit_memo vendor_credit)
 
-  @type doc :: %{document_type: String.t(), currency: String.t() | nil, payload: map()}
+  @type doc :: %{
+          required(:document_type) => String.t(),
+          required(:currency) => String.t() | nil,
+          required(:payload) => map(),
+          optional(:total) => Decimal.t() | nil
+        }
 
   @spec summarize([doc()], map() | nil, String.t()) :: map()
   def summarize(documents, vat_settings, functional_currency) do
@@ -41,10 +46,36 @@ defmodule Backfill.Vat.Estimate.Summary do
     report = if draft?(payload), do: %{report | drafts: report.drafts + 1}, else: report
     sign = if doc.document_type in @credits, do: Decimal.new(-1), else: Decimal.new(1)
 
-    case tax_amounts(payload) do
+    case tax_amounts(payload) ++ header_tax(doc) do
       [] -> without_tax_lines(report, doc.document_type, payload)
       amounts -> with_tax_lines(report, doc.document_type, payload, amounts, sign, setting)
     end
+  end
+
+  # Without tax lines, a header tax counts as the posting packs count it: always for a sale,
+  # for a purchase only over HT lines (lines + tax = total).
+  defp header_tax(doc) do
+    payload = doc.payload || %{}
+    header = decimal(payload["tax_amount"])
+
+    cond do
+      tax_amounts(payload) != [] or not Decimal.gt?(header, 0) -> []
+      doc.document_type in @sales -> [header]
+      header_outside_lines?(payload, header, Map.get(doc, :total)) -> [header]
+      true -> []
+    end
+  end
+
+  defp header_outside_lines?(_payload, _header, nil), do: false
+
+  defp header_outside_lines?(payload, header, total) do
+    charges = Enum.filter(Map.get(payload, "lines", []), &is_map/1)
+
+    charges != [] and
+      charges
+      |> Enum.map(&decimal(&1["amount"]))
+      |> Enum.reduce(header, &Decimal.add/2)
+      |> Decimal.equal?(total)
   end
 
   defp with_tax_lines(report, type, _payload, amounts, sign, _setting) when type in @sales,

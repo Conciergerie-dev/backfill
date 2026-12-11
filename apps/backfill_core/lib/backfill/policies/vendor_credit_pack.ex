@@ -122,12 +122,8 @@ defmodule Backfill.Policies.VendorCreditPack do
     tenant_id = config[:tenant_id] || Map.get(canonical_version, :tenant_id)
 
     case lines do
-      # Fork: a credit whose only lines are tax lines has no charge to reverse, as in VendorBillPack.
-      [] when all_lines != [] ->
-        []
-
       [] ->
-        build_fallback_expense_lines(canonical_version, account_map)
+        build_fallback_expense_lines(canonical_version, account_map, all_lines)
 
       lines ->
         build_expense_lines_from_valid_lines(
@@ -140,10 +136,20 @@ defmodule Backfill.Policies.VendorCreditPack do
     end
   end
 
-  defp build_fallback_expense_lines(canonical_version, account_map) do
-    total = get_total_amount(canonical_version)
+  # Fork: the fallback charge is the total minus the tax lines, which post on their own.
+  defp build_fallback_expense_lines(canonical_version, account_map, all_lines) do
+    taxes =
+      all_lines
+      |> Enum.filter(&(to_string(get_line_field(&1, :line_type)) == "tax"))
+      |> Enum.map(&get_line_amount/1)
+      |> Enum.reduce(Decimal.new(0), &Decimal.add/2)
+
+    amount = Decimal.sub(get_total_amount(canonical_version), taxes)
     slot_id = get_in(account_map, ["expense", :id])
-    [build_expense_line(canonical_version, total, nil, "Expense (Credit)", nil, slot_id)]
+
+    if zero_decimal?(amount),
+      do: [],
+      else: [build_expense_line(canonical_version, amount, nil, "Expense (Credit)", nil, slot_id)]
   end
 
   defp build_expense_lines_from_valid_lines(

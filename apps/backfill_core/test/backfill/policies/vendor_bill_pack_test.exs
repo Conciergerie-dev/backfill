@@ -612,6 +612,43 @@ defmodule Backfill.Policies.VendorBillPackTest do
       assert_balanced(result.lines)
     end
 
+    test "header tax_amount over TTC lines is ignored, as before the fork" do
+      config = vat_config(%{"deduction" => "full"})
+
+      version =
+        vat_version(%{
+          total_amount: Decimal.new("120.00"),
+          payload: %{
+            "vendor_name" => "SNCF",
+            "vendor_id" => "vendor_sncf",
+            "tax_amount" => "20.00",
+            "lines" => [%{"line_key" => "l1", "description" => "Train", "amount" => "120.00"}]
+          }
+        })
+
+      assert {:ok, result} = VendorBillPack.execute(version, config)
+      assert debits(result.lines, config.tax_recoverable_id) == []
+      assert_balanced(result.lines)
+    end
+
+    test "header tax_amount on a bill without lines is ignored" do
+      config = vat_config(%{"deduction" => "full"})
+
+      version =
+        vat_version(%{
+          total_amount: Decimal.new("120.00"),
+          payload: %{
+            "vendor_name" => "SNCF",
+            "vendor_id" => "vendor_sncf",
+            "tax_amount" => "20.00"
+          }
+        })
+
+      assert {:ok, result} = VendorBillPack.execute(version, config)
+      assert debits(result.lines, config.tax_recoverable_id) == []
+      assert_balanced(result.lines)
+    end
+
     test "a zero tax line posts nothing" do
       config = vat_config(%{"deduction" => "full"})
 

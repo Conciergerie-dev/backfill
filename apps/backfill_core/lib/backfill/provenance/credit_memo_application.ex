@@ -383,15 +383,11 @@ defmodule Backfill.Provenance.CreditMemoApplication do
     end
   end
 
-  defp credit_memo_edges(_tenant_id, nil), do: []
-
   defp credit_memo_edges(tenant_id, credit_memo) do
     tenant_id
     |> credit_memo_edges_query(credit_memo)
     |> Repo.all()
   end
-
-  defp lock_credit_memo_edges(_tenant_id, nil), do: []
 
   defp lock_credit_memo_edges(tenant_id, credit_memo) do
     tenant_id

@@ -150,7 +150,6 @@ defmodule Backfill.Provenance.Codecs.BankTransfer do
       {:conflict_required, "bank_transfer_dependency_verification_required"} -> command
       {:conflict_required, reason} -> raise ArgumentError, reason
       {:unsupported, reason} -> raise ArgumentError, reason
-      {:replayable, _state} -> command
     end
   end
 
@@ -172,7 +171,6 @@ defmodule Backfill.Provenance.Codecs.BankTransfer do
       {:conflict_required, "bank_transfer_dependency_verification_required"} -> candidate
       {:conflict_required, reason} -> raise ArgumentError, reason
       {:unsupported, reason} -> raise ArgumentError, reason
-      {:replayable, _state} -> candidate
     end
   end
 
@@ -688,7 +686,6 @@ defmodule Backfill.Provenance.Codecs.BankTransfer do
   end
 
   defp normalize_date(nil), do: nil
-  defp normalize_date(%Date{} = value), do: Date.to_iso8601(value)
 
   defp normalize_date(value) when is_binary(value) do
     case Date.from_iso8601(value) do

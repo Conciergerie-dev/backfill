@@ -518,12 +518,7 @@ defmodule Backfill.Emails do
   defp format_optional_datetime(value) when is_binary(value), do: value
   defp format_optional_datetime(value), do: to_string(value)
 
-  defp format_optional_date(nil), do: nil
   defp format_optional_date(""), do: nil
-  defp format_optional_date(%Date{} = date), do: Calendar.strftime(date, "%b %-d, %Y")
-
-  defp format_optional_date(%DateTime{} = datetime),
-    do: Calendar.strftime(datetime, "%b %-d, %Y")
 
   defp format_optional_date(value) when is_binary(value), do: value
   defp format_optional_date(value), do: to_string(value)

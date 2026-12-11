@@ -822,16 +822,12 @@ defmodule Backfill.Provenance.Codecs.Deposit do
   defp normalized_decimal(decimal),
     do: decimal |> Decimal.normalize() |> Decimal.to_string(:normal)
 
-  defp normalize_date(%Date{} = value), do: Date.to_iso8601(value)
-
   defp normalize_date(value) when is_binary(value) do
     case Date.from_iso8601(value) do
       {:ok, date} -> Date.to_iso8601(date)
       {:error, _reason} -> value
     end
   end
-
-  defp normalize_date(value), do: value
 
   defp decimal(nil), do: Decimal.new(0)
 

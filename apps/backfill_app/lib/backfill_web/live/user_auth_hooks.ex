@@ -30,8 +30,6 @@ defmodule BackfillWeb.Live.UserAuthHooks do
   alias BackfillWeb.Plugs.UserAuth
   alias BackfillWeb.TenantResolver
 
-  require Logger
-
   @doc """
   LiveView on_mount callback for native authentication.
 
@@ -174,7 +172,7 @@ defmodule BackfillWeb.Live.UserAuthHooks do
       |> assign(:user_token, session_token)
       |> assign(:impersonation_token, session["impersonation_token"])
       |> assign(:actor, actor)
-      |> assign(:is_admin, imp_tenant_user && imp_tenant_user.role == :admin)
+      |> assign(:is_admin, imp_tenant_user.role == :admin)
       |> assign(:real_user, real_user)
       |> assign(:impersonating_as, %{user: imp_user, admin_id: admin_id})
     else

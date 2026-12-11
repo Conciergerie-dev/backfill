@@ -389,7 +389,7 @@ defmodule BackfillWeb.Components.LineItemsGrid do
   end
 
   defp cell_input(%{col: %{kind: :item_select}} = assigns) do
-    current_id = to_string(read_value(assigns.line, assigns.col) || "")
+    current_id = to_string(read_value(assigns.line, assigns.col))
 
     current_name =
       case Enum.find(assigns.col.options, fn o -> to_string(o.id) == current_id end) do
@@ -445,7 +445,7 @@ defmodule BackfillWeb.Components.LineItemsGrid do
   end
 
   defp cell_input(%{col: %{kind: :account_select}} = assigns) do
-    current_id = to_string(read_value(assigns.line, assigns.col) || "")
+    current_id = to_string(read_value(assigns.line, assigns.col))
 
     current_name =
       case Enum.find(assigns.col.options, fn o -> to_string(o.id) == current_id end) do

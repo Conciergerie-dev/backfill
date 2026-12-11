@@ -34,12 +34,10 @@ defmodule Backfill.MailDelivery do
 
   @spec deliver(Swoosh.Email.t(), keyword()) :: {:ok, term()} | {:error, term()}
   def deliver(email, opts \\ []) do
-    with :ok <- CapabilityBroker.authorize(:mail),
-         true <- configured?() do
-      Mailer.deliver(email, opts)
-    else
-      false -> {:error, :mail_not_configured}
-      error -> error
+    cond do
+      not CapabilityBroker.allowed?(:mail) -> CapabilityBroker.authorize(:mail)
+      configured?() -> Mailer.deliver(email, opts)
+      true -> {:error, :mail_not_configured}
     end
   end
 end

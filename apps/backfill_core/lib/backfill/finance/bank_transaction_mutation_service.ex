@@ -1247,7 +1247,6 @@ defmodule Backfill.Finance.BankTransactionMutationService do
          workflow: workflow
        }}
     else
-      false -> {:error, :bank_unpost_target_head_changed}
       {:error, _reason} = error -> error
     end
   end
@@ -2042,9 +2041,6 @@ defmodule Backfill.Finance.BankTransactionMutationService do
 
         {:error, :bank_transaction_batch_order_mismatch} ->
           {:halt, {:error, :bank_transaction_batch_order_mismatch}}
-
-        {:error, reason} ->
-          {:halt, {:error, {transaction.id, reason}}}
       end
     end)
     |> case do

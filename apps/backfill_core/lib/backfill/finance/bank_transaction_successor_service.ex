@@ -967,15 +967,11 @@ defmodule Backfill.Finance.BankTransactionSuccessorService do
     |> Repo.one()
   end
 
-  defp posting_attempt(_tenant_id, nil), do: nil
-
   defp posting_attempt(tenant_id, id) do
     BankTransactionMutationAttempt
     |> where([attempt], attempt.tenant_id == ^tenant_id and attempt.id == ^id)
     |> Repo.one()
   end
-
-  defp baseline(_tenant_id, nil), do: nil
 
   defp baseline(tenant_id, id) do
     BankTransactionLegacyBaseline

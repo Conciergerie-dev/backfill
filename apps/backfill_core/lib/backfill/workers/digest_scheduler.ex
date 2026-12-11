@@ -9,7 +9,6 @@ defmodule Backfill.Workers.DigestScheduler do
     max_attempts: 1,
     tags: ["email", "digest_scheduler"]
 
-  require Ash.Query
   require Logger
 
   alias Backfill.NotificationDigests

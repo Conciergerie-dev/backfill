@@ -368,7 +368,6 @@ defmodule BackfillWeb.Components.TransactionTotalsPanel do
   defp show_recalculate_button?(override, _fallback) when is_boolean(override), do: override
   defp show_recalculate_button?(_override, fallback), do: fallback
 
-  defp subtitle(:preview, _status, _stale, _calculation), do: nil
   defp subtitle(:details, _status, _stale, _calculation), do: nil
 
   defp subtitle(_variant, _status, true, _calculation), do: "Totals need recalculation."
@@ -398,10 +397,8 @@ defmodule BackfillWeb.Components.TransactionTotalsPanel do
   defp body_classes(:preview), do: nil
   defp body_classes(_variant), do: "px-4 pb-3"
 
-  defp title_classes(:preview), do: "sr-only"
   defp title_classes(_variant), do: "text-sm font-medium text-base-content"
 
-  defp subtitle_classes(:preview), do: "hidden"
   defp subtitle_classes(_variant), do: "mt-1 text-xs text-base-content/60"
 
   defp rows_container_classes(:preview), do: "space-y-0"
@@ -423,25 +420,16 @@ defmodule BackfillWeb.Components.TransactionTotalsPanel do
   defp value_classes(_variant, "total"), do: "text-lg font-semibold text-base-content"
   defp value_classes(_variant, _key), do: "text-sm font-medium text-base-content"
 
-  defp detail_heading_classes(:preview),
-    do: "pt-2 text-xs font-semibold uppercase tracking-wide text-gray-500"
-
   defp detail_heading_classes(_variant),
     do: "pt-2 text-xs font-semibold uppercase tracking-wide text-base-content/60"
-
-  defp detail_row_classes(:preview),
-    do: "flex items-start justify-between gap-4 border-b border-gray-100 pb-2"
 
   defp detail_row_classes(_variant),
     do: "flex items-start justify-between gap-4 border-b border-base-300 pb-2"
 
-  defp detail_label_classes(:preview), do: "text-sm text-gray-700"
   defp detail_label_classes(_variant), do: "text-sm text-base-content"
 
-  defp detail_provider_classes(:preview), do: "text-xs text-gray-500"
   defp detail_provider_classes(_variant), do: "text-xs text-base-content/60"
 
-  defp detail_value_classes(:preview), do: "text-sm font-medium text-gray-900"
   defp detail_value_classes(_variant), do: "text-sm font-medium text-base-content"
 
   defp message_classes(:preview, :warning), do: "pt-2 text-xs text-amber-700"

@@ -26,7 +26,6 @@ defmodule Backfill.Extensions.DataStore do
   """
 
   alias Backfill.Domains.Platform
-  require Ash.Query
 
   @doc """
   Stores extension data for a resource.

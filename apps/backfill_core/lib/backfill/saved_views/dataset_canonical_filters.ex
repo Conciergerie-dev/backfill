@@ -674,14 +674,6 @@ defmodule Backfill.SavedViews.DatasetCanonicalFilters do
     end
   end
 
-  defp maybe_filter_status(query, filters, keys) when is_list(keys) do
-    case filter_value(filters, keys) do
-      nil -> query
-      "" -> query
-      status -> where(query, [r], r.status == ^status)
-    end
-  end
-
   defp maybe_filter_approval_status(query, filters, key) do
     case Map.get(filters, key) do
       nil -> query

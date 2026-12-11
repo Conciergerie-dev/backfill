@@ -80,7 +80,6 @@ defmodule Backfill.Provenance.StripePosting.CodecSupport do
       {:conflict_required, "stripe_posting_dependency_verification_required"} -> command
       {:conflict_required, reason} -> raise ArgumentError, reason
       {:unsupported, reason} -> raise ArgumentError, reason
-      {:replayable, _state} -> command
     end
   end
 
@@ -92,7 +91,6 @@ defmodule Backfill.Provenance.StripePosting.CodecSupport do
       {:conflict_required, "stripe_posting_dependency_verification_required"} -> candidate
       {:conflict_required, reason} -> raise ArgumentError, reason
       {:unsupported, reason} -> raise ArgumentError, reason
-      {:replayable, _state} -> candidate
     end
   end
 

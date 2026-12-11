@@ -689,14 +689,6 @@ defmodule Backfill.Provenance.Adapters.VendorBill do
     end
   end
 
-  defp payment_status(status, _paid, _remaining)
-       when status in [:unpaid, :partially_paid, :paid, :uncollectible],
-       do: status
-
-  defp payment_status(status, _paid, _remaining)
-       when status in ~w(unpaid partially_paid paid uncollectible),
-       do: String.to_existing_atom(status)
-
   defp payment_status(_status, paid, remaining) do
     cond do
       Decimal.compare(remaining, 0) in [:lt, :eq] -> :paid

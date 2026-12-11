@@ -3,7 +3,7 @@ ARG CA_CERTIFICATES_MIN_VERSION=20250419+deb13u1
 ARG ZLIB_MIN_VERSION=1:1.3.dfsg+really1.3.1-1+deb13u1
 
 # ---- Build Stage ----
-FROM hexpm/elixir:1.19.7-erlang-28.5.0.8-debian-trixie-20261104-slim AS builder
+FROM hexpm/elixir:1.20.5-erlang-28.5.0.8-debian-trixie-20261104-slim AS builder
 
 ARG CA_CERTIFICATES_MIN_VERSION
 ARG ZLIB_MIN_VERSION

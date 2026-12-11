@@ -16,17 +16,36 @@ pool_size =
   (System.get_env("ECTO_POOL_SIZE") || to_string(max(10, System.schedulers_online() * 2)))
   |> String.to_integer()
 
-config :backfill_core, Backfill.Repo,
-  adapter: Ecto.Adapters.Postgres,
-  username: System.get_env("DB_USER", "postgres"),
-  password: System.get_env("DB_PASSWORD", "postgres"),
-  hostname: System.get_env("DB_HOST", "localhost"),
-  port: String.to_integer(System.get_env("DB_PORT") || "5432"),
-  database: System.get_env("DB_NAME", "backfill_test"),
-  pool: Ecto.Adapters.SQL.Sandbox,
-  pool_size: pool_size,
-  ownership_timeout: ownership_timeout,
-  ownership_mode: :auto
+# A PGHOST that is a directory means a Unix socket (Jarvis's Mark sandbox has no TCP database).
+db_connection =
+  case System.get_env("PGHOST") do
+    "/" <> _ = socket_dir ->
+      [
+        socket_dir: socket_dir,
+        port: String.to_integer(System.get_env("PGPORT") || "5432"),
+        username: System.get_env("PGUSER") || System.get_env("DB_USER", "postgres")
+      ]
+
+    _ ->
+      [
+        username: System.get_env("DB_USER", "postgres"),
+        password: System.get_env("DB_PASSWORD", "postgres"),
+        hostname: System.get_env("DB_HOST", "localhost"),
+        port: String.to_integer(System.get_env("DB_PORT") || "5432")
+      ]
+  end
+
+config :backfill_core,
+       Backfill.Repo,
+       [
+         adapter: Ecto.Adapters.Postgres,
+         database:
+           System.get_env("DB_NAME", "backfill_test") <> System.get_env("MIX_TEST_PARTITION", ""),
+         pool: Ecto.Adapters.SQL.Sandbox,
+         pool_size: pool_size,
+         ownership_timeout: ownership_timeout,
+         ownership_mode: :auto
+       ] ++ db_connection
 
 config :backfill_core, :webhook_secret, "test-secret"
 

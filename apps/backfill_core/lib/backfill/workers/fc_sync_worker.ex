@@ -76,12 +76,10 @@ defmodule Backfill.Workers.FcSyncWorker do
 
   @impl Oban.Worker
   def perform(%Oban.Job{} = job) do
-    case CapabilityBroker.authorize(:connector_read) do
-      :ok ->
-        perform_authorized(job)
-
-      {:error, %CapabilityBroker.DeniedError{capability: capability}} ->
-        {:cancel, {:capability_denied, capability}}
+    if CapabilityBroker.allowed?(:connector_read) do
+      perform_authorized(job)
+    else
+      {:cancel, {:capability_denied, :connector_read}}
     end
   end
 
@@ -818,8 +816,6 @@ defmodule Backfill.Workers.FcSyncWorker do
         false
     end)
   end
-
-  defp identity_conflict?(_), do: false
 
   defp broadcast_sync_complete(tenant_id, bank_account_id) do
     Phoenix.PubSub.broadcast(

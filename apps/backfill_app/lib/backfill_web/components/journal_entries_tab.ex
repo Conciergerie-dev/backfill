@@ -185,7 +185,6 @@ defmodule BackfillWeb.Components.JournalEntriesTab do
   defp format_status("pending_reversal"), do: "Pending Reversal"
   defp format_status(status), do: String.capitalize(status)
 
-  defp format_amount(nil, _currency), do: ""
   defp format_amount(_amount, nil), do: "Unavailable"
   defp format_amount(amount, currency), do: Formatting.format_currency(amount, currency)
 end

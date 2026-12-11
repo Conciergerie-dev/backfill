@@ -75,7 +75,7 @@ defmodule Backfill.Policies.VatPurchaseLines do
 
     total = get_total_amount(canonical_version)
 
-    charges != [] and total != nil and
+    charges != [] and
       charges
       |> Enum.map(&get_line_amount/1)
       |> Enum.reduce(header_tax, &Decimal.add/2)

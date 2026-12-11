@@ -403,9 +403,6 @@ defmodule Backfill.Quarantine do
     retry_inbound_workflow(workflow_module, tenant, payload, opts)
   end
 
-  defp run_retry_route({:error, reason}, _tenant, _payload, _workflow, _opts),
-    do: {:error, reason}
-
   defp workflow_opts(opts) do
     case Keyword.get(opts, :actor) do
       nil -> [quarantine?: false]

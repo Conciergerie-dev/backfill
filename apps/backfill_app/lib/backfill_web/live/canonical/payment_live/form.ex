@@ -445,5 +445,4 @@ defmodule BackfillWeb.Canonical.PaymentLive.Form do
 
   defp maybe_put(map_or_keyword, _key, nil), do: map_or_keyword
   defp maybe_put(map, key, value) when is_map(map), do: Map.put(map, key, value)
-  defp maybe_put(keyword, key, value) when is_list(keyword), do: Keyword.put(keyword, key, value)
 end

@@ -660,7 +660,6 @@ defmodule Backfill.Inbound.Finance.JournalEntryWorkflow do
     case Tenants.get_tenant(tenant_id) do
       {:ok, tenant} -> {:ok, tenant}
       {:error, :not_found} -> {:error, :manual_journal_tenant_missing}
-      {:error, _reason} = error -> error
     end
   end
 

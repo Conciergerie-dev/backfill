@@ -335,8 +335,6 @@ defmodule Backfill.Matching.BillMatcher do
     Decimal.compare(amount, lower_bound) != :lt and Decimal.compare(amount, upper_bound) != :gt
   end
 
-  defp amount_difference_pct(_amount_diff, nil), do: 1.0
-
   defp amount_difference_pct(amount_diff, document_amount) do
     if Decimal.equal?(document_amount, Decimal.new(0)) do
       1.0

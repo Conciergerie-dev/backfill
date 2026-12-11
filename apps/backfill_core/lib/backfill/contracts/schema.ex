@@ -615,7 +615,6 @@ defmodule Backfill.Contracts.Schema do
   defp json_type(:date), do: "string"
   defp json_type(:datetime), do: "string"
   defp json_type(:map), do: "object"
-  defp json_type({:array, _}), do: "array"
 
   defp block_to_expressions({:__block__, _meta, expressions}), do: expressions
   defp block_to_expressions(expression), do: [expression]

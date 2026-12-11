@@ -5,8 +5,6 @@ defmodule BackfillWeb.Plugs.SanitizeLogging do
   Adds sanitized request metadata so logs never expose sensitive headers.
   """
 
-  require Logger
-
   @behaviour Plug
 
   # Standard headers that should always be redacted

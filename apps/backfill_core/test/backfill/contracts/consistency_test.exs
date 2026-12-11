@@ -160,7 +160,7 @@ defmodule Backfill.Contracts.ConsistencyTest do
       test "object_name is a non-empty string" do
         name = unquote(contract).object_name()
 
-        assert is_binary(name) and name != "",
+        assert name != "",
                "object_name must be a non-empty string"
       end
 

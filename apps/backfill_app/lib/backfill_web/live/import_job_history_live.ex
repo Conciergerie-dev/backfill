@@ -506,7 +506,6 @@ defmodule BackfillWeb.ImportJobHistoryLive do
     end
   end
 
-  defp format_percent(nil), do: nil
   defp format_percent(%Decimal{} = d), do: Decimal.to_float(d) |> Float.round(1)
   defp format_percent(n) when is_number(n), do: Float.round(n, 1)
 

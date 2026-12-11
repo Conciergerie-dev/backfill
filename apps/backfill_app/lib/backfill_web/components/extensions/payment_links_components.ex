@@ -312,8 +312,6 @@ defmodule BackfillWeb.Extensions.PaymentLinksComponents do
 
   defp format_datetime(_), do: "-"
 
-  defp format_amount(nil, _), do: "-"
-
   defp format_amount(amount, currency) when is_integer(amount) do
     case Currency.minor_units_to_major(amount, currency) do
       {:ok, decimal_amount} -> Formatting.format_currency(decimal_amount, currency)
@@ -326,7 +324,6 @@ defmodule BackfillWeb.Extensions.PaymentLinksComponents do
   end
 
   defp ensure_decimal(%Decimal{} = d), do: d
-  defp ensure_decimal(num) when is_number(num), do: Decimal.new(num)
   defp ensure_decimal(str) when is_binary(str), do: Decimal.new(str)
   defp ensure_decimal(_), do: Decimal.new(0)
 end

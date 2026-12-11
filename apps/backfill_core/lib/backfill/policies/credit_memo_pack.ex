@@ -250,10 +250,6 @@ defmodule Backfill.Policies.CreditMemoPack do
     end
   end
 
-  defp build_aggregate_tax_line(tax_amount, _canonical_version, _account_map)
-       when is_nil(tax_amount) or tax_amount == 0,
-       do: []
-
   defp build_aggregate_tax_line(tax_amount, canonical_version, account_map) do
     if D.gt?(tax_amount, D.new("0")) do
       account_id =

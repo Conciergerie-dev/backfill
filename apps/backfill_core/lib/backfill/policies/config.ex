@@ -25,7 +25,6 @@ defmodule Backfill.Policies.Config do
   """
 
   alias Backfill.Resources.Finance.Account
-  require Ash.Query
 
   @doc """
   Builds a combined code and ID map for policy execution.

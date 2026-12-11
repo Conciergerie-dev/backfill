@@ -68,7 +68,6 @@ defmodule Backfill.Inbound.Finance.SalesReceiptReactor do
     case SalesReceiptPayload.validate(payload) do
       {:ok, validated} -> {:ok, validated}
       {:error, {:invalid_payload, _} = reason} -> {:error, reason}
-      {:error, reason} -> {:error, {:invalid_payload, reason}}
     end
   end
 

@@ -3,7 +3,6 @@
 defmodule Backfill.Platform.ConnectorSync do
   @moduledoc "Durable native connector checkpoints with immutable partition identities."
 
-  require Ash.Query
   alias Backfill.Platform.ConnectorSyncResumePolicy
   alias Backfill.Resources.TenantSyncCursor
 

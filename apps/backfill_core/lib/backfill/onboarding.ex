@@ -222,11 +222,8 @@ defmodule Backfill.Onboarding do
       not summary.bank_connected ->
         {:connect_bank, "Connect your bank to start importing transactions"}
 
-      summary.bank_connected ->
-        {:view_transactions, "View your imported transactions"}
-
       true ->
-        {:create_invoice, "Create your first invoice"}
+        {:view_transactions, "View your imported transactions"}
     end
   end
 

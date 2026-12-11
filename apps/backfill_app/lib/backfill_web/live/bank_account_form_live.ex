@@ -565,8 +565,6 @@ defmodule BackfillWeb.BankAccountFormLive do
     end
   end
 
-  defp format_datetime(nil), do: ""
-
   defp format_datetime(%DateTime{} = dt) do
     Calendar.strftime(dt, "%b %d, %Y at %I:%M %p")
   end

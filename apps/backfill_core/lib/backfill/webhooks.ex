@@ -120,12 +120,10 @@ defmodule Backfill.Webhooks do
   @spec deliver(OutboundDelivery.t(), pos_integer(), function()) ::
           :ok | {:error, term()} | {:cancel, term()}
   def deliver(%OutboundDelivery{} = delivery, attempt, request_fun \\ &Req.post/2) do
-    case CapabilityBroker.authorize(:webhook) do
-      :ok ->
-        deliver_authorized(delivery, attempt, request_fun)
-
-      {:error, %CapabilityBroker.DeniedError{capability: capability}} ->
-        {:cancel, {:capability_denied, capability}}
+    if CapabilityBroker.allowed?(:webhook) do
+      deliver_authorized(delivery, attempt, request_fun)
+    else
+      {:cancel, {:capability_denied, :webhook}}
     end
   end
 

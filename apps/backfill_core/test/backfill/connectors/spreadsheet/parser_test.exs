@@ -124,6 +124,23 @@ defmodule Backfill.Connectors.Spreadsheet.ParserTest do
     end
   end
 
+  describe "stream_rows/2 with XLSX" do
+    @tag :tmp_dir
+    test "renders a date cell as an ISO date", %{tmp_dir: tmp_dir} do
+      path = Path.join(tmp_dir, "dates.xlsx")
+
+      sheet = %Elixlsx.Sheet{
+        name: "Sheet1",
+        rows: [["date"], [[{{2026, 12, 11}, {0, 0, 0}}, yyyymmdd: true]]]
+      }
+
+      {:ok, _} = Elixlsx.write_to(%Elixlsx.Workbook{sheets: [sheet]}, path)
+
+      assert [{1, row}] = path |> Parser.stream_rows() |> Enum.to_list()
+      assert row == %{"date" => "2026-12-11"}
+    end
+  end
+
   describe "sheet_names/2" do
     test "returns Sheet1 for CSV" do
       assert Parser.sheet_names("/path/to/file.csv") == ["Sheet1"]

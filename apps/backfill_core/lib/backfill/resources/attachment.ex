@@ -21,8 +21,6 @@ defmodule Backfill.Resources.Attachment do
   No broad "list all" read action is exposed.
   """
 
-  require Ash.Query
-
   use Ash.Resource,
     domain: Backfill.Domains.Document,
     data_layer: AshPostgres.DataLayer,

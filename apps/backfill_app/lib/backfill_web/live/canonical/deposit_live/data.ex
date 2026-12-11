@@ -68,8 +68,6 @@ defmodule BackfillWeb.Canonical.DepositLive.Data do
     end
   end
 
-  defp load_accounts_by_ids([], _tenant_id, _actor), do: %{}
-
   defp load_accounts_by_ids(account_ids, tenant_id, actor) do
     case Backfill.Resources.Finance.Account
          |> Query.for_read(:read, %{}, actor: actor, tenant: tenant_id)

@@ -233,8 +233,6 @@ defmodule Backfill.Resources.Finance.Vendor do
     ArgumentError -> Map.get(addr, key)
   end
 
-  defp fetch(_, _), do: nil
-
   defp normalize_tax_id_fields(changeset) do
     changeset
     |> Changeset.force_change_attribute(

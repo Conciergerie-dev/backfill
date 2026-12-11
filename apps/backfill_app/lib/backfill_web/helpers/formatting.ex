@@ -216,7 +216,6 @@ defmodule BackfillWeb.Helpers.Formatting do
   defp currency_symbol("CAD"), do: "C$"
   defp currency_symbol("AUD"), do: "A$"
   defp currency_symbol(code) when is_binary(code), do: "#{code} "
-  defp currency_symbol(_), do: ""
 
   defp add_thousands_separator(str, fractional_digits \\ 2) do
     [integer_part | decimal_parts] = String.split(str, ".")

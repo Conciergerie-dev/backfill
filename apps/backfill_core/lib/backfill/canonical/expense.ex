@@ -257,7 +257,6 @@ defmodule Backfill.Canonical.Expense do
     }
   end
 
-  defp normalize_line_type(nil), do: nil
   defp normalize_line_type(type) when is_atom(type), do: type
   defp normalize_line_type("product"), do: :product
   defp normalize_line_type("service"), do: :service

@@ -14,8 +14,6 @@ defmodule BackfillWeb.Canonical.PaymentLive do
   """
   use BackfillWeb, :live_view
 
-  require Ash.Query
-
   alias Ash.Query
   alias Backfill.Contracts.Surface.PaymentProjectionMetadata
   alias Backfill.Csv.ResourceExporter

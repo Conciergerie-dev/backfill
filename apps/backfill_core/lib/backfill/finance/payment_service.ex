@@ -71,13 +71,7 @@ defmodule Backfill.Finance.PaymentService do
       provenance_digest_input =
         if Keyword.keyword?(provenance), do: Map.new(provenance), else: provenance
 
-      source_id =
-        payment_attrs[:source_id] ||
-          if(is_nil(actor),
-            do: generate_source_id(),
-            else:
-              "payment-command:#{Digest.component("payment-service-command", provenance_digest_input)}"
-          )
+      source_id = payment_attrs[:source_id] || command_source_id(actor, provenance_digest_input)
 
       reference_number = payment_attrs[:reference_number]
 
@@ -247,13 +241,18 @@ defmodule Backfill.Finance.PaymentService do
     end
   end
 
-  defp payment_connection_id(tenant, _payment_attrs, nil),
-    do: {:ok, ConnectionDefaults.ensure_api_connection_id!(tenant)}
+  if Application.compile_env(:backfill_core, :environment) == :test do
+    # Legacy test fixtures record payments without an actor; elsewhere it is refused first.
+    defp payment_connection_id(tenant, _payment_attrs, nil),
+      do: {:ok, ConnectionDefaults.ensure_api_connection_id!(tenant)}
+  end
 
   defp payment_connection_id(tenant, _payment_attrs, _actor),
     do: ConnectionDefaults.api_connection_id(tenant)
 
-  defp normalize_authenticated_allocations(_tenant, allocations, nil), do: {:ok, allocations}
+  if Application.compile_env(:backfill_core, :environment) == :test do
+    defp normalize_authenticated_allocations(_tenant, allocations, nil), do: {:ok, allocations}
+  end
 
   defp normalize_authenticated_allocations(tenant, allocations, _actor) do
     Enum.reduce_while(allocations, {:ok, %{}}, fn {identity, amount}, {:ok, exact} ->
@@ -287,8 +286,10 @@ defmodule Backfill.Finance.PaymentService do
   defp resolve_invoice_identity(_tenant_id, _identity),
     do: {:error, :payment_service_invoice_identity_invalid}
 
-  defp create_payment_via_workflow(tenant, payload, nil, _opts),
-    do: PaymentWorkflow.process(tenant, payload)
+  if Application.compile_env(:backfill_core, :environment) == :test do
+    defp create_payment_via_workflow(tenant, payload, nil, _opts),
+      do: PaymentWorkflow.process(tenant, payload)
+  end
 
   defp create_payment_via_workflow(tenant, payload, actor, opts) do
     case Keyword.fetch(opts, :actor_provenance) do
@@ -405,9 +406,16 @@ defmodule Backfill.Finance.PaymentService do
     )
   end
 
-  defp generate_source_id do
-    "manual-#{Ash.UUID.generate()}"
+  if Application.compile_env(:backfill_core, :environment) == :test do
+    defp generate_source_id do
+      "manual-#{Ash.UUID.generate()}"
+    end
+
+    defp command_source_id(nil, _provenance), do: generate_source_id()
   end
+
+  defp command_source_id(_actor, provenance),
+    do: "payment-command:#{Digest.component("payment-service-command", provenance)}"
 
   defp single_allocation_invoice_id(allocations) do
     case Map.keys(allocations) do

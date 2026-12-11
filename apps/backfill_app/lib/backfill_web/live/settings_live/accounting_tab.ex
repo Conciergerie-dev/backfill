@@ -949,7 +949,6 @@ defmodule BackfillWeb.SettingsLive.AccountingTab do
   defp to_diff_string(v) when is_binary(v), do: v
   defp to_diff_string(v) when is_atom(v), do: Atom.to_string(v)
   defp to_diff_string(v) when is_number(v), do: to_string(v)
-  defp to_diff_string(v) when is_boolean(v), do: to_string(v)
   defp to_diff_string(v), do: inspect(v)
 
   defp actor_id(%{assigns: %{actor: %Backfill.Actor{user: %{id: id}}}}), do: id

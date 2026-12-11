@@ -59,9 +59,6 @@ defmodule Backfill.Connectors.Spreadsheet.Parser do
 
       :xls ->
         preview_xls(input, source, opts)
-
-      :unknown ->
-        {[], []}
     end
   end
 
@@ -94,9 +91,6 @@ defmodule Backfill.Connectors.Spreadsheet.Parser do
 
       :xls ->
         stream_xls(input, source, opts)
-
-      :unknown ->
-        []
     end
   end
 
@@ -129,9 +123,6 @@ defmodule Backfill.Connectors.Spreadsheet.Parser do
 
       :xls ->
         [["Legacy .xls format is not supported. Please convert to .xlsx."]]
-
-      :unknown ->
-        []
     end
   end
 
@@ -185,9 +176,6 @@ defmodule Backfill.Connectors.Spreadsheet.Parser do
       :xls ->
         # XLS support is limited - assume single sheet for now
         ["Sheet1"]
-
-      :unknown ->
-        []
     end
   end
 
@@ -413,8 +401,13 @@ defmodule Backfill.Connectors.Spreadsheet.Parser do
   defp normalize_cell_value(value) when is_binary(value), do: value
   defp normalize_cell_value(%Decimal{} = value), do: Decimal.to_string(value)
 
-  defp normalize_cell_value({year, month, day}) when is_integer(year),
-    do: Date.to_iso8601({year, month, day})
+  defp normalize_cell_value({year, month, day})
+       when is_integer(year) and is_integer(month) and is_integer(day) do
+    case Date.new(year, month, day) do
+      {:ok, date} -> Date.to_iso8601(date)
+      {:error, _} -> "#{year}-#{month}-#{day}"
+    end
+  end
 
   defp normalize_cell_value(%Date{} = date), do: Date.to_iso8601(date)
   defp normalize_cell_value(%NaiveDateTime{} = dt), do: NaiveDateTime.to_iso8601(dt)

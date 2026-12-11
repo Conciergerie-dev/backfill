@@ -28,11 +28,7 @@ defmodule Backfill.Util.Decimal do
     end
   end
 
-  def cast(other) do
-    Decimal.new(other)
-  rescue
-    _ -> nil
-  end
+  def cast(_other), do: nil
 
   @doc """
   Like `cast/1`, but returns a default value when `cast/1` returns `nil`.

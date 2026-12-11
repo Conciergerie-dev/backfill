@@ -95,7 +95,7 @@ defmodule BackfillCore.MixProject do
       # Dev/Test deps
       {:boundary, "~> 0.10", runtime: false},
       {:ex_machina, "~> 2.7", only: :test},
-      {:faker, "~> 0.17", only: :test},
+      {:faker, "~> 0.19", only: :test},
       {:mox, "~> 1.1", only: :test},
       {:phoenix_live_view, "~> 1.0", only: :test},
       # XLSX generation for test fixtures

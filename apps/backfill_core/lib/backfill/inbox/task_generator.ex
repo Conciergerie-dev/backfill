@@ -549,8 +549,6 @@ defmodule Backfill.Inbox.TaskGenerator do
 
   defp humanize_document_type(value), do: inspect(value)
 
-  defp humanize_workflow(nil), do: "Unknown"
-
   defp humanize_workflow(workflow) when is_binary(workflow) do
     workflow
     |> String.split(".")

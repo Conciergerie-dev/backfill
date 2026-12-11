@@ -10,8 +10,6 @@ defmodule BackfillWeb.Canonical.BillPaymentLive do
   """
   use BackfillWeb, :live_view
 
-  require Ash.Query
-
   alias Backfill.Domains.Procurement
   alias Backfill.Finance.PurchasingList
   alias BackfillWeb.Canonical.BillPaymentLive.Form, as: BillPaymentForm

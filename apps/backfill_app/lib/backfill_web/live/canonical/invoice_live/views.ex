@@ -358,7 +358,6 @@ defmodule BackfillWeb.Canonical.InvoiceLive.Views do
   defp format_terms("net_15"), do: "Net 15"
   defp format_terms("net_30"), do: "Net 30"
   defp format_terms("net_60"), do: "Net 60"
-  defp format_terms(nil), do: "-"
   defp format_terms(term) when is_binary(term), do: term
   defp format_terms(_), do: "-"
 

@@ -8,8 +8,6 @@ defmodule BackfillWeb.DestinationMappingsLive do
   """
   use BackfillWeb, :live_view
 
-  require Ash.Query
-
   alias Backfill.Resources.TenantDestination
 
   @impl true

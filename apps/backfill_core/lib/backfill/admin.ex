@@ -789,5 +789,4 @@ defmodule Backfill.Admin do
 
   defp parse_atom(val) when is_atom(val), do: val
   defp parse_atom(val) when is_binary(val), do: String.to_existing_atom(val)
-  defp parse_atom(nil), do: nil
 end

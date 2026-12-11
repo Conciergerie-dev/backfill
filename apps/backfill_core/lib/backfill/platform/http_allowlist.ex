@@ -286,9 +286,6 @@ defmodule Backfill.Platform.HttpAllowlist do
           host_matches?(pattern_host, uri.host) &&
           port_matches?(pattern_port, uri.port) &&
           path_matches?(pattern_path, uri.path)
-
-      _ ->
-        false
     end
   end
 

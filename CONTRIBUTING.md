@@ -74,7 +74,7 @@ gh api --method POST "repos/{owner}/{repo}/statuses/${reviewed_sha:?}" \
 
 ## Development prerequisites
 
-CI runs on Linux x86-64. Install Elixir 1.19.7, Erlang/OTP 28.5.0.8, Node.js 24.22.3, pnpm 10.34.9 or
+CI runs on Linux x86-64. Install Elixir 1.20.5, Erlang/OTP 28.5.0.8, Node.js 24.22.3, pnpm 10.34.9 or
 newer on the 10.x line, PostgreSQL 16, Python 3.11 or newer, Git, OpenSSL, and a C/C++ compiler with make. The Elixir and
 Node versions are pinned in `.tool-versions`; `mise install` installs those tools.
 Install pnpm separately (`corepack enable` and `corepack prepare pnpm@10.34.9 --activate`

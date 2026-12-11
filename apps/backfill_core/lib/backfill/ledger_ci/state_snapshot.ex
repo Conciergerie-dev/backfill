@@ -17,8 +17,6 @@ defmodule Backfill.LedgerCI.StateSnapshot do
   alias Backfill.Resources.{PolicyRun, QuarantineRecord}
   alias Backfill.Tenants
 
-  require Ash.Query
-
   @financial_statuses [:posted, :reversed, :pending_reversal]
   @proposed_statuses [:draft]
   @covered_run_statuses [:completed, :pending_reversal]

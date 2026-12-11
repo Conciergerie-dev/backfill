@@ -1611,7 +1611,7 @@ defmodule BackfillWeb.InboxLive.Views do
           type: type,
           account_id: nil,
           label: label,
-          message: "Based on \"#{merchant || description}\", this looks like #{label}."
+          message: "Based on \"#{merchant}\", this looks like #{label}."
         }
       end
     end)

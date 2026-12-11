@@ -391,15 +391,11 @@ defmodule Backfill.Provenance.VendorCreditApplication do
     end
   end
 
-  defp vendor_credit_edges(_tenant_id, nil), do: []
-
   defp vendor_credit_edges(tenant_id, vendor_credit) do
     tenant_id
     |> vendor_credit_edges_query(vendor_credit)
     |> Repo.all()
   end
-
-  defp lock_vendor_credit_edges(_tenant_id, nil), do: []
 
   defp lock_vendor_credit_edges(tenant_id, vendor_credit) do
     tenant_id

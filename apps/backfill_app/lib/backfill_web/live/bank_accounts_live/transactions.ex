@@ -22,8 +22,6 @@ defmodule BackfillWeb.BankAccountsLive.Transactions do
   alias Backfill.Finance.BankTransactionMutationService
   alias BackfillWeb.BankAccountsLive.Data
 
-  require Logger
-
   def handle_quick_post(%{"id" => transaction_id}, socket) do
     tenant = socket.assigns.tenant
 

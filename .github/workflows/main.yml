@@ -25,7 +25,7 @@ concurrency:
 env:
   MIX_ENV: test
   CI: true
-  ELIXIR_VERSION: "1.19.7"
+  ELIXIR_VERSION: "1.20.5"
   OTP_VERSION: "28.5.0.8"
   NODE_VERSION: "24.22.3"
   # Database configuration for CI

@@ -667,7 +667,7 @@ defmodule BackfillWeb.Canonical.SalesOrderLive do
           end
 
         line_items =
-          DocumentLineItems.load_for_detail(sales_order.id, tenant_id, detail.payload || %{})
+          DocumentLineItems.load_for_detail(sales_order.id, tenant_id, detail.payload)
 
         socket
         |> DocumentDetail.assign_detail(detail, :sales_order, sales_order)

@@ -49,7 +49,7 @@ defmodule Backfill.Connectors.Csv.Parser do
     skip_header_rows = Keyword.get(opts, :skip_header_rows, 0)
     encoding = Keyword.get(opts, :encoding, :utf8)
 
-    File.stream!(path, [], :line)
+    File.stream!(path, :line, [])
     |> Stream.map(&to_utf8(&1, encoding))
     |> Stream.map(&String.trim_trailing(&1, "\n"))
     |> Stream.map(&String.trim_trailing(&1, "\r"))
@@ -135,7 +135,6 @@ defmodule Backfill.Connectors.Csv.Parser do
   defp encoding_input(:latin1), do: :latin1
   defp encoding_input("latin1"), do: :latin1
   defp encoding_input("iso_8859_1"), do: :latin1
-  defp encoding_input(:utf8), do: :utf8
   defp encoding_input("utf8"), do: :utf8
   defp encoding_input("utf-8"), do: :utf8
   defp encoding_input(_), do: :utf8

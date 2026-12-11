@@ -482,8 +482,6 @@ defmodule BackfillWeb.Components.DateRangePicker do
     end
   end
 
-  defp format_date(nil), do: nil
-
   defp format_date(%Date{} = date) do
     month_name =
       case date.month do

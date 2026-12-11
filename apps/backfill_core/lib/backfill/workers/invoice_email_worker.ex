@@ -12,8 +12,6 @@ defmodule Backfill.Workers.InvoiceEmailWorker do
     max_attempts: 5,
     tags: ["email", "invoice"]
 
-  require Logger
-
   alias Backfill.{Audit, Tenants}
   alias Backfill.Domains.Finance
   alias Backfill.Extensions.PaymentLinks.Service

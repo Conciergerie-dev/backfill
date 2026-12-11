@@ -197,8 +197,6 @@ defmodule Backfill.Stripe.FinancialConnections.TransactionTransformer do
   defp fallback_transaction_type(_account_type, :gt), do: "deposit"
   defp fallback_transaction_type(_account_type, _direction), do: "expense"
 
-  defp extract_merchant(nil), do: nil
-
   defp extract_merchant(description) do
     description
     |> String.split(~r/[\s]{2,}|\*|#/)

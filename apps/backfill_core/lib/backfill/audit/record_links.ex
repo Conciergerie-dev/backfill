@@ -179,7 +179,6 @@ defmodule Backfill.Audit.RecordLinks do
   defp bank_account_id_from_context(_), do: nil
 
   defp short_record_id(id) when is_binary(id), do: String.slice(id, 0..7) <> ".."
-  defp short_record_id(id), do: to_string(id)
 
   defp map_value(map, key) when is_map(map) and is_binary(key) do
     Map.get(map, key) || map_atom_value(map, key)
@@ -198,5 +197,4 @@ defmodule Backfill.Audit.RecordLinks do
   defp map_atom_value(_, _), do: nil
 
   defp uuid?(value) when is_binary(value), do: match?({:ok, _}, Ecto.UUID.cast(value))
-  defp uuid?(_), do: false
 end

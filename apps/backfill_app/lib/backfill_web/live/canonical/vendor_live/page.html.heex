@@ -67,7 +67,7 @@
             <.vendor_cells vendor={vendor} visible_columns={@visible_columns} />
           </:row>
           <:group_header :let={%{group_key: group_key}}>
-            <span><%= format_source(group_key) || "Unknown" %></span>
+            <span><%= format_source(group_key) %></span>
           </:group_header>
         </DataTable.data_table>
 

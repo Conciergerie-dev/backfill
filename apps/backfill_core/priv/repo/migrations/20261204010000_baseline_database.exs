@@ -21,38 +21,16 @@ defmodule Backfill.Repo.Migrations.BaselineDatabase do
       IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'backfill_app') THEN
         CREATE ROLE backfill_app NOLOGIN;
       END IF;
-      GRANT backfill_app TO CURRENT_USER;
+      IF NOT pg_has_role(CURRENT_USER, 'backfill_app', 'MEMBER') THEN
+        GRANT backfill_app TO CURRENT_USER;
+      END IF;
     END
     $$;
     """)
 
     password = Backfill.Release.DatabaseRolePassword.fetch!()
 
-    execute(fn ->
-      repo().query!(
-        "SELECT set_config('backfill.app_database_role_password', $1, true)",
-        [password],
-        log: false
-      )
-
-      repo().query!(
-        """
-        DO $$
-        DECLARE
-          password text := current_setting('backfill.app_database_role_password', true);
-        BEGIN
-          IF password IS NULL OR password = '' THEN
-            RAISE EXCEPTION 'backfill application database role password is missing';
-          END IF;
-
-          EXECUTE format('ALTER ROLE backfill_app WITH LOGIN PASSWORD %L', password);
-        END
-        $$;
-        """,
-        [],
-        log: false
-      )
-    end)
+    execute(fn -> maybe_set_app_role_password(password) end)
 
     execute("""
     DO $$
@@ -79,4 +57,53 @@ defmodule Backfill.Repo.Migrations.BaselineDatabase do
     GRANT USAGE, SELECT ON SEQUENCES TO backfill_app
     """)
   end
+
+  # Jarvis's Mark sandbox provisions backfill_app ahead of time and gives its
+  # database role no right to alter other roles; test databases never log in as it there.
+  defp maybe_set_app_role_password(password) do
+    if Application.fetch_env!(:backfill_core, :environment) == :test and
+         not can_alter_roles?() do
+      :ok
+    else
+      set_app_role_password(password)
+    end
+  end
+
+  defp can_alter_roles? do
+    %{rows: [[allowed]]} =
+      repo().query!(
+        "SELECT rolsuper OR rolcreaterole FROM pg_roles WHERE rolname = CURRENT_USER",
+        [],
+        log: false
+      )
+
+    allowed
+  end
+
+  defp set_app_role_password(password) do
+    repo().query!(
+      "SELECT set_config('backfill.app_database_role_password', $1, true)",
+      [password],
+      log: false
+    )
+
+    repo().query!(
+      """
+      DO $$
+      DECLARE
+        password text := current_setting('backfill.app_database_role_password', true);
+      BEGIN
+        IF password IS NULL OR password = '' THEN
+          RAISE EXCEPTION 'backfill application database role password is missing';
+        END IF;
+
+        EXECUTE format('ALTER ROLE backfill_app WITH LOGIN PASSWORD %L', password);
+      END
+      $$;
+      """,
+      [],
+      log: false
+    )
+  end
+
 end

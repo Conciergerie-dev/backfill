@@ -12,7 +12,6 @@ defmodule BackfillWeb.AuditLogLive do
   alias Backfill.Accounts
   alias Backfill.Accounts.User
   alias Backfill.Audit.RecordLinks
-  require Ash.Query
 
   alias BackfillWeb.Components.ListPage.ColumnPicker
   alias BackfillWeb.Components.ListPage.DataTable

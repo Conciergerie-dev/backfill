@@ -1379,8 +1379,6 @@ defmodule Backfill.Policies.Engine do
   defp serialize_value(value) when is_binary(value), do: value
   defp serialize_value(value) when is_atom(value), do: to_string(value)
   defp serialize_value(value) when is_number(value), do: value
-  defp serialize_value(value) when is_boolean(value), do: value
-  defp serialize_value(nil), do: nil
   # Catch-all for anything else (PIDs, refs, functions, etc.)
   defp serialize_value(value), do: inspect(value)
 

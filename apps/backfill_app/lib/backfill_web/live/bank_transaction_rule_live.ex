@@ -806,8 +806,6 @@ defmodule BackfillWeb.BankTransactionRuleLive do
 
   defp format_error(reason), do: inspect(reason)
 
-  defp format_relative_time(nil), do: ""
-
   defp format_relative_time(%DateTime{} = dt) do
     diff = DateTime.diff(DateTime.utc_now(), dt, :second)
 

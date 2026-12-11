@@ -69,7 +69,6 @@ defmodule Backfill.Inbound.Finance.VendorBillReactor do
     case VendorBillPayload.validate(payload) do
       {:ok, validated} -> {:ok, validated}
       {:error, {:invalid_payload, _} = reason} -> {:error, reason}
-      {:error, reason} -> {:error, {:invalid_payload, reason}}
     end
   end
 

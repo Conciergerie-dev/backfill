@@ -357,15 +357,11 @@ defmodule Backfill.Provenance.BillPaymentApplication do
       else: {:error, :bill_payment_allocation_exceeds_payment}
   end
 
-  defp bill_payment_edges(_tenant_id, nil), do: []
-
   defp bill_payment_edges(tenant_id, bill_payment) do
     tenant_id
     |> bill_payment_edges_query(bill_payment)
     |> Repo.all()
   end
-
-  defp lock_bill_payment_edges(_tenant_id, nil), do: []
 
   defp lock_bill_payment_edges(tenant_id, bill_payment) do
     tenant_id

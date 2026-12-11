@@ -410,10 +410,8 @@ defmodule BackfillWeb.Components.PartyCreatorPane do
 
   defp party_label(:customer), do: "Customer"
   defp party_label(:vendor), do: "Vendor"
-  defp party_label(:party), do: "Party"
   defp party_name(:customer), do: "customer"
   defp party_name(:vendor), do: "vendor"
-  defp party_name(:party), do: "party"
 
   defp effective_party_type(:party, %{"party_type" => "customer"}), do: :customer
   defp effective_party_type(:party, _form), do: :vendor

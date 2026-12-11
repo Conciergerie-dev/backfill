@@ -173,8 +173,6 @@ defmodule BackfillWeb.Components.AdminComponents do
   defp format_status(status) when is_atom(status),
     do: status |> to_string() |> String.replace("_", " ")
 
-  defp format_status(true), do: "yes"
-  defp format_status(false), do: "no"
   defp format_status(status), do: to_string(status)
 
   @doc """

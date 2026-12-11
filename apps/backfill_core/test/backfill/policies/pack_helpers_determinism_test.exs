@@ -18,7 +18,10 @@ defmodule Backfill.Policies.PackHelpersDeterminismTest do
 
   test "entry_date rejects a dateless canonical version" do
     assert_raise ValidationError, "Missing required accounting date", fn ->
-      PackHelpers.entry_date(%{id: Ash.UUID.generate(), document_date: nil, recorded_at: nil})
+      # Built with Map.new: the type checker rejects a literal map it knows can only raise.
+      PackHelpers.entry_date(
+        Map.new(id: Ash.UUID.generate(), document_date: nil, recorded_at: nil)
+      )
     end
   end
 end

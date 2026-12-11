@@ -55,7 +55,7 @@ defmodule Backfill.Ledger.Reports.AgingHistory do
         {snapshot, complete?} =
           snapshot(Map.get(histories, id, []), Map.get(current, id), kind, as_of_date)
 
-        relevant? = not is_nil(snapshot) and on_or_before?(snapshot.document_date, as_of_date)
+        relevant? = on_or_before?(snapshot.document_date, as_of_date)
         count = if relevant? and not complete?, do: count + 1, else: count
         documents = if relevant? and open?(snapshot), do: [snapshot | documents], else: documents
         {documents, count}

@@ -27,15 +27,19 @@ defmodule Backfill.Policies.VatPurchaseLines do
         Enum.flat_map(taxes, fn {amount, line} ->
           {deductible, rest} = Deduction.split(amount, rate, currency)
 
-          [
+          parts = [
             {deductible, recoverable_account(account_map, deductible), "VAT recoverable"},
             {rest, expense_account_id, "Non-deductible VAT"}
           ]
-          |> Enum.reject(fn {part, _account, _memo} -> zero_decimal?(part) end)
-          |> Enum.map(fn {part, account_id, memo} ->
-            journal_line(canonical_version, line, side, part, account_id, memo)
-          end)
+
+          part_lines(parts, canonical_version, line, side)
         end)
+    end
+  end
+
+  defp part_lines(parts, canonical_version, line, side) do
+    for {part, account_id, memo} <- parts, not zero_decimal?(part) do
+      journal_line(canonical_version, line, side, part, account_id, memo)
     end
   end
 

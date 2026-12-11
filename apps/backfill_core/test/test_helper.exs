@@ -1,6 +1,13 @@
 # Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
 
-excluded_tags = [:perf]
+# Fork: tests that create database roles need a role allowed to; Jarvis's Mark sandbox
+# connects as one that is not (CREATEROLE would let it leave the sandbox).
+%{rows: [[can_create_roles?]]} =
+  Backfill.Repo.query!(
+    "SELECT rolsuper OR rolcreaterole FROM pg_roles WHERE rolname = current_user"
+  )
+
+excluded_tags = if can_create_roles?, do: [:perf], else: [:perf, :creates_roles]
 
 # Fork: half of the cores by default, so a test run leaves room for the rest of the machine.
 # BACKFILL_TEST_SCHEDULERS=<n> sets the count; 0 gives every core back.

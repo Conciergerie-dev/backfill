@@ -13,6 +13,7 @@ defmodule Backfill.Release.StartupTest do
   end
 
   @tag maintenance_sandbox: :owner
+  @tag :creates_roles
   test "pending table migrations do not require schema creation when migration history exists" do
     directory =
       Path.join(System.tmp_dir!(), "backfill-startup-#{System.unique_integer([:positive])}")

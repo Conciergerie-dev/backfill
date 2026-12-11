@@ -62,8 +62,11 @@ defmodule Backfill.Migrations.RetireExtensionSelectionLocksTest do
 
       delete_version = "DELETE FROM extension_versions WHERE id = $1"
 
-      assert {:error, %Postgrex.Error{postgres: %{code: :foreign_key_violation}}} =
+      # PostgreSQL 18 reports an ON DELETE RESTRICT key as restrict_violation.
+      assert {:error, %Postgrex.Error{postgres: %{code: code}}} =
                Repo.query(delete_version, [version_id], mode: :savepoint)
+
+      assert code in [:foreign_key_violation, :restrict_violation]
 
       Repo.query!("UPDATE extensions SET active_version_id = NULL WHERE id = $1", [
         context.extension_id

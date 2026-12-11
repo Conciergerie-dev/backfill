@@ -78,6 +78,7 @@ defmodule Backfill.Release.InstallationTest do
   end
 
   @tag maintenance_sandbox: :owner
+  @tag :creates_roles
   test "rejects superuser credentials and accepts a role without ownership or privilege" do
     assert_raise RuntimeError, ~r/unprivileged/, fn ->
       Installation.verify_role!(MaintenanceRepo)
@@ -110,6 +111,8 @@ defmodule Backfill.Release.InstallationTest do
   end
 
   describe "legacy schema owner" do
+    @describetag :creates_roles
+
     @describetag maintenance_sandbox: :owner
 
     setup do

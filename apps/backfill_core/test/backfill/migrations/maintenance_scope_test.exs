@@ -6,6 +6,7 @@ defmodule Backfill.Migrations.MaintenanceScopeTest do
   alias Backfill.Test.MaintenanceRepo, as: Repo
 
   @moduletag maintenance_sandbox: :owner
+  @moduletag :creates_roles
 
   alias Backfill.Repo.MigrationScope
 

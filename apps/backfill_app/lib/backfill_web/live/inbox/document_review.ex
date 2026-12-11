@@ -479,6 +479,7 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
   defp to_text(value), do: to_string(value)
 
   attr(:form, :map, required: true)
+  attr(:allocation, :boolean, default: true)
 
   defp vat_fields(assigns) do
     assigns =
@@ -538,7 +539,7 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
             <option value="exempt" selected={@form["vat_mention"] == "exempt"}>Exempt</option>
           </select>
         </div>
-        <div>
+        <div :if={@allocation}>
           <label for="doc-review-vat-allocation" class="block text-sm font-medium text-base-content mb-1">VAT allocation</label>
           <select id="doc-review-vat-allocation" name="vat_allocation" class="select select-bordered select-sm w-full">
             <option value="shared" selected={@form["vat_allocation"] == "shared"}>Shared activity</option>
@@ -801,8 +802,8 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
           />
         </div>
         <.vat_fields
-          :if={@receipt_as == :vendor_bill}
           form={vat_form(@metadata, @document_form, "receipt_total")}
+          allocation={@receipt_as == :vendor_bill}
         />
 
         <.source_attachment

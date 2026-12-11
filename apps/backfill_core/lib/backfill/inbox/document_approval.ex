@@ -841,7 +841,9 @@ defmodule Backfill.Inbox.DocumentApproval do
            authorize_accounts(
              tenant_id,
              [expense_account_id, payment_account_id] ++
-               Enum.map(lines, &Map.get(&1, "expense_account_id"))
+               (lines
+                |> Enum.reject(&tax_line?/1)
+                |> Enum.map(&Map.get(&1, "expense_account_id")))
            ),
          {:ok, vendor, vendor_read} <-
            authorize_party(tenant_id, Vendor, vendor_id, vendor_name) do
@@ -1404,7 +1406,8 @@ defmodule Backfill.Inbox.DocumentApproval do
         %{
           "ordinal" => ordinal,
           "line_key" => Map.fetch!(line, "line_key"),
-          "account_id" => Map.fetch!(line, account_field)
+          # Fork: a tax line has no account.
+          "account_id" => if(tax_line?(line), do: nil, else: Map.fetch!(line, account_field))
         }
       end)
 

@@ -214,8 +214,9 @@ defmodule Backfill.Inbox.DocumentApproval.Evidence do
          "line_key" => line_key,
          "account_id" => account_id
        }) do
+    # Fork: a tax line reads no account; a charge line without one is refused at authorization.
     is_integer(ordinal) and ordinal >= 0 and is_binary(line_key) and line_key != "" and
-      valid_uuid?(account_id)
+      (is_nil(account_id) or valid_uuid?(account_id))
   end
 
   defp valid_line_read?(_read), do: false
@@ -260,6 +261,7 @@ defmodule Backfill.Inbox.DocumentApproval.Evidence do
 
     expected_account_ids =
       (header_account_ids ++ Enum.map(expected_lines, & &1["account_id"]))
+      |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
       |> Enum.sort()
 

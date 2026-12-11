@@ -168,6 +168,23 @@ defmodule BackfillWeb.InboxLive.DocumentReviewTest do
       assert value(doc, "doc-review-expires-at") == "2026-12-20"
     end
 
+    test "an expense receipt shows HT and VAT without the allocation choice" do
+      doc =
+        render_purchase(
+          metadata("receipt", %{
+            "merchant_name" => "SNCF",
+            "receipt_total" => 120.0,
+            "subtotal" => 100.0,
+            "tax_amount" => 20.0,
+            "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+          })
+        )
+
+      assert value(doc, "doc-review-tax-amount") == "20.0"
+      refute doc |> LazyHTML.query("#doc-review-vat-rate-0") |> Enum.empty?()
+      assert doc |> LazyHTML.query("#doc-review-vat-allocation") |> Enum.empty?()
+    end
+
     test "a receipt is an expense by default and can be recorded as a supplier bill" do
       receipt = metadata("receipt", %{"merchant_name" => "OVH", "receipt_total" => "24.00"})
 

@@ -39,6 +39,7 @@ defmodule Backfill.Policies.ExpensePack do
   alias Backfill.Policies.DimensionExtractor
   alias Backfill.Policies.Error.{ConfigError, ValidationError}
   alias Backfill.Policies.RuleMatcher
+  alias Backfill.Policies.VatPurchaseLines
   alias Decimal, as: D
 
   @impl true
@@ -202,7 +203,10 @@ defmodule Backfill.Policies.ExpensePack do
 
   defp build_journal_lines(canonical_version, resolved, config) do
     account_map = resolved.account_map
-    expense_lines = get_expense_lines(canonical_version)
+
+    {tax_lines, expense_lines} =
+      canonical_version |> get_expense_lines() |> Enum.split_with(&tax_line?/1)
+
     refund? = refund_type?(canonical_version)
 
     # Batch-load item cache for product catalog lookup (tier 2)
@@ -218,6 +222,24 @@ defmodule Backfill.Policies.ExpensePack do
       |> Enum.map(fn {line, idx} ->
         build_expense_line(line, idx, canonical_version, resolved, refund?, item_cache)
       end)
+
+    # Fork: VAT only from tax lines; a header tax_amount alone is already inside TTC expense lines.
+    vat_je_lines =
+      if tax_lines == [] do
+        []
+      else
+        canonical_version
+        |> VatPurchaseLines.build(
+          config,
+          account_map,
+          if(refund?, do: :credit, else: :debit),
+          first_account(expense_je_lines, resolved)
+        )
+        |> Enum.with_index(length(expense_je_lines) + 1)
+        |> Enum.map(fn {line, idx} -> Map.put(line, :line_number, idx) end)
+      end
+
+    expense_je_lines = expense_je_lines ++ vat_je_lines
 
     # Payment account line - use payment_account_id if provided, otherwise fall back to cash slot
     payment_account_id = resolve_payment_account(canonical_version, account_map)
@@ -252,6 +274,13 @@ defmodule Backfill.Policies.ExpensePack do
 
     {:ok, expense_je_lines ++ [payment_line]}
   end
+
+  defp tax_line?(line), do: to_string(get_line_field(line, :line_type)) == "tax"
+
+  defp first_account([%{account_id: account_id} | _], _resolved) when is_binary(account_id),
+    do: account_id
+
+  defp first_account(_lines, resolved), do: resolved.expense_account_id
 
   defp refund_type?(%{payload: %{"transaction_type" => type}})
        when type in ["refund", "credit_card_credit"],

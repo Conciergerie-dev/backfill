@@ -162,6 +162,87 @@ defmodule Backfill.Policies.ExpensePackTest do
     end
   end
 
+  describe "execute/2 - VAT" do
+    defp vat_config(settings) do
+      %{
+        account_map: %{
+          "expense" => %{id: "expense-account", code: nil},
+          "cash" => %{id: "cash-account", code: nil},
+          "tax_recoverable" => %{id: "vat-account", code: nil}
+        },
+        tenant_settings: %{vat_settings: settings}
+      }
+    end
+
+    defp vat_expense(payload_overrides \\ %{}) do
+      version_fixture(%{
+        currency: "EUR",
+        total_amount: Decimal.new("120.00"),
+        payload:
+          Map.merge(
+            %{
+              "description" => "Train",
+              "tax_amount" => "20.00",
+              "lines" => [
+                %{"line_key" => "l1", "line_type" => "product", "amount" => "100.00"},
+                %{
+                  "line_key" => "l2",
+                  "line_type" => "tax",
+                  "amount" => "20.00",
+                  "tax_rate" => "20",
+                  "taxable_amount" => "100.00",
+                  "tax_amount" => "20.00"
+                }
+              ]
+            },
+            payload_overrides
+          )
+      })
+    end
+
+    defp amount_on(lines, account, side) do
+      lines
+      |> Enum.filter(&(&1.account_id == account))
+      |> Enum.map(&(Map.get(&1, side) || Decimal.new(0)))
+      |> Enum.reduce(Decimal.new(0), &Decimal.add/2)
+    end
+
+    test "full deduction debits VAT to tax_recoverable and credits payment at the total" do
+      {:ok, result} = ExpensePack.execute(vat_expense(), vat_config(%{"deduction" => "full"}))
+
+      assert Decimal.equal?(amount_on(result.lines, "expense-account", :debit_amount), "100.00")
+      assert Decimal.equal?(amount_on(result.lines, "vat-account", :debit_amount), "20.00")
+      assert Decimal.equal?(amount_on(result.lines, "cash-account", :credit_amount), "120.00")
+    end
+
+    test "partial splits VAT" do
+      settings = %{"deduction" => "partial", "coefficient" => "60"}
+      {:ok, result} = ExpensePack.execute(vat_expense(), vat_config(settings))
+
+      assert Decimal.equal?(amount_on(result.lines, "vat-account", :debit_amount), "12.00")
+      assert Decimal.equal?(amount_on(result.lines, "expense-account", :debit_amount), "108.00")
+      assert Decimal.equal?(amount_on(result.lines, "cash-account", :credit_amount), "120.00")
+    end
+
+    test "a refund credits tax_recoverable" do
+      version = vat_expense(%{"transaction_type" => "refund"})
+      {:ok, result} = ExpensePack.execute(version, vat_config(%{"deduction" => "full"}))
+
+      assert Decimal.equal?(amount_on(result.lines, "vat-account", :credit_amount), "20.00")
+      assert Decimal.equal?(amount_on(result.lines, "expense-account", :credit_amount), "100.00")
+      assert Decimal.equal?(amount_on(result.lines, "cash-account", :debit_amount), "120.00")
+    end
+
+    test "an expense without VAT posts as before" do
+      version = version_fixture(%{currency: "EUR", total_amount: Decimal.new("50.00")})
+      {:ok, result} = ExpensePack.execute(version, vat_config(nil))
+
+      assert Decimal.equal?(amount_on(result.lines, "expense-account", :debit_amount), "50.00")
+      assert Decimal.equal?(amount_on(result.lines, "cash-account", :credit_amount), "50.00")
+      assert amount_on(result.lines, "vat-account", :debit_amount) |> Decimal.equal?(0)
+    end
+  end
+
   describe "execute/2 - validation" do
     setup do
       tenant = tenant_fixture()

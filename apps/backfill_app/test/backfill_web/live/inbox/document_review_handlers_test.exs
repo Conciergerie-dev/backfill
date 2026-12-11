@@ -592,6 +592,90 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlersTest do
     end
   end
 
+  describe "expense vat" do
+    test "create_expense keeps HT, VAT lines and mention" do
+      tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
+
+      Backfill.Repo.query!("UPDATE tenants SET vat_settings = $1 WHERE id = $2", [
+        %{"deduction" => "full"},
+        Ecto.UUID.dump!(tenant.id)
+      ])
+
+      {user, _tenant, tenant_user} = AccountsFixtures.user_with_tenant_fixture(%{tenant: tenant})
+      actor = Actor.new(user, tenant, tenant_user)
+      expense_account = account_by_slot!(tenant, "expense")
+
+      {task, _upload} =
+        document_task!(tenant, %{
+          "document_type" => "receipt",
+          "merchant_name" => "SNCF",
+          "receipt_date" => "2026-12-01",
+          "receipt_total" => "120.00",
+          "payment_method" => "cash",
+          "currency" => "EUR"
+        })
+
+      socket =
+        socket(%{
+          tenant: tenant,
+          current_user: user,
+          actor: actor,
+          detail: task,
+          inbox_request_id: "handler-expense-#{Ecto.UUID.generate()}",
+          inbox_session_digest: String.duplicate("b", 64)
+        })
+
+      assert {:noreply, _updated} =
+               DocumentReviewHandlers.handle_approve(
+                 %{
+                   "action" => "create_expense",
+                   "task_id" => task.id,
+                   "merchant_name" => "SNCF",
+                   "receipt_date" => "2026-12-01",
+                   "receipt_total" => "120.00",
+                   "payment_method" => "cash",
+                   "subtotal" => "100.00",
+                   "tax_amount" => "20.00",
+                   "vat_rates" => %{
+                     "0" => %{
+                       "rate" => "20",
+                       "taxable_amount" => "100.00",
+                       "tax_amount" => "20.00"
+                     }
+                   },
+                   "vat_mention" => "none"
+                 },
+                 socket
+               )
+
+      assert_receive :reload_and_advance
+
+      expense =
+        TenantRecords.one!(
+          tenant.id,
+          from(row in Expense, where: row.source_id == ^"document-review:#{task.id}:expense")
+        )
+
+      mutation =
+        TenantRecords.one!(
+          tenant.id,
+          from(row in CanonicalMutation, where: row.document_id == ^expense.id)
+        )
+
+      input = mutation.command["input_payload"]
+      assert Decimal.equal?(input["tax_amount"], "20.00")
+      assert input["metadata"]["vat_mention"] == "none"
+      assert input["metadata"]["vat_to_check"] == false
+
+      {taxes, charges} = Enum.split_with(input["lines"], &(&1["line_type"] == "tax"))
+      assert [%{"amount" => tax}] = taxes
+      assert Decimal.equal?(tax, "20.00")
+      assert Enum.all?(taxes, &is_nil(&1["expense_account_id"]))
+      assert Enum.all?(charges, &(&1["expense_account_id"] == expense_account.id))
+      assert account_by_slot!(tenant, "tax_recoverable").code == "44566"
+    end
+  end
+
   describe "supplier bill and quote approval" do
     test "create_vendor_bill creates an approved bill for the vendor with the source file" do
       tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})

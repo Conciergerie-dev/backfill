@@ -521,6 +521,8 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
   def handle_approve(%{"action" => "create_expense"} = params, socket) do
     case prepare_expense_approval(params, socket) do
       {:ok, task, payload, actor} ->
+        Accounts.ensure_for_purchase(socket.assigns.tenant, actor, payload["lines"] || [])
+
         case approve_document(task, params, :expense, payload, actor, socket) do
           {:ok, _result} ->
             {:noreply,
@@ -828,19 +830,31 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
       "payment_method" => payment_method,
       "expense_account_id" => expense_account.id,
       "payment_account_id" => payment_account.id,
-      "lines" => [
-        %{
-          "line_key" => "document-review-line-1",
-          "description" => merchant || "Receipt total",
-          "amount" => amount,
-          "expense_account_id" => expense_account.id
-        }
-      ],
       "metadata" => %{
         "upload_id" => metadata["upload_id"],
         "filename" => metadata["filename"]
       }
     }
+    |> merge_expense_vat(params, metadata, merchant, expense_account)
+  end
+
+  # Fork: HT charge lines and one tax line per rate (an expense has no subtotal field);
+  # an expense's VAT allocation is always shared.
+  defp merge_expense_vat(payload, params, metadata, merchant, expense_account) do
+    vat = vat_payload(params, metadata, "receipt_total", merchant || "Receipt total")
+
+    lines =
+      Enum.map(vat["lines"], fn line ->
+        {account_id, line} = Map.pop(line, "account_id")
+
+        if line["line_type"] == "tax",
+          do: line,
+          else: Map.put(line, "expense_account_id", account_id || expense_account.id)
+      end)
+
+    payload
+    |> Map.merge(%{"tax_amount" => vat["tax_amount"], "lines" => lines})
+    |> Map.update!("metadata", &Map.merge(&1, Map.drop(vat["metadata"], ["vat_allocation"])))
   end
 
   defp review_value(params, metadata, key, default \\ nil) do

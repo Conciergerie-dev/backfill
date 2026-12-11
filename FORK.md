@@ -32,6 +32,8 @@ Fork AGPL de [backfill-io/backfill](https://github.com/backfill-io/backfill) qui
 
 ## Pièges locaux (macOS)
 
+- Les tests n'utilisent que la moitié des cœurs (`test_helper.exs` des deux applications) ; `BACKFILL_TEST_SCHEDULERS=<n>` règle le nombre, `0` les rend tous.
+
 - `mix backfill.check --base upstream/main` : l'étape Credo clone le dépôt et ne voit pas `upstream/main`, et les messages de git en français cassent sa sortie. Lancer `LC_ALL=C mix credo diff --from-git-ref "$(git merge-base upstream/main HEAD)" --strict`, puis les autres étapes de `backfill.check` une à une.
 - Le stockage local refuse les racines sous `/var/folders` (lien symbolique) : `StorageLocalTest` et `CsvExportCleanupWorkerTest` échouent sauf avec `TMPDIR` sous `/private/tmp`. `Privacy.DeletionTest` échoue aussi sur la base amont, sur cette machine.
 - Client OpenAPI : `node scripts/generate-openapi-client.mjs` lit la sortie de `mix run`, qu'une ligne de journal au démarrage casse ; écrire la spec dans un fichier (`mix run -e 'File.write!(..., Jason.encode!(Backfill.OpenAPI.Builder.build_spec()))'`) puis `--input <fichier>`.

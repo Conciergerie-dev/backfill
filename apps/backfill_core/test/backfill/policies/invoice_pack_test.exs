@@ -587,4 +587,78 @@ defmodule Backfill.Policies.InvoicePackTest do
       end
     end
   end
+
+  describe "fork: VAT at several rates" do
+    test "posts revenue at HT and one tax credit per rate on the tax slot" do
+      config = valid_config()
+
+      version =
+        version_fixture(%{
+          currency: "EUR",
+          total_amount: Decimal.new("32.50"),
+          lines: [
+            %{
+              "description" => "Plat",
+              "amount" => Decimal.new("18.18"),
+              "line_type" => "line_item",
+              "line_ref" => "l1"
+            },
+            %{
+              "description" => "Vin",
+              "amount" => Decimal.new("10.00"),
+              "line_type" => "line_item",
+              "line_ref" => "l2"
+            },
+            %{
+              "description" => "TVA 10 %",
+              "amount" => Decimal.new("1.82"),
+              "line_type" => "tax",
+              "tax_rate" => Decimal.new("10"),
+              "taxable_amount" => Decimal.new("18.18"),
+              "line_ref" => "t10"
+            },
+            %{
+              "description" => "TVA 20 %",
+              "amount" => Decimal.new("2.50"),
+              "line_type" => "tax",
+              "tax_rate" => Decimal.new("20"),
+              "taxable_amount" => Decimal.new("10.00"),
+              "line_ref" => "t20"
+            }
+          ]
+        })
+
+      assert {:ok, result} = InvoicePack.execute(version, config)
+
+      debit = Enum.find(result.lines, &(&1.account_id == config.ar_id))
+      assert Decimal.equal?(debit.debit_amount, "32.50")
+
+      revenue =
+        result.lines
+        |> Enum.filter(&(&1.account_id == config.revenue_id))
+        |> Enum.map(& &1.credit_amount)
+        |> Enum.sort(Decimal)
+
+      assert revenue == [Decimal.new("10.00"), Decimal.new("18.18")]
+
+      taxes = Enum.filter(result.lines, &(&1.account_id == config.tax_id))
+
+      assert taxes |> Enum.map(& &1.credit_amount) |> Enum.sort(Decimal) ==
+               [Decimal.new("1.82"), Decimal.new("2.50")]
+
+      assert Enum.all?(taxes, &(&1.metadata not in [nil, %{}]))
+
+      debits =
+        result.lines
+        |> Enum.map(&(&1.debit_amount || Decimal.new(0)))
+        |> Enum.reduce(&Decimal.add/2)
+
+      credits =
+        result.lines
+        |> Enum.map(&(&1.credit_amount || Decimal.new(0)))
+        |> Enum.reduce(&Decimal.add/2)
+
+      assert Decimal.equal?(debits, credits)
+    end
+  end
 end

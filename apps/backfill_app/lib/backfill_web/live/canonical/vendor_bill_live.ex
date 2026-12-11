@@ -397,30 +397,29 @@ defmodule BackfillWeb.Canonical.VendorBillLive do
          |> load_bills()
          |> put_flash(:success, message)}
 
-      {:error, %Ash.Error.Invalid{} = error} when action == :post ->
-        {:noreply, put_flash(socket, :error, Exception.message(error))}
-
-      {:error, reason} when action in [:submit, :post] ->
-        {:noreply,
-         put_flash(socket, :error, readiness_message(reason) || "Failed to #{action} bill")}
-
       {:error, reason} ->
-        message =
-          cond do
-            readiness = readiness_message(reason) ->
-              readiness
+        {:noreply, put_flash(socket, :error, failure_message(action, reason))}
+    end
+  end
 
-            String.contains?(inspect(reason), "vendor_bill_has_settlements") ->
-              "Remove payments and credits before voiding this bill."
+  defp failure_message(:post, %Ash.Error.Invalid{} = error), do: Exception.message(error)
 
-            String.contains?(inspect(reason), "vendor_bill_busy") ->
-              "This bill is being updated. Please try again."
+  defp failure_message(action, reason) do
+    cond do
+      readiness = readiness_message(reason) ->
+        readiness
 
-            true ->
-              "Failed to #{action} bill"
-          end
+      action in [:submit, :post] ->
+        "Failed to #{action} bill"
 
-        {:noreply, put_flash(socket, :error, message)}
+      String.contains?(inspect(reason), "vendor_bill_has_settlements") ->
+        "Remove payments and credits before voiding this bill."
+
+      String.contains?(inspect(reason), "vendor_bill_busy") ->
+        "This bill is being updated. Please try again."
+
+      true ->
+        "Failed to #{action} bill"
     end
   end
 

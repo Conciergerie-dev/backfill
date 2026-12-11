@@ -278,6 +278,38 @@ defmodule Backfill.Validations.PostingReadinessTest do
     end
   end
 
+  describe "vendor bill approval with VAT" do
+    test "rejects while the company has not chosen its VAT deduction" do
+      tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
+
+      assert {:error, error} = approve_bill_with_tax(tenant, "4.32")
+      assert Exception.message(error) =~ "Choose whether this company deducts VAT"
+    end
+
+    test "requires the tax_recoverable account when the company deducts VAT" do
+      tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
+      set_vat(tenant.id, %{"deduction" => "full"})
+
+      assert {:error, error} = approve_bill_with_tax(tenant, "4.32")
+      assert Exception.message(error) =~ "missing account for 'tax_recoverable'"
+    end
+
+    test "approves when the company does not deduct VAT" do
+      tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
+      set_vat(tenant.id, %{"deduction" => "none"})
+
+      assert {:ok, approved} = approve_bill_with_tax(tenant, "4.32")
+      assert approved.approval_status == :approved
+    end
+
+    test "approves a bill without VAT while the setting is unset" do
+      tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
+
+      assert {:ok, approved} = approve_bill_with_tax(tenant, "0")
+      assert approved.approval_status == :approved
+    end
+  end
+
   describe "sales receipt approval" do
     test "approves when all slots are configured" do
       tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
@@ -498,6 +530,37 @@ defmodule Backfill.Validations.PostingReadinessTest do
   end
 
   # Helpers
+
+  defp approve_bill_with_tax(tenant, tax) do
+    Backfill.Repo.put_tenant(tenant.id)
+
+    {:ok, bill} =
+      create_canonical_vendor_bill(
+        %{
+          tenant_id: tenant.id,
+          source_system: "test",
+          source_id: "bill-#{System.unique_integer([:positive])}",
+          vendor_id: "vendor-1",
+          currency: "EUR",
+          total_amount: Decimal.new("25.92"),
+          tax_amount: Decimal.new(tax)
+        },
+        tenant: tenant.id
+      )
+
+    {:ok, submitted} = Procurement.submit_vendor_bill(bill, tenant: tenant.id)
+
+    Procurement.approve_vendor_bill(submitted, %{approved_by: "test@example.com"},
+      tenant: tenant.id
+    )
+  end
+
+  defp set_vat(tenant_id, settings) do
+    Backfill.Repo.query!("UPDATE tenants SET vat_settings = $1 WHERE id = $2", [
+      settings,
+      Ecto.UUID.dump!(tenant_id)
+    ])
+  end
 
   defp remove_slot_account(tenant_id, slot) do
     alias Backfill.Resources.Finance.Account

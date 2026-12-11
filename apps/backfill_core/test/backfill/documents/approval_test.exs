@@ -108,6 +108,31 @@ defmodule Backfill.Documents.ApprovalTest do
     )
   end
 
+  defp set_vat(tenant_id, settings) do
+    Backfill.Repo.query!("UPDATE tenants SET vat_settings = $1 WHERE id = $2", [
+      settings,
+      Ecto.UUID.dump!(tenant_id)
+    ])
+  end
+
+  defp create_account!(tenant, code, name) do
+    {:ok, _account} =
+      Backfill.Domains.Ledger.create_canonical_account(
+        %{
+          tenant_id: tenant.id,
+          source_system: "manual",
+          source_id: "test:#{code}",
+          code: code,
+          name: name,
+          type: "asset",
+          sub_type: "other_current_asset",
+          active: true
+        },
+        tenant: tenant.id,
+        authorize?: false
+      )
+  end
+
   defp account_by_slot!(tenant, slot) do
     Account
     |> Ash.Query.for_read(:by_slot, %{slot: slot})
@@ -484,6 +509,35 @@ defmodule Backfill.Documents.ApprovalTest do
 
       assert {:ok, %{record_id: ^bill_id, merged: true}} = approve(context, receipt_upload)
       assert TenantRecords.count(context.tenant.id, VendorBill) == 1
+    end
+
+    test "a first purchase with VAT creates and assigns 44566", context do
+      set_vat(context.tenant.id, %{"deduction" => "full"})
+      {_task, upload} = document_task!(context.tenant, two_rates())
+
+      assert {:ok, %{record_id: _id}} = approve(context, upload)
+
+      account = account_by_slot!(context.tenant, "tax_recoverable")
+      assert account.code == "44566"
+      assert account.name == "TVA déductible sur autres biens et services"
+    end
+
+    test "no account is created while the deduction is not set", context do
+      {_task, upload} = document_task!(context.tenant, two_rates())
+
+      assert {:ok, %{record_id: id}} = approve(context, upload)
+
+      assert bill!(context, id).approval_status == :draft
+      assert account_by_slot!(context.tenant, "tax_recoverable") == nil
+    end
+
+    test "a 44566 conflict does not block the approval", context do
+      set_vat(context.tenant.id, %{"deduction" => "full"})
+      create_account!(context.tenant, "44566", "Autre nom")
+      {_task, upload} = document_task!(context.tenant, two_rates())
+
+      assert {:ok, %{record_id: _id}} = approve(context, upload)
+      assert account_by_slot!(context.tenant, "tax_recoverable") == nil
     end
   end
 end

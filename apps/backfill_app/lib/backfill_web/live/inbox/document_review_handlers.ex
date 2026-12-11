@@ -11,7 +11,7 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
   import Phoenix.LiveView, only: [put_flash: 3]
   import Phoenix.Component, only: [assign: 3]
 
-  alias Backfill.Vat.{Amounts, Lines}
+  alias Backfill.Vat.{Accounts, Amounts, Lines}
   alias Backfill.DocumentExtractionEvidence
   alias Backfill.Domains.Banking
   alias Backfill.Domains.Inbox
@@ -751,6 +751,15 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
   # ============================================================================
 
   defp approve_and_report(socket, params, kind, payload, label) do
+    # Fork: before the approval transaction, where Ash notifications (audit) would be lost.
+    if kind == :vendor_bill do
+      Accounts.ensure_for_purchase(
+        socket.assigns.tenant,
+        socket.assigns.actor,
+        payload["lines"] || []
+      )
+    end
+
     case approve_document(
            socket.assigns.detail,
            params,

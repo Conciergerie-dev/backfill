@@ -7,9 +7,13 @@ defmodule Backfill.Vat.Accounts do
   """
 
   require Ash.Query
+  require Logger
 
   alias Backfill.Domains.Ledger
+  alias Backfill.Repo
   alias Backfill.Resources.Finance.Account
+  alias Backfill.Resources.Tenant
+  alias Backfill.Vat.Deduction
 
   @accounts %{
     "tax_recoverable" => %{
@@ -36,6 +40,51 @@ defmodule Backfill.Vat.Accounts do
       nil -> reuse_or_create(tenant_id, slot, spec, actor)
     end
   end
+
+  @doc """
+  Creates the deductible VAT account when a purchase carries VAT and the company deducts it.
+  Never blocks the purchase: a failure is logged and the approval check asks for the account.
+  """
+  @spec ensure_for_purchase(map(), Backfill.Actor.t(), [map()]) :: :ok
+  def ensure_for_purchase(tenant, _actor, lines) do
+    # The account follows from the admin's VAT setting, not from the approver's rights:
+    # an API key that may approve documents may not create accounts.
+    with true <- Enum.any?(lines, &vat_line?/1),
+         setting when setting == :full or is_tuple(setting) <- current_setting(tenant),
+         {:error, reason} <- ensure(tenant.id, "tax_recoverable", Backfill.Actor.system()) do
+      Logger.warning("VAT account not created: #{inspect(error_code(reason))}")
+    end
+
+    :ok
+  end
+
+  defp vat_line?(line) do
+    line_type = line["line_type"] || line[:line_type]
+    amount = line["tax_amount"] || line[:tax_amount] || line["amount"] || line[:amount]
+
+    to_string(line_type) == "tax" and not zero?(amount)
+  end
+
+  defp zero?(nil), do: true
+
+  defp zero?(amount) do
+    case Decimal.cast(amount) do
+      {:ok, decimal} -> Decimal.equal?(decimal, 0)
+      :error -> true
+    end
+  end
+
+  defp current_setting(tenant) do
+    case Repo.get(Tenant, tenant.id) do
+      %Tenant{vat_settings: settings} -> Deduction.setting(settings)
+      nil -> :unset
+    end
+  end
+
+  defp error_code({:vat_account_conflict, code}), do: {:vat_account_conflict, code}
+  defp error_code(%{__struct__: module}), do: module
+  defp error_code(other) when is_atom(other), do: other
+  defp error_code(_other), do: :error
 
   defp reuse_or_create(tenant_id, slot, spec, actor) do
     case active_account(tenant_id, code: spec.code) do

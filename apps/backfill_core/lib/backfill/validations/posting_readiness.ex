@@ -20,6 +20,9 @@ defmodule Backfill.Validations.PostingReadiness do
 
   alias Ash.Error.Changes.InvalidAttribute
   alias Backfill.Policies.Config
+  alias Backfill.Repo
+  alias Backfill.Resources.Tenant
+  alias Backfill.Vat.Deduction
 
   @required_slots %{
     "invoice" => ["ar", "revenue"],
@@ -46,11 +49,48 @@ defmodule Backfill.Validations.PostingReadiness do
     required = Map.get(@required_slots, document_type, [])
     required = filter_required_slots(required, document_type, changeset)
 
-    if required == [] do
-      :ok
+    with {:ok, required} <- vat_slots(required, document_type, changeset, tenant_id) do
+      if required == [] do
+        :ok
+      else
+        account_map = Config.account_map_for_tenant(tenant_id)
+        check_slots(required, account_map)
+      end
+    end
+  end
+
+  # Fork: a purchase carrying VAT needs the company's deduction choice, and its account unless "none".
+  defp vat_slots(required, document_type, changeset, tenant_id)
+       when document_type in ~w(vendor_bill vendor_credit) do
+    tax = Map.get(changeset.data, :tax_amount)
+
+    if is_nil(tax) or Decimal.equal?(tax, 0) do
+      {:ok, required}
     else
-      account_map = Config.account_map_for_tenant(tenant_id)
-      check_slots(required, account_map)
+      case Deduction.setting(vat_settings(tenant_id)) do
+        :unset ->
+          {:error,
+           InvalidAttribute.exception(
+             field: :approval_status,
+             message:
+               "Choose whether this company deducts VAT in Settings > Accounting before posting."
+           )}
+
+        :none ->
+          {:ok, required}
+
+        _ ->
+          {:ok, required ++ ["tax_recoverable"]}
+      end
+    end
+  end
+
+  defp vat_slots(required, _document_type, _changeset, _tenant_id), do: {:ok, required}
+
+  defp vat_settings(tenant_id) do
+    case Repo.get(Tenant, tenant_id) do
+      %Tenant{vat_settings: settings} -> settings
+      nil -> nil
     end
   end
 

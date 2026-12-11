@@ -720,6 +720,55 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlersTest do
       assert bill.metadata["vat_to_check"] == false
     end
 
+    test "create_vendor_bill with VAT under a partial deduction creates 44566" do
+      tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
+
+      Backfill.Repo.query!("UPDATE tenants SET vat_settings = $1 WHERE id = $2", [
+        %{"deduction" => "partial", "coefficient" => "60"},
+        Ecto.UUID.dump!(tenant.id)
+      ])
+
+      {user, _tenant, tenant_user} = AccountsFixtures.user_with_tenant_fixture(%{tenant: tenant})
+      actor = Actor.new(user, tenant, tenant_user)
+      expense_account = account_by_slot!(tenant, "expense")
+
+      {task, _upload} =
+        document_task!(tenant, %{
+          "document_type" => "invoice",
+          "vendor_name" => "OVH",
+          "invoice_date" => "2026-12-01",
+          "total_amount" => "24.00",
+          "currency" => "EUR"
+        })
+
+      socket = review_socket(tenant, user, actor, task)
+
+      assert {:noreply, _updated} =
+               DocumentReviewHandlers.handle_approve(
+                 %{
+                   "action" => "create_vendor_bill",
+                   "task_id" => task.id,
+                   "vendor_name" => "OVH",
+                   "invoice_date" => "2026-12-01",
+                   "total_amount" => "24.00",
+                   "subtotal" => "20.00",
+                   "tax_amount" => "4.00",
+                   "vat_rates" => %{
+                     "0" => %{"rate" => "20", "taxable_amount" => "20.00", "tax_amount" => "4.00"}
+                   },
+                   "vat_mention" => "none",
+                   "vat_allocation" => "shared",
+                   "currency" => "EUR",
+                   "expense_account_id" => expense_account.id
+                 },
+                 socket
+               )
+
+      assert_receive :reload_and_advance
+      assert [_bill] = TenantRecords.all(tenant.id, from(row in VendorBill))
+      assert account_by_slot!(tenant, "tax_recoverable").code == "44566"
+    end
+
     test "create_receipt_bill keeps HT and VAT" do
       tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
       {user, _tenant, tenant_user} = AccountsFixtures.user_with_tenant_fixture(%{tenant: tenant})

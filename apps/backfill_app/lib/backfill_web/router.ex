@@ -747,6 +747,8 @@ defmodule BackfillWeb.Router do
 
     # Report API endpoints
     get("/reports/trial_balance", ReportsController, :trial_balance)
+    # Fork: VAT cash estimate, never a VAT return
+    get("/reports/vat_estimate", VatEstimate.Controller, :show)
     get("/reports/income_statement", ReportsController, :income_statement)
     get("/reports/balance_sheet", ReportsController, :balance_sheet)
     get("/reports/cash_flow", ReportsController, :cash_flow)

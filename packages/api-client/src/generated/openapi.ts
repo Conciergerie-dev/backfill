@@ -4253,6 +4253,35 @@ export interface OperationMap {
     };
   };
 
+  getVatEstimate: {
+    method: "GET";
+    path: "/v1/reports/vat_estimate";
+    pathParams: Record<string, never>;
+    query: {
+      start_date?: string;
+      end_date?: string;
+    };
+    body: never;
+    response: {
+      basis: "document_date";
+      collected: string;
+      currency: string;
+      deductible: string;
+      documents: number;
+      drafts: number;
+      end_date: string;
+      estimate: string;
+      not_covered: {
+        deduction_unset: number;
+        other_currency: number;
+        reverse_charge: number;
+        unknown_vat: number;
+      };
+      object: "vat_estimate";
+      start_date: string;
+    };
+  };
+
   getVendor: {
     method: "GET";
     path: "/v1/vendors/{id}";
@@ -5656,6 +5685,7 @@ export const operations = {
   getSalesOrder: { method: "GET", path: "/v1/sales_orders/{id}" },
   getSalesReceipt: { method: "GET", path: "/v1/sales_receipts/{id}" },
   getTrialBalance: { method: "GET", path: "/v1/reports/trial_balance" },
+  getVatEstimate: { method: "GET", path: "/v1/reports/vat_estimate" },
   getVendor: { method: "GET", path: "/v1/vendors/{id}" },
   getVendorBill: { method: "GET", path: "/v1/vendor_bills/{id}" },
   getVendorCredit: { method: "GET", path: "/v1/vendor_credits/{id}" },

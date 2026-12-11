@@ -598,6 +598,69 @@ defmodule Backfill.OpenAPI.RouteRegistry do
             scope_mode: "any"
           )
       },
+      "/v1/reports/vat_estimate" => %{
+        "get" =>
+          secured_operation(
+            "Reports",
+            "Estimate the VAT to pay over a period",
+            "getVatEstimate",
+            parameters: [
+              query_parameter(
+                "start_date",
+                "string",
+                "First document date included (YYYY-MM-DD)"
+              ),
+              query_parameter("end_date", "string", "Last document date included (YYYY-MM-DD)")
+            ],
+            success_description:
+              "Cash estimate from document dates, not a VAT return: says what it does not cover",
+            success_schema: %{
+              "type" => "object",
+              "required" => [
+                "object",
+                "start_date",
+                "end_date",
+                "basis",
+                "currency",
+                "collected",
+                "deductible",
+                "estimate",
+                "documents",
+                "drafts",
+                "not_covered"
+              ],
+              "properties" => %{
+                "object" => %{"type" => "string", "enum" => ["vat_estimate"]},
+                "start_date" => %{"type" => "string", "format" => "date"},
+                "end_date" => %{"type" => "string", "format" => "date"},
+                "basis" => %{"type" => "string", "enum" => ["document_date"]},
+                "currency" => %{"type" => "string"},
+                "collected" => %{"type" => "string"},
+                "deductible" => %{"type" => "string"},
+                "estimate" => %{"type" => "string"},
+                "documents" => %{"type" => "integer"},
+                "drafts" => %{"type" => "integer"},
+                "not_covered" => %{
+                  "type" => "object",
+                  "required" => [
+                    "unknown_vat",
+                    "reverse_charge",
+                    "deduction_unset",
+                    "other_currency"
+                  ],
+                  "properties" => %{
+                    "unknown_vat" => %{"type" => "integer"},
+                    "reverse_charge" => %{"type" => "integer"},
+                    "deduction_unset" => %{"type" => "integer"},
+                    "other_currency" => %{"type" => "integer"}
+                  }
+                }
+              }
+            },
+            required_scopes: ["finance:read", "reports:read"],
+            scope_mode: "any"
+          )
+      },
       "/v1/documents" => %{
         "get" =>
           secured_operation(

@@ -88,7 +88,8 @@ defmodule Backfill.Validations.PostingReadiness do
   defp vat_slots(required, _document_type, _changeset, _tenant_id), do: {:ok, required}
 
   defp vat_settings(tenant_id) do
-    case Repo.get(Tenant, tenant_id) do
+    # tenants is row-level secured: read it inside the company's own context.
+    case Repo.with_tenant(tenant_id, fn -> Repo.get(Tenant, tenant_id) end) do
       %Tenant{vat_settings: settings} -> settings
       nil -> nil
     end

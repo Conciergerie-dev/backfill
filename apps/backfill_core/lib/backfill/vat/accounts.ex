@@ -80,7 +80,8 @@ defmodule Backfill.Vat.Accounts do
   end
 
   defp current_setting(tenant) do
-    case Repo.get(Tenant, tenant.id) do
+    # tenants is row-level secured: read it inside the company's own context.
+    case Repo.with_tenant(tenant.id, fn -> Repo.get(Tenant, tenant.id) end) do
       %Tenant{vat_settings: settings} -> Deduction.setting(settings)
       nil -> :unset
     end

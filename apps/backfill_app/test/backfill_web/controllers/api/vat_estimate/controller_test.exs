@@ -16,12 +16,18 @@ defmodule BackfillWeb.Api.VatEstimate.ControllerTest do
     tenant =
       TenantsFixtures.tenant_fixture(%{with_default_chart: true, functional_currency: "EUR"})
 
-    Backfill.Repo.query!("UPDATE tenants SET vat_settings = $1 WHERE id = $2", [
-      %{"deduction" => "full"},
-      Ecto.UUID.dump!(tenant.id)
-    ])
+    # tenants is row-level secured when tests run as the application role.
+    tenant =
+      Backfill.Repo.with_tenant(tenant.id, fn ->
+        Backfill.Repo.query!("UPDATE tenants SET vat_settings = $1 WHERE id = $2", [
+          %{"deduction" => "full"},
+          Ecto.UUID.dump!(tenant.id)
+        ])
 
-    %{tenant: Backfill.Repo.get!(Backfill.Resources.Tenant, tenant.id)}
+        Backfill.Repo.get!(Backfill.Resources.Tenant, tenant.id)
+      end)
+
+    %{tenant: tenant}
   end
 
   defp approve_bill!(tenant) do

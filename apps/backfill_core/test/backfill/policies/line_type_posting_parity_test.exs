@@ -222,8 +222,10 @@ defmodule Backfill.Policies.LineTypePostingParityTest do
         "ap" => %{id: Ecto.UUID.generate(), code: nil},
         "expense" => %{id: Ecto.UUID.generate(), code: nil},
         "inventory" => %{id: Ecto.UUID.generate(), code: nil},
-        "shipping_cost" => %{id: Ecto.UUID.generate(), code: nil}
-      }
+        "shipping_cost" => %{id: Ecto.UUID.generate(), code: nil},
+        "tax_recoverable" => %{id: Ecto.UUID.generate(), code: nil}
+      },
+      tenant_settings: %{vat_settings: %{"deduction" => "full"}}
     }
   end
 

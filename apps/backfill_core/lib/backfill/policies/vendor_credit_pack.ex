@@ -116,14 +116,16 @@ defmodule Backfill.Policies.VendorCreditPack do
   end
 
   defp build_expense_lines(canonical_version, account_map, config) do
-    lines =
-      canonical_version
-      |> get_all_lines()
-      |> Enum.filter(&expense_line?/1)
+    all_lines = get_all_lines(canonical_version)
+    lines = Enum.filter(all_lines, &expense_line?/1)
 
     tenant_id = config[:tenant_id] || Map.get(canonical_version, :tenant_id)
 
     case lines do
+      # Fork: a credit whose only lines are tax lines has no charge to reverse, as in VendorBillPack.
+      [] when all_lines != [] ->
+        []
+
       [] ->
         build_fallback_expense_lines(canonical_version, account_map)
 

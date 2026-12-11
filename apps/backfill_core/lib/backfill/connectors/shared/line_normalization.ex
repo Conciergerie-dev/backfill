@@ -51,7 +51,7 @@ defmodule Backfill.Connectors.Shared.LineNormalization do
 
   # Valid line types
   @postable_sales_line_types ~w(line_item product service tax discount shipping)
-  @postable_purchase_line_types ~w(line_item product service shipping)
+  @postable_purchase_line_types ~w(line_item product service shipping tax)
   @non_posting_line_types ~w(subtotal description_only)
   @valid_line_types Enum.uniq(
                       @postable_sales_line_types ++

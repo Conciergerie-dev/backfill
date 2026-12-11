@@ -400,12 +400,16 @@ defmodule BackfillWeb.Canonical.VendorBillLive do
       {:error, %Ash.Error.Invalid{} = error} when action == :post ->
         {:noreply, put_flash(socket, :error, Exception.message(error))}
 
-      {:error, _} when action in [:submit, :post] ->
-        {:noreply, put_flash(socket, :error, "Failed to #{action} bill")}
+      {:error, reason} when action in [:submit, :post] ->
+        {:noreply,
+         put_flash(socket, :error, readiness_message(reason) || "Failed to #{action} bill")}
 
       {:error, reason} ->
         message =
           cond do
+            readiness = readiness_message(reason) ->
+              readiness
+
             String.contains?(inspect(reason), "vendor_bill_has_settlements") ->
               "Remove payments and credits before voiding this bill."
 
@@ -419,6 +423,24 @@ defmodule BackfillWeb.Canonical.VendorBillLive do
         {:noreply, put_flash(socket, :error, message)}
     end
   end
+
+  # Fork: a posting-readiness refusal (missing slot, VAT deduction not chosen) reaches the page
+  # wrapped in the workflow's persistence error; show its own sentence.
+  defp readiness_message(reason) do
+    Enum.find_value(messages(reason), fn message ->
+      case Regex.run(~r/Invalid value provided for approval_status: (.+?)\.?\n/, message) do
+        [_, readiness] -> readiness
+        nil -> nil
+      end
+    end)
+  end
+
+  defp messages(message) when is_binary(message), do: [message]
+  defp messages(%_{} = struct), do: struct |> Map.from_struct() |> messages()
+  defp messages(map) when is_map(map), do: map |> Map.values() |> Enum.flat_map(&messages/1)
+  defp messages(tuple) when is_tuple(tuple), do: tuple |> Tuple.to_list() |> messages()
+  defp messages(list) when is_list(list), do: Enum.flat_map(list, &messages/1)
+  defp messages(_other), do: []
 
   defp selected_action_bill(socket, client_id),
     do:

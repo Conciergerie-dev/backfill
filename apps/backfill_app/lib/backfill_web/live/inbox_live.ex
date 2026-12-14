@@ -86,6 +86,7 @@ defmodule BackfillWeb.InboxLive do
      |> assign(:total_count, 0)
      |> assign(:counts_by_type, %{})
      |> assign(:status_counts, %{open: 0, resolved: 0, dismissed: 0, all: 0})
+     |> assign(:vat_setting_missing?, false)
      # Categorization form state
      |> assign(:categorize_form, %{})
      |> assign(:expense_accounts, [])
@@ -208,6 +209,18 @@ defmodule BackfillWeb.InboxLive do
       </:title_tabs>
 
       <:filters>
+        <div
+          :if={@vat_setting_missing?}
+          id="inbox-vat-unset"
+          role="status"
+          class="flex flex-wrap items-center gap-x-3 gap-y-1 px-6 py-3 bg-warning/10 border-b border-warning/20 text-sm text-base-content"
+        >
+          <.icon name="hero-exclamation-triangle" class="size-4 shrink-0 text-warning" />
+          <span>Choose whether this company deducts VAT: until then, purchases with VAT cannot be posted.</span>
+          <.link navigate={~p"/settings?tab=accounting"} class="font-medium text-primary hover:underline">
+            Open the VAT setting
+          </.link>
+        </div>
         <div class="px-6 py-3 bg-base-100 border-b border-neutral">
           <div class="flex flex-wrap items-center gap-4">
             <%!-- Status Filter Dropdown --%>

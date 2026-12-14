@@ -11,6 +11,9 @@ defmodule BackfillWeb.InboxLive.TaskFiltering do
   alias Backfill.Domains.Banking
   alias Backfill.Quarantine
   alias Backfill.Resources.Inbox.Task, as: InboxTask
+  alias Backfill.Vat.Amounts
+  alias Backfill.Vat.Deduction
+  alias BackfillWeb.InboxLive.DocumentReview
 
   require Ash.Query
 
@@ -101,6 +104,35 @@ defmodule BackfillWeb.InboxLive.TaskFiltering do
     |> assign(:page, page)
     |> assign(:counts_by_type, counts_by_type)
     |> assign(:status_counts, status_counts)
+    |> assign(:vat_setting_missing?, vat_setting_missing?(all_inbox_tasks, socket.assigns.tenant))
+  end
+
+  # Fork: a purchase with VAT cannot be posted before the company says whether it deducts it;
+  # said here, while the document is reviewed, rather than when posting is refused.
+  defp vat_setting_missing?(tasks, tenant) do
+    Deduction.setting(tenant.vat_settings) == :unset and
+      Enum.any?(tasks, &purchase_with_vat?(&1, tenant))
+  end
+
+  defp purchase_with_vat?(%{task_type: :document_review, status: status} = task, tenant)
+       when status in [:open, :in_progress] do
+    metadata = task.metadata || %{}
+
+    purchase? =
+      case metadata["document_type"] do
+        "receipt" -> true
+        "invoice" -> DocumentReview.direction(task, tenant, %{}) == :purchase
+        _other -> false
+      end
+
+    purchase? and vat?(Amounts.from_extraction(metadata, "invoice"))
+  end
+
+  defp purchase_with_vat?(_task, _tenant), do: false
+
+  defp vat?(amounts) do
+    [amounts.tax_amount | Enum.map(amounts.breakdown, & &1.tax_amount)]
+    |> Enum.any?(&(&1 && Decimal.positive?(&1)))
   end
 
   # ============================================================================

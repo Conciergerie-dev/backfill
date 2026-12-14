@@ -79,6 +79,67 @@ defmodule BackfillWeb.InboxLive.ExtractionRetryAuthorizationTest do
     assert [%Oban.Job{args: %{"reread" => true}}] = extraction_jobs(upload.id)
   end
 
+  describe "reading a selection again" do
+    defp check(view, ids),
+      do: Enum.each(ids, &render_click(view, "toggle_select", %{"id" => &1}))
+
+    test "queues every document still under review and counts the others", %{conn: conn} do
+      {user, tenant, _membership} = AccountsFixtures.user_with_tenant_fixture(%{role: :member})
+      {first, first_upload} = extracted_fixture(tenant)
+      {second, second_upload} = extracted_fixture(tenant)
+
+      other =
+        Inbox.create_task!(
+          %{
+            tenant_id: tenant.id,
+            task_type: :import_error,
+            source_type: "quarantine_record",
+            source_id: Ecto.UUID.generate(),
+            title: "Import error"
+          },
+          tenant: tenant.id,
+          authorize?: false
+        )
+
+      {:ok, view, _html} = live(native_session(conn, user, tenant), "/inbox")
+      check(view, [other.id])
+      refute has_element?(view, "#bulk-action-read_again")
+
+      check(view, [first.id, second.id])
+
+      html = view |> element("#bulk-action-read_again[data-confirm]") |> render_click()
+      assert html =~ "Reading 2 documents again; 1 item skipped"
+      refute has_element?(view, "#bulk-action-read_again")
+
+      for upload <- [first_upload, second_upload] do
+        assert [%Oban.Job{args: %{"reread" => true}}] = extraction_jobs(upload.id)
+      end
+    end
+
+    test "a viewer reads nothing again", %{conn: conn} do
+      {user, tenant, _membership} = AccountsFixtures.user_with_tenant_fixture(%{role: :viewer})
+      {task, upload} = extracted_fixture(tenant)
+      {:ok, view, _html} = live(native_session(conn, user, tenant), "/inbox")
+      check(view, [task.id])
+
+      assert render_click(view, "bulk_read_again", %{}) =~
+               "Your current role cannot retry document extraction"
+
+      assert extraction_jobs(upload.id) == []
+    end
+
+    test "unconfigured extraction reads nothing again", %{conn: conn} do
+      Application.put_env(:backfill, Backfill.MistralClient, api_key: " ")
+      {user, tenant, _membership} = AccountsFixtures.user_with_tenant_fixture(%{role: :member})
+      {task, upload} = extracted_fixture(tenant)
+      {:ok, view, _html} = live(native_session(conn, user, tenant), "/inbox")
+      check(view, [task.id])
+
+      assert render_click(view, "bulk_read_again", %{}) =~ "AI provider is not configured"
+      assert extraction_jobs(upload.id) == []
+    end
+  end
+
   test "handler rejects an actor from another tenant before either side effect" do
     {_user, tenant, _membership} = AccountsFixtures.user_with_tenant_fixture(%{role: :member})
     {task, upload} = retry_fixture(tenant)

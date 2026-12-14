@@ -362,22 +362,51 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
          |> put_flash(:info, "Retrying document extraction...")
          |> load_tasks_and_clear()}
 
-      {:error, :forbidden} ->
-        {:noreply,
-         put_flash(socket, :error, "Your current role cannot retry document extraction")}
-
-      {:error, :not_configured} ->
-        {:noreply,
-         put_flash(
-           socket,
-           :error,
-           "Document scanning is unavailable because the AI provider is not configured."
-         )}
-
-      {:error, _reason} ->
-        {:noreply, put_flash(socket, :error, "Unable to retry document extraction for this task")}
+      {:error, reason} ->
+        {:noreply, put_flash(socket, :error, retry_error(reason))}
     end
   end
+
+  @doc "Fork: reads every selected document still under review again; other items are skipped."
+  def handle_bulk_read_again(socket) do
+    %{tenant: tenant, selected_ids: selected_ids} = socket.assigns
+
+    results =
+      Enum.map(selected_ids, &DocumentExtractionRetry.enqueue(tenant, &1, socket.assigns[:actor]))
+
+    blocked = Enum.find([:forbidden, :not_configured], &({:error, &1} in results))
+    read = Enum.count(results, &match?({:ok, _job}, &1))
+
+    if blocked do
+      {:noreply, put_flash(socket, :error, retry_error(blocked))}
+    else
+      {:noreply,
+       socket
+       |> put_flash(
+         if(read > 0, do: :info, else: :error),
+         read_again_message(read, length(results) - read)
+       )
+       |> assign(:selected_ids, MapSet.new())
+       |> assign(:selected_retry_blocked_ids, MapSet.new())
+       |> load_tasks_and_clear()}
+    end
+  end
+
+  defp retry_error(:forbidden), do: "Your current role cannot retry document extraction"
+
+  defp retry_error(:not_configured),
+    do: "Document scanning is unavailable because the AI provider is not configured."
+
+  defp retry_error(_reason), do: "Unable to retry document extraction for this task"
+
+  defp read_again_message(0, _skipped), do: "No document to read again in this selection"
+  defp read_again_message(read, 0), do: "Reading #{count(read, "document")} again"
+
+  defp read_again_message(read, skipped),
+    do: "#{read_again_message(read, 0)}; #{count(skipped, "item")} skipped"
+
+  defp count(1, noun), do: "1 #{noun}"
+  defp count(number, noun), do: "#{number} #{noun}s"
 
   # ============================================================================
   # Approval Handlers

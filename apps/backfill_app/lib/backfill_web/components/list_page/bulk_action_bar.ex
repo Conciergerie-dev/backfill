@@ -60,6 +60,8 @@ defmodule BackfillWeb.Components.ListPage.BulkActionBar do
           <%= for action <- @actions do %>
             <button
               type="button"
+              id={"bulk-action-#{action.id}"}
+              data-confirm={action[:confirm]}
               phx-click={action[:event] || "#{@action_event}:#{action.id}"}
               class={[
                 "btn btn-sm gap-2",

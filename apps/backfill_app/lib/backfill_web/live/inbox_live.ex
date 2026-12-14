@@ -152,7 +152,7 @@ defmodule BackfillWeb.InboxLive do
     assigns =
       assigns
       |> assign(:columns, columns)
-      |> assign(:bulk_actions, bulk_actions(assigns.selected_retry_blocked_ids))
+      |> assign(:bulk_actions, bulk_actions(assigns))
 
     ~H"""
     <div id="assistant-page-context" phx-hook="AssistantContext" data-assistant-context data-type={if @detail_source == :bank_transaction, do: "bank_transaction", else: "inbox_task"} data-id={@detail && @detail.id || ""}></div>
@@ -384,18 +384,35 @@ defmodule BackfillWeb.InboxLive do
     """
   end
 
-  defp bulk_actions(selected_retry_blocked_ids) do
+  @read_again_action %{
+    id: :read_again,
+    label: "Read Again",
+    icon: "hero-document-magnifying-glass",
+    event: "bulk_read_again",
+    confirm:
+      "Read the selected documents again? The new readings will replace their extracted values and your corrections."
+  }
+
+  defp bulk_actions(assigns) do
     actions = [
       %{id: :resolve, label: "Resolve", icon: "hero-check", event: "bulk_resolve"},
       %{id: :dismiss, label: "Dismiss", icon: "hero-x-mark", event: "bulk_dismiss"}
     ]
 
-    if MapSet.size(selected_retry_blocked_ids) == 0 do
-      [%{id: :retry, label: "Retry", icon: "hero-arrow-path", event: "bulk_retry"} | actions]
-    else
-      actions
-    end
+    actions =
+      if MapSet.size(assigns.selected_retry_blocked_ids) == 0 do
+        [%{id: :retry, label: "Retry", icon: "hero-arrow-path", event: "bulk_retry"} | actions]
+      else
+        actions
+      end
+
+    if Enum.any?(assigns.tasks, &selected_document?(&1, assigns.selected_ids)),
+      do: [@read_again_action | actions],
+      else: actions
   end
+
+  defp selected_document?(item, selected_ids),
+    do: item.task_type == :document_review and MapSet.member?(selected_ids, item.id)
 
   # ============================================================================
   # Event handler dispatch
@@ -477,6 +494,10 @@ defmodule BackfillWeb.InboxLive do
 
   @impl true
   def handle_event("bulk_retry", _, socket), do: TaskActions.handle_bulk_retry(socket)
+
+  @impl true
+  def handle_event("bulk_read_again", _, socket),
+    do: DocumentReviewHandlers.handle_bulk_read_again(socket)
 
   @impl true
   def handle_event("skip", _, socket), do: TaskActions.handle_skip(socket)

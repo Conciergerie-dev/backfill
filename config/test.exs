@@ -17,8 +17,18 @@ pool_size =
   |> String.to_integer()
 
 # A PGHOST that is a directory means a Unix socket (Jarvis's Mark sandbox has no TCP database).
+# Without any database variable, that local server is used when it runs on this machine: no Docker.
+marks_socket_dir = Path.expand("~/.jarvis/data/harness/pg/run")
+
+marks_server? =
+  Enum.all?(~w(PGHOST DB_HOST DB_PORT DB_USER), &is_nil(System.get_env(&1))) and
+    File.exists?(Path.join(marks_socket_dir, ".s.PGSQL.5433"))
+
 db_connection =
   case System.get_env("PGHOST") do
+    _ when marks_server? ->
+      [socket_dir: marks_socket_dir, port: 5433, username: "marks"]
+
     "/" <> _ = socket_dir ->
       [
         socket_dir: socket_dir,

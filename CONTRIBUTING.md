@@ -109,6 +109,10 @@ separate session signing keys from this seed at startup. Changing the seed also
 invalidates their existing sessions. Git and container builds ignore `.env.dev`.
 Do not use development credentials or data in a real installation.
 
+Fork: on a Mac where Jarvis runs, tests need no Docker. Without `PGHOST` or `DB_*`,
+`config/test.exs` uses Jarvis's local PostgreSQL 18 socket (`~/.jarvis/data/harness/pg/run`,
+role `marks`); the tests tagged `:creates_roles` are then skipped and run in CI.
+
 Source `.env.dev` before running tests. The test vault derives a separate
 encryption key from `CREDENTIALS_KEY` when it starts. Use the same file for
 each process that opens the same test database. If an existing test database

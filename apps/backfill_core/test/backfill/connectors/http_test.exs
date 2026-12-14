@@ -319,6 +319,19 @@ defmodule Backfill.Connectors.HTTPTest do
              request.(%{url: "https://provider.example/records"})
   end
 
+  test "a raw authorization header carries the token alone and still redacts echoes", context do
+    descriptor = %{context.descriptor | auth_header: :raw}
+
+    request =
+      bind(%{context | descriptor: descriptor}, fn options ->
+        assert options[:headers] |> Map.new() |> Map.fetch!("authorization") == context.token
+        {:ok, %{status: 200, headers: %{}, body: Jason.encode!(%{echo: context.token})}}
+      end)
+
+    assert {:ok, %{body: %{"echo" => "[REDACTED]"}}} =
+             request.(%{url: "https://provider.example/records"})
+  end
+
   test "saved credential revisions and settings invalidate an already bound HTTP capability",
        context do
     request = bind(context, fn _options -> flunk("superseded connection reached transport") end)

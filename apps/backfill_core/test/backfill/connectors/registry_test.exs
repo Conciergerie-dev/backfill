@@ -93,6 +93,7 @@ defmodule Backfill.Connectors.RegistryTest do
           {:version, %{}, "version strings"},
           {:capabilities, [:poll, :webhook], "unsupported capability"},
           {:auth, :oauth, "authentication"},
+          {:auth_header, :basic, "auth_header"},
           {:canonical_types, ["invoice"], "supported"},
           {:canonical_types, ["bank_account", "bank_account"], "unique"}
         ] do

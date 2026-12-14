@@ -5,7 +5,9 @@ defmodule Backfill.Connectors.Descriptor do
   Declarative connector metadata validated before registration.
 
   `auth` is `:none` or `:api_token`; OAuth and webhooks are not supported by this
-  first contract. `http_origins` contains exact HTTPS origins (no paths or wildcards).
+  first contract. `auth_header` says how the host sends the token in
+  `Authorization`: `:bearer` prefixes it with "Bearer ", `:raw` sends it alone.
+  `http_origins` contains exact HTTPS origins (no paths or wildcards).
   Settings use an object JSON Schema with local references only. API credentials
   are declared separately in `secret_names`, never as settings defaults.
 
@@ -36,6 +38,7 @@ defmodule Backfill.Connectors.Descriptor do
     contract_version: 1,
     settings_schema: %{"type" => "object", "properties" => %{}, "additionalProperties" => false},
     auth: :none,
+    auth_header: :bearer,
     secret_names: [],
     http_origins: [],
     canonical_types: [],
@@ -54,6 +57,7 @@ defmodule Backfill.Connectors.Descriptor do
           contract_version: pos_integer(),
           settings_schema: map(),
           auth: :none | :api_token,
+          auth_header: :bearer | :raw,
           secret_names: [String.t()],
           http_origins: [String.t()],
           canonical_types: [String.t()],

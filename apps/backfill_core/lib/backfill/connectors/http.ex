@@ -7,7 +7,8 @@ defmodule Backfill.Connectors.HTTP do
   The host binds a persisted connection, descriptor and monotonic deadline into
   the callback exposed as `Context.http`. Connectors receive neither a
   secret lookup API nor transport options. API-token authentication uses the
-  active `api_token` secret on that connection and injects a Bearer header.
+  active `api_token` secret on that connection and injects it as a Bearer header, or alone when the
+  descriptor declares `auth_header: :raw`.
 
   Requests use exact declared HTTPS origins, public-address DNS pinning, bounded
   bodies, shared request budgets and no redirects or automatic retries. A trusted
@@ -42,7 +43,8 @@ defmodule Backfill.Connectors.HTTP do
          {:ok, token} <- auth_token(connection, descriptor),
          {:ok, target} <- prepare_target(request.url, descriptor),
          :ok <- consume_budget(connection, descriptor),
-         {:ok, options} <- request_options(request, target, token, deadline),
+         {:ok, options} <-
+           request_options(request, target, authorization(token, descriptor), deadline),
          {:ok, response} <- perform_request(transport, options) do
       response(response, token)
     end
@@ -163,7 +165,11 @@ defmodule Backfill.Connectors.HTTP do
     _error -> throttled(1_000)
   end
 
-  defp request_options(request, target, token, deadline) do
+  defp authorization(nil, _descriptor), do: nil
+  defp authorization(token, %{auth_header: :raw}), do: token
+  defp authorization(token, _descriptor), do: "Bearer " <> token
+
+  defp request_options(request, target, authorization, deadline) do
     remaining = min(deadline - System.monotonic_time(:millisecond), 30_000)
     body = if Map.has_key?(request, :json), do: Jason.encode!(request.json)
 
@@ -176,7 +182,10 @@ defmodule Backfill.Connectors.HTTP do
 
       true ->
         headers = Map.get(request, :headers, [])
-        headers = if token, do: [{"authorization", "Bearer " <> token} | headers], else: headers
+
+        headers =
+          if authorization, do: [{"authorization", authorization} | headers], else: headers
+
         headers = if body, do: [{"content-type", "application/json"} | headers], else: headers
 
         options = [

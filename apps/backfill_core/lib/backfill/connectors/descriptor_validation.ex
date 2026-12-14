@@ -88,6 +88,9 @@ defmodule Backfill.Connectors.DescriptorValidation do
       descriptor.auth not in [:none, :api_token] ->
         {:error, "only :none and :api_token authentication are supported"}
 
+      descriptor.auth_header not in [:bearer, :raw] ->
+        {:error, "auth_header must be :bearer or :raw"}
+
       not valid_secrets?(descriptor.auth, descriptor.secret_names) ->
         {:error,
          "auth :api_token requires exactly secret_names: [\"api_token\"]; :none requires []"}

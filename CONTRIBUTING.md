@@ -79,7 +79,7 @@ newer on the 10.x line, PostgreSQL 16, Python 3.11 or newer, Git, OpenSSL, and a
 Node versions are pinned in `.tool-versions`; `mise install` installs those tools.
 Install pnpm separately (`corepack enable` and `corepack prepare pnpm@10.34.9 --activate`
 when using Corepack). Native dependencies may download precompiled binaries;
-this is not an offline build. Docker or Podman is needed for workflow lint and
+this is not an offline build. Docker or Podman is needed for
 the optional disposable installation test. Browser tests also need Chromium.
 
 All dependency sources in `mix.lock` and `pnpm-lock.yaml` are public. Git
@@ -111,7 +111,7 @@ Do not use development credentials or data in a real installation.
 
 Fork: on a Mac where Jarvis runs, tests need no Docker. Without `PGHOST` or `DB_*`,
 `config/test.exs` uses Jarvis's local PostgreSQL 18 socket (`~/.jarvis/data/harness/pg/run`,
-role `marks`); the tests tagged `:creates_roles` are then skipped and run in CI.
+role `marks`); the tests tagged `:creates_roles` are then skipped: run them with a superuser (`PGHOST` or `DB_*`).
 
 Source `.env.dev` before running tests. The test vault derives a separate
 encryption key from `CREDENTIALS_KEY` when it starts. Use the same file for
@@ -275,16 +275,10 @@ See [SECURITY.md](SECURITY.md) for private reporting.
 
 ## Repository tooling
 
-The repository uses these GitHub Actions workflows.
+Fork: no GitHub Actions. Run `mix backfill.check --base main` and both test suites locally
+(`make check`) before pushing.
 
-| Workflow | Purpose |
-| --- | --- |
-| `cla.yml` | Requests a maintainer contribution-rights review for each PR head |
-| `main.yml` | PR tests, quality checks, migration rehearsal, and impact-selected application checks |
-| `self-hosting.yml` | Runs release-tool unit tests on matching PRs. Manual runs also rehearse installation, backup, upgrade failure and rollback |
-| `publish-release.yml` | Opt-in release publication after quality, installation, upgrade and rollback qualification; runs for a version change or an explicit retry |
-
-Mercury's persisted-import fixture suite runs through impact-selected PR checks.
+Mercury's persisted-import fixture suite is not part of `make check`.
 Run `bash connectors/mercury/qualification/check.sh` explicitly for connector work.
 The ledger planner/engine equivalence suite checks that hypothetical accounting
 previews agree with actual posting. Its small corpus runs in core tests; run
@@ -294,7 +288,6 @@ live provider credentials.
 
 | Tool | Purpose |
 | --- | --- |
-| `bin/actionlint` | Runs a pinned workflow linter in Podman/Docker using only copied workflow files; part of `mix backfill.check` |
 | `scripts/collect_licenses.mjs` | Bundles dependency and asset license notices into release images |
 | `scripts/prepare_api_client.mjs` | Copies LICENSE/NOTICE into the REST-client package before packing |
 | `scripts/qualify_self_hosting.sh` | Exercises the supported installation and backup/restore commands |

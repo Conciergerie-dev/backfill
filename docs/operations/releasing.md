@@ -102,7 +102,7 @@ over HTTPS without credentials and retain its exact bytes for retries.
 
 ## What the workflow publishes
 
-[The release workflow](../../.github/workflows/publish-release.yml) runs serially and
+The upstream release workflow (removed from this fork, which publishes no release) runs serially and
 binds every operation to one commit. It:
 
 1. Resolves the supported upgrade origin, if any, and validates the version and notes.

@@ -44,7 +44,6 @@ defmodule Mix.Tasks.Backfill.Check do
 
     mix = System.find_executable("mix") || Mix.raise("mix executable not found")
     {:ok, repo_root} = Diff.repo_root()
-    actionlint = Path.join(repo_root, "bin/actionlint")
 
     credo_args =
       if System.get_env("BACKFILL_CREDO_BASELINE") do
@@ -58,7 +57,6 @@ defmodule Mix.Tasks.Backfill.Check do
       {"Check formatting", mix, ["format", "--check-formatted"]},
       {"Verify application and connector SDK license headers", mix,
        ["backfill.license_header", "--check"]},
-      {"Lint GitHub Actions workflows", actionlint, []},
       {"Run strict Credo on changed code", mix, credo_args},
       {"Reject fixed-scale currency assumptions", mix, ["backfill.currency.safety", base]},
       {"Verify the currency manifest", mix, ["backfill.currency.manifest", "--check"]},

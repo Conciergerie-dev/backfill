@@ -43,7 +43,7 @@
       "exact_paths": [
         ".tool-versions", "VERSION", "mix.exs", "mix.lock", "apps/backfill_core/mix.exs",
         "config/config.exs", "config/test.exs", "config/runtime.exs",
-        ".github/workflows/main.yml", "apps/backfill_core/priv/testing/pr_impact_map.json",
+        "apps/backfill_core/priv/testing/pr_impact_map.json",
         "apps/backfill_core/lib/backfill/testing/pr_verification.ex",
         "apps/backfill_core/lib/mix/tasks/backfill.pr.verify.ex",
         "apps/backfill_core/test/test_helper.exs",
@@ -68,7 +68,7 @@
         "apps/backfill_core/lib/backfill/workers/run_policies_worker.ex"
       ],
       "path_prefixes": [
-        "connectors/mercury/", "packages/connector-sdk/", ".github/actions/ci-beam/", ".github/actions/ci-db/",
+        "connectors/mercury/", "packages/connector-sdk/",
         "apps/backfill_core/test/support/", "apps/backfill_core/priv/repo/",
         "apps/backfill_core/lib/backfill/connectors/", "apps/backfill_core/lib/backfill/platform/connector_",
         "apps/backfill_core/lib/backfill/workers/import_", "apps/backfill_core/lib/backfill/workers/bank_transaction_",

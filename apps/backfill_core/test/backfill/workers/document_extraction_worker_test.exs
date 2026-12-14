@@ -184,6 +184,84 @@ defmodule Backfill.Workers.DocumentExtractionWorkerTest do
              DocumentExtractionEvidence.verify_blob(committed, tmp_path)
   end
 
+  describe "re-reading a document already extracted" do
+    setup %{tenant: tenant} do
+      Req.Test.set_req_test_to_shared()
+
+      first = %{
+        "document_type" => "invoice",
+        "confidence" => "high",
+        "invoice_number" => "INV-REREAD",
+        "total_amount" => 123.3
+      }
+
+      evidence =
+        DocumentExtractionEvidence.extraction(
+          first,
+          "mistral-ocr-latest",
+          CanonicalJSON.sha256(%{"schema" => "test"})
+        )
+
+      {task, upload} = committed_extraction!(tenant, first, evidence, blob?: true)
+      on_exit(fn -> File.rm(upload.storage_path) end)
+
+      {user, _tenant, membership} =
+        AccountsFixtures.user_with_tenant_fixture(%{tenant: tenant, role: :member})
+
+      %{first: first, task: task, upload: upload, actor: Actor.new(user, tenant, membership)}
+    end
+
+    defp reload(tenant, task, upload) do
+      Repo.with_tenant(tenant.id, fn ->
+        {Repo.get!(Task, task.id), Repo.get!(Upload, upload.id)}
+      end)
+    end
+
+    test "replaces the extracted values and keeps the review approvable", ctx do
+      %{tenant: tenant, task: task, upload: upload} = ctx
+      second = Map.merge(ctx.first, %{"subtotal" => 102.75, "tax_amount" => 20.55})
+
+      Req.Test.expect(__MODULE__, fn conn ->
+        Req.Test.json(conn, %{"pages" => [], "document_annotation" => Jason.encode!(second)})
+      end)
+
+      assert {:ok, job} = DocumentExtractionRetry.enqueue(tenant, task.id, ctx.actor)
+      assert :ok = DocumentExtractionWorker.perform(Repo.get!(Oban.Job, job.id))
+
+      {task, upload} = reload(tenant, task, upload)
+      assert upload.status == :committed
+      assert {:ok, %{result: ^second}} = DocumentExtractionEvidence.verify(task, upload)
+    end
+
+    test "a failed re-read keeps the previous extraction approvable", ctx do
+      %{tenant: tenant, task: task, upload: upload, first: first} = ctx
+      Req.Test.stub(__MODULE__, &Plug.Conn.send_resp(&1, 400, "{}"))
+
+      assert {:ok, job} = DocumentExtractionRetry.enqueue(tenant, task.id, ctx.actor)
+
+      capture_log(fn ->
+        assert {:error, _reason} = DocumentExtractionWorker.perform(Repo.get!(Oban.Job, job.id))
+      end)
+
+      {task, upload} = reload(tenant, task, upload)
+      assert upload.status == :committed
+      assert {:ok, %{result: ^first}} = DocumentExtractionEvidence.verify(task, upload)
+    end
+
+    test "a review closed meanwhile is neither read nor changed", ctx do
+      %{tenant: tenant, task: task, upload: upload, first: first} = ctx
+      assert {:ok, job} = DocumentExtractionRetry.enqueue(tenant, task.id, ctx.actor)
+      task = Inbox.get_task!(task.id, tenant: tenant.id, authorize?: false)
+      Inbox.resolve_task!(task, %{}, tenant: tenant.id, authorize?: false)
+
+      assert :ok = DocumentExtractionWorker.perform(Repo.get!(Oban.Job, job.id))
+
+      {task, upload} = reload(tenant, task, upload)
+      assert task.status == :resolved
+      assert {:ok, %{result: ^first}} = DocumentExtractionEvidence.verify(task, upload)
+    end
+  end
+
   test "unconfigured extraction cancels before reading a blob or contacting a provider", %{
     tenant: tenant
   } do
@@ -613,7 +691,7 @@ defmodule Backfill.Workers.DocumentExtractionWorkerTest do
     end
   end
 
-  defp committed_extraction!(tenant, extracted, evidence) do
+  defp committed_extraction!(tenant, extracted, evidence, opts \\ []) do
     bytes = "%PDF-1.4\nround trip #{System.unique_integer([:positive])}\n"
 
     upload =
@@ -622,16 +700,20 @@ defmodule Backfill.Workers.DocumentExtractionWorkerTest do
         tenant: tenant.id
       )
 
+    path = Path.join(System.tmp_dir!(), "round-trip-#{upload.id}.pdf")
+
     upload =
       Import.mark_upload_uploaded!(
         upload,
         %{
-          storage_path: "/tmp/round-trip-#{upload.id}.pdf",
+          storage_path: path,
           byte_size: byte_size(bytes),
           sha256: :crypto.hash(:sha256, bytes) |> Base.encode16(case: :lower)
         },
         tenant: tenant.id
       )
+
+    if opts[:blob?], do: File.write!(path, bytes)
 
     {:ok, task} =
       TaskGenerator.create_from_document_extraction(upload, extracted,

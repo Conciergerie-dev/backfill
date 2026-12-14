@@ -122,6 +122,18 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
       <button type="button" phx-click="dismiss" phx-value-id={@task.id} class="btn btn-ghost btn-sm">
         Dismiss
       </button>
+      <%!-- Fork: read an extracted document again, its values kept until the reading succeeds. --%>
+      <button
+        :if={(@task.metadata || %{})["extraction_failed"] != true}
+        type="button"
+        id="doc-review-read-again"
+        phx-click="retry_extraction"
+        phx-value-id={@task.id}
+        data-confirm="Read this document again? The new reading will replace the extracted values and your corrections."
+        class="btn btn-ghost btn-sm"
+      >
+        <.icon name="hero-arrow-path" class="size-4" /> Read Again
+      </button>
       <%= case @document_type do %>
         <% "invoice" -> %>
           <button type="submit" form="doc-review-form" class="btn btn-primary btn-sm">

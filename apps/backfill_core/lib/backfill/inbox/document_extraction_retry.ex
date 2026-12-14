@@ -16,7 +16,12 @@ defmodule Backfill.Inbox.DocumentExtractionRetry do
   alias Backfill.TenantContext
   alias Backfill.Workers.DocumentExtractionWorker
 
-  @doc "Retries an existing upload using the user's current tenant membership and permissions."
+  @doc """
+  Retries an existing upload using the user's current tenant membership and permissions.
+
+  Fork: an open review already extracted can be read again (`"reread"` job); its values stay
+  in place until the new reading succeeds.
+  """
   def enqueue(
         %{id: tenant_id} = tenant,
         task_id,
@@ -44,6 +49,7 @@ defmodule Backfill.Inbox.DocumentExtractionRetry do
          :ok <- if(DocumentExtractor.configured?(), do: :ok, else: {:error, :not_configured}),
          {:ok, _task} <- Inbox.start_task(task, tenant: tenant.id, actor: actor) do
       %{upload_id: upload.id, tenant_id: tenant.id}
+      |> Map.merge(if upload.status == :committed, do: %{reread: true}, else: %{})
       |> DocumentExtractionWorker.new(meta: %{tenant_id: tenant.id, tenant_name: tenant.name})
       |> Oban.insert()
     end
@@ -90,15 +96,15 @@ defmodule Backfill.Inbox.DocumentExtractionRetry do
            )
            |> lock("FOR UPDATE")
            |> Repo.one(),
-         %{"upload_id" => upload_id, "extraction_failed" => true}
-         when is_binary(upload_id) and upload_id == task.source_id <-
+         %{"upload_id" => upload_id} when is_binary(upload_id) and upload_id == task.source_id <-
            task.metadata,
+         statuses = retryable_statuses(task.metadata),
          %Upload{} = upload <-
            Upload
            |> where(
              [row],
              row.id == ^upload_id and row.tenant_id == ^tenant_id and
-               row.status in [:pending, :uploaded, :failed]
+               row.status in ^statuses
            )
            |> lock("FOR SHARE")
            |> Repo.one() do
@@ -107,4 +113,7 @@ defmodule Backfill.Inbox.DocumentExtractionRetry do
       _ -> {:error, :invalid_retry_source}
     end
   end
+
+  defp retryable_statuses(%{"extraction_failed" => true}), do: [:pending, :uploaded, :failed]
+  defp retryable_statuses(_extracted), do: [:committed]
 end

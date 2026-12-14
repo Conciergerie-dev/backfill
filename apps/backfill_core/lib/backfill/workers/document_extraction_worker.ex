@@ -8,12 +8,15 @@ defmodule Backfill.Workers.DocumentExtractionWorker do
 
   use Oban.Worker, queue: :ocr, max_attempts: 3, tags: ["ocr"]
 
+  import Ecto.Query
+
   alias Backfill.DocumentExtractionEvidence
   alias Backfill.DocumentExtractor
   alias Backfill.Domains.Import
   alias Backfill.Domains.Inbox
   alias Backfill.Inbox.TaskGenerator
   alias Backfill.Repo
+  alias Backfill.Resources.Inbox.Task
   alias Backfill.Tenants
   alias Backfill.Uploads
 
@@ -33,6 +36,9 @@ defmodule Backfill.Workers.DocumentExtractionWorker do
     upload = Import.get_upload!(upload_id, tenant: tenant_id)
 
     case {upload.status, DocumentExtractor.configured?()} do
+      {:committed, true} when is_map_key(args, "reread") ->
+        reread(tenant, upload, args)
+
       {:committed, _configured?} ->
         verify_committed_extraction(tenant_id, upload)
 
@@ -56,6 +62,17 @@ defmodule Backfill.Workers.DocumentExtractionWorker do
     else
       {:ok, nil} -> {:error, :document_extraction_committed_authority_missing}
       {:error, _reason} = error -> error
+    end
+  end
+
+  # Fork: a review closed since the request keeps the values it was approved with.
+  defp reread(tenant, upload, args) do
+    case Inbox.get_task_for_source("upload", upload.id, tenant: tenant.id, authorize?: false) do
+      {:ok, %{status: status}} when status in [:open, :in_progress] ->
+        extract_uncommitted(tenant, upload, args)
+
+      _closed ->
+        :ok
     end
   end
 
@@ -109,6 +126,7 @@ defmodule Backfill.Workers.DocumentExtractionWorker do
 
       {:already_exists, task} ->
         commit_extraction!(tenant, upload, task, extracted_data, extraction_evidence)
+        Phoenix.PubSub.broadcast(Backfill.PubSub, "inbox:#{tenant.id}", {:inbox_updated, task})
         :ok
 
       {:error, _reason} ->
@@ -125,6 +143,8 @@ defmodule Backfill.Workers.DocumentExtractionWorker do
   defp commit_extraction!(tenant, upload, task, extracted_data, extraction_evidence) do
     Repo.transaction(fn ->
       Repo.put_tenant(tenant.id)
+      # Same lock as the approval: a review approved meanwhile is never rewritten.
+      task = Task |> where([row], row.id == ^task.id) |> lock("FOR UPDATE") |> Repo.one!()
 
       with {:ok, refreshed_task} <-
              TaskGenerator.refresh_document_extraction_task(
@@ -159,6 +179,16 @@ defmodule Backfill.Workers.DocumentExtractionWorker do
       {:ok, _upload} -> :ok
       {:error, _reason} -> raise "failed to persist extraction authority"
     end
+  end
+
+  # Fork: a failed re-read leaves the previous extraction in place, still approvable.
+  defp handle_extraction_failure(tenant, %{status: :committed} = upload, reason) do
+    Logger.error("[DocumentExtractionWorker] Re-read failed for upload #{upload.id}",
+      tenant_id: tenant.id,
+      upload_id: upload.id
+    )
+
+    {:error, reason}
   end
 
   defp handle_extraction_failure(tenant, upload, reason) do

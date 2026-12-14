@@ -68,6 +68,17 @@ defmodule BackfillWeb.InboxLive.ExtractionRetryAuthorizationTest do
     assert args == %{"tenant_id" => tenant.id, "upload_id" => upload.id}
   end
 
+  test "a document already extracted can be read again, with a confirmation", %{conn: conn} do
+    {user, tenant, _membership} = AccountsFixtures.user_with_tenant_fixture(%{role: :member})
+    {task, upload} = extracted_fixture(tenant)
+    {:ok, view, _html} = live(native_session(conn, user, tenant), "/inbox?id=#{task.id}")
+
+    assert view |> element("#doc-review-read-again[data-confirm]") |> render_click() =~
+             "Retrying document extraction"
+
+    assert [%Oban.Job{args: %{"reread" => true}}] = extraction_jobs(upload.id)
+  end
+
   test "handler rejects an actor from another tenant before either side effect" do
     {_user, tenant, _membership} = AccountsFixtures.user_with_tenant_fixture(%{role: :member})
     {task, upload} = retry_fixture(tenant)
@@ -179,6 +190,33 @@ defmodule BackfillWeb.InboxLive.ExtractionRetryAuthorizationTest do
       )
 
     {review_task(tenant, upload), upload}
+  end
+
+  defp extracted_fixture(tenant) do
+    {task, upload} = retry_fixture(tenant)
+
+    task =
+      Inbox.update_task!(
+        task,
+        %{
+          metadata: %{
+            "upload_id" => upload.id,
+            "document_type" => "invoice",
+            "vendor_name" => "Pocket",
+            "filename" => upload.filename
+          }
+        },
+        tenant: tenant.id,
+        authorize?: false
+      )
+
+    upload =
+      Import.mark_document_extraction_committed!(upload, %{meta: %{}},
+        tenant: tenant.id,
+        authorize?: false
+      )
+
+    {task, upload}
   end
 
   defp review_task(tenant, upload) do

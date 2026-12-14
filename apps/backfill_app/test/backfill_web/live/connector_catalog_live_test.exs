@@ -7,10 +7,13 @@ defmodule BackfillWeb.ConnectorCatalogLiveTest do
 
   setup [:register_and_log_in_user]
 
-  test "catalog links registered Mercury and excludes retired TS providers", %{conn: conn} do
+  test "catalog links registered Mercury and Qonto and excludes retired TS providers", %{
+    conn: conn
+  } do
     {:ok, view, _} = live(conn, ~p"/connectors/catalog")
     assert has_element?(view, "#connector-catalog-title")
     assert has_element?(view, "a[href='/connectors/configure/mercury']")
+    assert has_element?(view, "a[href='/connectors/configure/qonto']")
     refute has_element?(view, "a[href='/connectors/configure/shopify']")
     refute has_element?(view, "a[href='/connectors/configure/stripe']")
   end

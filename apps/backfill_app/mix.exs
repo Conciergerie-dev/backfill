@@ -43,6 +43,7 @@ defmodule BackfillApp.MixProject do
     [
       {:backfill_core, in_umbrella: true},
       {:backfill_mercury, path: "../../connectors/mercury", env: Mix.env()},
+      {:backfill_qonto, path: "../../connectors/qonto", env: Mix.env()},
       {:phoenix, "~> 1.8.0"},
       {:phoenix_ecto, "~> 4.5"},
       {:phoenix_html, "~> 4.4"},

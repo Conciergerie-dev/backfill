@@ -279,7 +279,8 @@ Fork: no GitHub Actions. Run `mix backfill.check --base main` and both test suit
 (`make check`) before pushing.
 
 Mercury's persisted-import fixture suite is not part of `make check`.
-Run `bash connectors/mercury/qualification/check.sh` explicitly for connector work.
+Run `bash connectors/mercury/qualification/check.sh` explicitly for connector work
+(`connectors/qonto/qualification/check.sh` for Qonto).
 The ledger planner/engine equivalence suite checks that hypothetical accounting
 previews agree with actual posting. Its small corpus runs in core tests; run
 `mix backfill.ledger_ci.corpus --size large --evidence tmp/ledgerci-corpus` when

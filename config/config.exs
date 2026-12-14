@@ -26,20 +26,24 @@ config :backfill_core,
 
 # The application assembly explicitly registers its reviewed native package.
 # A separate deployment can replace this list with its own release dependencies.
-mercury_path = Path.expand("../connectors/mercury", __DIR__)
-
-mercury_digest =
+connector_digest = fn path ->
   ["mix.exs", "lib/**/*.ex", "priv/**/*"]
-  |> Enum.flat_map(&Path.wildcard(Path.join(mercury_path, &1)))
+  |> Enum.flat_map(&Path.wildcard(Path.join(path, &1)))
   |> Enum.filter(&File.regular?/1)
   |> Enum.sort()
-  |> Enum.map(fn path -> [Path.relative_to(path, mercury_path), 0, File.read!(path), 0] end)
+  |> Enum.map(fn file -> [Path.relative_to(file, path), 0, File.read!(file), 0] end)
   |> then(&:crypto.hash(:sha256, &1))
   |> Base.encode16(case: :lower)
+end
+
+mercury_digest = connector_digest.(Path.expand("../connectors/mercury", __DIR__))
+qonto_digest = connector_digest.(Path.expand("../connectors/qonto", __DIR__))
 
 config :backfill_core, Backfill.Connectors.Registry, [
   {BackfillMercury.Connector,
-   package_digest: mercury_digest, source_revision: "backfill-mercury-" <> mercury_digest}
+   package_digest: mercury_digest, source_revision: "backfill-mercury-" <> mercury_digest},
+  {BackfillQonto.Connector,
+   package_digest: qonto_digest, source_revision: "backfill-qonto-" <> qonto_digest}
 ]
 
 # Configures the main app endpoint

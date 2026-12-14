@@ -37,6 +37,7 @@ COPY apps/backfill_core/mix.exs apps/backfill_core/mix.exs
 COPY apps/backfill_app/mix.exs apps/backfill_app/mix.exs
 COPY packages/connector-sdk packages/connector-sdk
 COPY connectors/mercury connectors/mercury
+COPY connectors/qonto connectors/qonto
 COPY config/config.exs config/prod.exs config/
 
 RUN mix deps.get --only prod && mix deps.compile --skip-local-deps

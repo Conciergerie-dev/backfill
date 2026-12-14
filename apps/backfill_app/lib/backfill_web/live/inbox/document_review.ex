@@ -65,7 +65,26 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
 
     assigns
     |> assign(:direction, direction(assigns.task, assigns.tenant, assigns.document_form))
-    |> render_form()
+    |> assign(
+      :read_again_failed?,
+      metadata[DocumentExtractionEvidence.read_again_failed_key()] == true and
+        metadata["extraction_failed"] != true
+    )
+    |> render_review()
+  end
+
+  defp render_review(assigns) do
+    ~H"""
+    <p
+      :if={@read_again_failed?}
+      id="doc-review-read-again-failed"
+      class="mb-4 flex items-center gap-2 rounded-lg border border-warning/20 bg-warning/10 p-3 text-sm text-base-content"
+    >
+      <.icon name="hero-exclamation-triangle" class="size-4 shrink-0 text-warning" />
+      The last reading failed. The previous values are kept; try again later or fill them in.
+    </p>
+    {render_form(assigns)}
+    """
   end
 
   defp render_form(assigns) do

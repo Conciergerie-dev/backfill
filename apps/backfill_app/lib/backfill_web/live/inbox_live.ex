@@ -766,14 +766,21 @@ defmodule BackfillWeb.InboxLive do
     do: DocumentReviewHandlers.handle_task_updated(task_id, fields, socket)
 
   @impl true
-  def handle_info({:inbox_updated, _task}, socket) do
-    {:noreply, TaskFiltering.load_tasks(socket)}
+  def handle_info({:inbox_updated, task}, socket) do
+    {:noreply, socket |> TaskFiltering.load_tasks() |> reload_open_document(task)}
   end
 
   @impl true
   def handle_info({:task_created, _task}, socket) do
     {:noreply, TaskFiltering.load_tasks(socket)}
   end
+
+  # Fork: the open document review shows its new reading without being closed and opened again.
+  defp reload_open_document(socket, %{id: id, task_type: :document_review})
+       when socket.assigns.selected_id == id,
+       do: TaskActions.select_task(socket, id)
+
+  defp reload_open_document(socket, _task), do: socket
 
   defp load_document_review_customers(socket) do
     tenant = socket.assigns.tenant

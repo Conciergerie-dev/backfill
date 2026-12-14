@@ -23,12 +23,52 @@ defmodule Backfill.Workers.DocumentExtractionWorker do
   require Logger
 
   @impl Oban.Worker
-  def perform(%Oban.Job{args: %{"tenant_id" => tenant_id, "upload_id" => upload_id} = args}) do
+  def perform(%Oban.Job{args: %{"tenant_id" => tenant_id, "upload_id" => upload_id} = args} = job) do
     Backfill.TenantContext.with(tenant_id, fn ->
       tenant = Tenants.get_tenant!(tenant_id)
-
-      perform_extraction(tenant, upload_id, args)
+      result = perform_extraction(tenant, upload_id, args)
+      if gave_up?(result, job), do: reopen_review(tenant, upload_id)
+      result
     end)
+  end
+
+  defp gave_up?({:cancel, _reason}, _job), do: true
+  defp gave_up?({:error, _reason}, job), do: job.attempt >= job.max_attempts
+  defp gave_up?(_result, _job), do: false
+
+  # Fork: the retry put the review in progress; without a result it goes back to the reviewer.
+  defp reopen_review(tenant, upload_id) do
+    task =
+      Repo.transaction(fn ->
+        Repo.put_tenant(tenant.id)
+
+        Task
+        |> where(
+          [row],
+          row.tenant_id == ^tenant.id and row.source_type == "upload" and
+            row.source_id == ^upload_id and row.status == :in_progress
+        )
+        |> lock("FOR UPDATE")
+        |> Repo.one()
+        |> reopen_task(tenant)
+      end)
+
+    with {:ok, %Task{} = task} <- task do
+      Phoenix.PubSub.broadcast(Backfill.PubSub, "inbox:#{tenant.id}", {:inbox_updated, task})
+    end
+  end
+
+  defp reopen_task(nil, _tenant), do: nil
+
+  defp reopen_task(task, tenant) do
+    failed = %{DocumentExtractionEvidence.read_again_failed_key() => true}
+
+    Inbox.update_task!(
+      task,
+      %{status: :open, metadata: Map.merge(task.metadata || %{}, failed)},
+      tenant: tenant.id,
+      authorize?: false
+    )
   end
 
   defp perform_extraction(tenant, upload_id, args) do

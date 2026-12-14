@@ -79,6 +79,29 @@ defmodule BackfillWeb.InboxLive.ExtractionRetryAuthorizationTest do
     assert [%Oban.Job{args: %{"reread" => true}}] = extraction_jobs(upload.id)
   end
 
+  test "an open review shows a finished reading, or that it failed", %{conn: conn} do
+    {user, tenant, _membership} = AccountsFixtures.user_with_tenant_fixture(%{role: :member})
+    {task, _upload} = extracted_fixture(tenant)
+    {:ok, view, _html} = live(native_session(conn, user, tenant), "/inbox?id=#{task.id}")
+    refute has_element?(view, "#doc-review-read-again-failed")
+
+    finish = fn changes ->
+      metadata = Map.merge(task.metadata, changes)
+
+      updated =
+        Inbox.update_task!(task, %{metadata: metadata}, tenant: tenant.id, authorize?: false)
+
+      send(view.pid, {:inbox_updated, updated})
+      render(view)
+    end
+
+    finish.(%{"read_again_failed" => true})
+    assert has_element?(view, "#doc-review-read-again-failed")
+
+    assert finish.(%{"vendor_name" => "Lu de nouveau"}) =~ "Lu de nouveau"
+    refute has_element?(view, "#doc-review-read-again-failed")
+  end
+
   describe "reading a selection again" do
     defp check(view, ids),
       do: Enum.each(ids, &render_click(view, "toggle_select", %{"id" => &1}))

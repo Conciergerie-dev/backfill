@@ -158,7 +158,7 @@ defmodule Backfill.Workers.DocumentExtractionWorkerTest do
 
     assert committed.status == :committed
     assert task.id == failed_task.id
-    assert task.status == :in_progress
+    assert task.status == :open
     assert is_nil(task.resolved_at)
     assert task.title == "Invoice #INV-EVIDENCE-1 from Unknown Vendor"
 
@@ -229,6 +229,7 @@ defmodule Backfill.Workers.DocumentExtractionWorkerTest do
       assert :ok = DocumentExtractionWorker.perform(Repo.get!(Oban.Job, job.id))
 
       {task, upload} = reload(tenant, task, upload)
+      assert task.status == :open
       assert upload.status == :committed
       assert {:ok, %{result: ^second}} = DocumentExtractionEvidence.verify(task, upload)
     end
@@ -239,13 +240,34 @@ defmodule Backfill.Workers.DocumentExtractionWorkerTest do
 
       assert {:ok, job} = DocumentExtractionRetry.enqueue(tenant, task.id, ctx.actor)
 
-      capture_log(fn ->
-        assert {:error, _reason} = DocumentExtractionWorker.perform(Repo.get!(Oban.Job, job.id))
+      job = Repo.get!(Oban.Job, job.id)
+
+      read = fn attempt ->
+        capture_log(fn ->
+          assert {:error, _reason} = DocumentExtractionWorker.perform(%{job | attempt: attempt})
+        end)
+
+        reload(tenant, task, upload)
+      end
+
+      {reading, _upload} = read.(1)
+      assert reading.status == :in_progress
+      refute reading.metadata["read_again_failed"]
+
+      {failed, upload} = read.(job.max_attempts)
+      assert failed.status == :open
+      assert failed.metadata["read_again_failed"]
+      assert upload.status == :committed
+      assert {:ok, %{result: ^first}} = DocumentExtractionEvidence.verify(failed, upload)
+
+      Req.Test.stub(__MODULE__, fn conn ->
+        Req.Test.json(conn, %{"pages" => [], "document_annotation" => Jason.encode!(first)})
       end)
 
-      {task, upload} = reload(tenant, task, upload)
-      assert upload.status == :committed
-      assert {:ok, %{result: ^first}} = DocumentExtractionEvidence.verify(task, upload)
+      assert {:ok, job} = DocumentExtractionRetry.enqueue(tenant, task.id, ctx.actor)
+      assert :ok = DocumentExtractionWorker.perform(Repo.get!(Oban.Job, job.id))
+      {task, _upload} = reload(tenant, task, upload)
+      refute task.metadata["read_again_failed"]
     end
 
     test "a review closed meanwhile is neither read nor changed", ctx do

@@ -138,7 +138,9 @@ defmodule Backfill.Inbox.TaskGenerator do
          task.source_id == upload.id and task.status in [:open, :in_progress] do
       attrs = document_extraction_task_attrs(upload, extracted_data, extraction_evidence)
 
-      Inbox.update_task(task, Map.take(attrs, [:title, :description, :metadata]),
+      Inbox.update_task(
+        task,
+        attrs |> Map.take([:title, :description, :metadata]) |> Map.put(:status, :open),
         tenant: tenant_id,
         authorize?: false
       )

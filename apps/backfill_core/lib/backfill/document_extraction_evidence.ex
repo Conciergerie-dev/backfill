@@ -18,9 +18,11 @@ defmodule Backfill.DocumentExtractionEvidence do
   @schema_version 1
   @metadata_key "document_approval_evidence"
   @review_draft_key "review_draft"
+  @read_again_failed_key "read_again_failed"
   @task_envelope_keys [
     @metadata_key,
     @review_draft_key,
+    @read_again_failed_key,
     "document_approval_completion",
     "upload_id",
     "filename",
@@ -32,6 +34,9 @@ defmodule Backfill.DocumentExtractionEvidence do
 
   @doc "Returns the task metadata key holding saved review corrections."
   def review_draft_key, do: @review_draft_key
+
+  @doc "Fork: task metadata key set when the last re-read failed, the previous values being kept."
+  def read_again_failed_key, do: @read_again_failed_key
 
   @doc "Builds immutable extraction evidence around one structured result."
   def extraction(result, model, schema_digest, document_type_hint \\ nil)

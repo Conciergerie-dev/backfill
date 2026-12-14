@@ -14,7 +14,7 @@ defmodule Backfill.DocumentExtractor do
 
   require Logger
 
-  @extraction_schema_version 2
+  @extraction_schema_version 3
 
   @extraction_tool %{
     name: "extract_document_data",
@@ -219,7 +219,7 @@ defmodule Backfill.DocumentExtractor do
           type: "json_schema",
           json_schema: %{
             name: @extraction_tool.name,
-            schema: @extraction_tool.input_schema,
+            schema: request_schema(@extraction_tool.input_schema),
             strict: true
           }
         },
@@ -227,6 +227,33 @@ defmodule Backfill.DocumentExtractor do
       }
     )
   end
+
+  # Fork: Mistral skips most fields left optional, so each one is required and may be null.
+  defp request_schema(%{type: "object", properties: properties} = schema) do
+    required = Map.get(schema, :required, [])
+
+    properties =
+      Map.new(properties, fn {key, field} ->
+        field = request_schema(field)
+        {key, if(to_string(key) in required, do: field, else: nullable(field))}
+      end)
+
+    Map.merge(schema, %{
+      properties: properties,
+      required: Map.keys(properties),
+      additionalProperties: false
+    })
+  end
+
+  defp request_schema(%{type: "array", items: items} = schema),
+    do: %{schema | items: request_schema(items)}
+
+  defp request_schema(schema), do: schema
+
+  defp nullable(%{enum: values} = schema),
+    do: %{schema | type: [schema.type, "null"], enum: values ++ [nil]}
+
+  defp nullable(schema), do: %{schema | type: [schema.type, "null"]}
 
   defp annotation_prompt(nil), do: @system_prompt
 

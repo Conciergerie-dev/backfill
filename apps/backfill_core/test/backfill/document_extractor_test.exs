@@ -50,15 +50,52 @@ defmodule Backfill.DocumentExtractorTest do
       assert format["type"] == "json_schema"
       assert format["json_schema"]["name"] == "extract_document_data"
       schema = format["json_schema"]["schema"]
-      assert schema["required"] == ["document_type"]
       assert "invoice" in schema["properties"]["document_type"]["enum"]
-      assert schema["properties"]["confidence"]["enum"] == ["high", "medium", "low"]
+      assert schema["properties"]["confidence"]["enum"] == ["high", "medium", "low", nil]
       assert request["document_annotation_prompt"] =~ "financial document extraction"
 
       respond(conn, Jason.encode!(%{"document_type" => "unknown"}))
     end)
 
     assert {:ok, _} = DocumentExtractor.extract(path, content_type: "application/pdf")
+  end
+
+  # Left optional, the fields are simply not answered: a real invoice came back with 3 of them.
+  test "every field is requested, null when absent, down to the nested rows", %{path: path} do
+    Req.Test.expect(__MODULE__, fn conn ->
+      {:ok, body, conn} = Plug.Conn.read_body(conn)
+      schema = Jason.decode!(body)["document_annotation_format"]["json_schema"]["schema"]
+      rows = schema["properties"]["tax_breakdown"]
+
+      for object <- [schema, rows["items"], schema["properties"]["transactions"]["items"]] do
+        assert Enum.sort(object["required"]) == Enum.sort(Map.keys(object["properties"]))
+        assert object["additionalProperties"] == false
+      end
+
+      assert schema["properties"]["document_type"]["type"] == "string"
+      assert schema["properties"]["total_amount"]["type"] == ["number", "null"]
+      assert rows["type"] == ["array", "null"]
+      assert rows["items"]["properties"]["rate"]["type"] == ["number", "null"]
+
+      respond(
+        conn,
+        Jason.encode!(%{
+          "document_type" => "invoice",
+          "total_amount" => 123.3,
+          "due_date" => nil,
+          "vat_mention" => nil,
+          "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 102.75, "tax_amount" => nil}]
+        })
+      )
+    end)
+
+    assert DocumentExtractor.extract(path, content_type: "application/pdf") ==
+             {:ok,
+              %{
+                "document_type" => "invoice",
+                "total_amount" => 123.3,
+                "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 102.75}]
+              }}
   end
 
   test "the document type hint reaches the annotation prompt", %{path: path} do
@@ -130,9 +167,9 @@ defmodule Backfill.DocumentExtractorTest do
       schema = Jason.decode!(body)["document_annotation_format"]["json_schema"]["schema"]
 
       assert "quote" in schema["properties"]["document_type"]["enum"]
-      assert schema["properties"]["quote_number"]["type"] == "string"
-      assert schema["properties"]["quote_date"]["type"] == "string"
-      assert schema["properties"]["expiry_date"]["type"] == "string"
+      assert schema["properties"]["quote_number"]["type"] == ["string", "null"]
+      assert schema["properties"]["quote_date"]["type"] == ["string", "null"]
+      assert schema["properties"]["expiry_date"]["type"] == ["string", "null"]
       assert Jason.decode!(body)["document_annotation_prompt"] =~ "quote"
 
       respond(conn, Jason.encode!(%{"document_type" => "unknown"}))
@@ -148,14 +185,14 @@ defmodule Backfill.DocumentExtractorTest do
       schema = decoded["document_annotation_format"]["json_schema"]["schema"]
       breakdown = schema["properties"]["tax_breakdown"]
 
-      assert breakdown["type"] == "array"
+      assert breakdown["type"] == ["array", "null"]
 
       for key <- ~w(rate taxable_amount tax_amount) do
-        assert breakdown["items"]["properties"][key]["type"] == "number"
+        assert breakdown["items"]["properties"][key]["type"] == ["number", "null"]
       end
 
       assert schema["properties"]["vat_mention"]["enum"] ==
-               ["none", "reverse_charge", "not_applicable_293b", "exempt"]
+               ["none", "reverse_charge", "not_applicable_293b", "exempt", nil]
 
       assert decoded["document_annotation_prompt"] =~ "never invent a rate"
       assert decoded["document_annotation_prompt"] =~ "art. 293 B"

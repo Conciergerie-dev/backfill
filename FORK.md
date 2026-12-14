@@ -8,7 +8,7 @@ Fork AGPL de [backfill-io/backfill](https://github.com/backfill-io/backfill) qui
 
 ## Modifications
 
-1. Extraction des pièces par Mistral (point de terminaison UE) au lieu d'Anthropic.
+1. Extraction des pièces par Mistral (point de terminaison UE) au lieu d'Anthropic. Chaque champ du schéma est exigé et peut être `null` : laissés facultatifs, Mistral ne renvoyait que 3 champs sur une vraie facture (essai du 2026-12-14), et la fiche arrivait vide.
 2. Déposer une pièce par l'API (`POST /v1/documents`), idempotent sur une référence externe.
 3. Ouvrir une page sur une société par `?company=<tenant_id>`.
 4. Type « devis » à l'extraction ; valider une pièce comme facture fournisseur ou comme devis.

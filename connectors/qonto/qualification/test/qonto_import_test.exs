@@ -91,7 +91,7 @@ defmodule BackfillQonto.ImportTest do
     assert {:ok, _} =
              run(context, [account("acc-a"), account("acc-b")], fn
                %{"bank_account_id" => "acc-a"} = params ->
-                 assert params["settled_at_from"] == "2026-06-03T07:00:00.000Z"
+                 assert params["settled_at_from"] == "2026-05-27T08:00:00.000Z"
                  page([transaction("tx-2", credit())])
 
                %{"bank_account_id" => "acc-b"} = params ->
@@ -178,7 +178,14 @@ defmodule BackfillQonto.ImportTest do
                page([transaction("tx-1", %{"note" => "Note ajoutée après coup"})])
              end)
 
-    assert [again] = transactions(context)
+    renamed = account("acc-a", %{"name" => "Renommé", "status" => "closed", "balance_cents" => 0})
+    assert {:ok, _} = run(context, [renamed], fn _ -> page([transaction("tx-2", credit())]) end)
+    assert [%{name: "Compte acc-a", status: status} = kept] = accounts(context)
+    assert to_string(status) == "active"
+    assert Decimal.equal?(kept.current_balance, 0)
+    assert [%{source_id: "tx-1"}, %{source_id: "tx-2"}] = transactions(context)
+
+    assert [again, _later] = transactions(context)
     assert {again.id, again.status} == {pending.id, :posted}
     assert again.canonical_document_version_id == posted.version_id
     assert Ledger.list_journal_entries!(tenant: tenant.id, authorize?: false) == journals

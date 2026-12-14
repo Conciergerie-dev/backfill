@@ -10,7 +10,8 @@ defmodule BackfillQonto.Connector do
   Transactions are read one account after the other, oldest settlement first. The
   checkpoint holds the last settlement date of each account (`"settled"`) and,
   between two pages, the account, date filter and page in progress. Each run
-  reads again the last hour of an account; the host absorbs the duplicates.
+  reads the last week of an account again, for settlements Qonto shows late; the
+  host absorbs the duplicates.
   """
   @behaviour Backfill.Connectors.Contract
 
@@ -21,7 +22,7 @@ defmodule BackfillQonto.Connector do
   @per_page 100
   # Qonto refuses page * per_page beyond 10,000 results for one filter.
   @last_page 100
-  @overlap_seconds 3600
+  @overlap_seconds 7 * 24 * 3600
 
   @impl true
   def descriptor do
@@ -190,16 +191,16 @@ defmodule BackfillQonto.Connector do
     do: invalid(:invalid_config, "Unsupported Qonto checkpoint format.")
 
   defp start_account(account, settled, context) do
-    with {:ok, from} <- resume_date(settled[account], context["settled_start"]),
+    with {:ok, from} <- resume_date(settled[account], @overlap_seconds, context["settled_start"]),
          do: {:ok, %{settled: settled, account: account, from: from, page: 1}}
   end
 
-  defp resume_date(nil, start), do: {:ok, start}
+  defp resume_date(nil, _overlap, start), do: {:ok, start}
 
-  defp resume_date(settled_at, _start) do
+  defp resume_date(settled_at, overlap, _start) do
     case DateTime.from_iso8601(settled_at) do
       {:ok, datetime, _offset} ->
-        {:ok, datetime |> DateTime.add(-@overlap_seconds) |> DateTime.to_iso8601()}
+        {:ok, datetime |> DateTime.add(-overlap) |> DateTime.to_iso8601()}
 
       _invalid ->
         invalid(:invalid_config, "Unsupported Qonto checkpoint format.")
@@ -216,11 +217,8 @@ defmodule BackfillQonto.Connector do
       more? and position.page < @last_page ->
         {:ok, checkpoint(settled, position.account, position.from, position.page + 1)}
 
-      more? and last in [nil, position.from] ->
-        invalid(:invalid_payload, "Qonto pagination did not advance.")
-
       more? ->
-        {:ok, checkpoint(settled, position.account, last, 1)}
+        restart(position, settled, last)
 
       next = next_account(position.account, context) ->
         with {:ok, start} <- start_account(next, settled, context),
@@ -228,6 +226,15 @@ defmodule BackfillQonto.Connector do
 
       true ->
         {:ok, %{"settled" => settled}}
+    end
+  end
+
+  # One second back: Qonto does not say whether the date filter is inclusive.
+  defp restart(position, settled, last) do
+    with {:ok, from} <- resume_date(last, 1, nil) do
+      if from in [nil, position.from],
+        do: invalid(:invalid_payload, "Qonto pagination did not advance."),
+        else: {:ok, checkpoint(settled, position.account, from, 1)}
     end
   end
 

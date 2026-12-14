@@ -383,8 +383,7 @@ defmodule Backfill.Connectors.ImportsTest do
 
     for {field, value} <- [
           {"currency", "EUR"},
-          {"status", "closed"},
-          {"name", "Changed identity"}
+          {"account_type", "savings"}
         ] do
       changed_identity = put_in(balance_record, ["payload", field], value)
 
@@ -393,6 +392,17 @@ defmodule Backfill.Connectors.ImportsTest do
                  page([changed_identity], "must-not-commit")
                end)
     end
+
+    assert Banking.get_bank_account!(bank.id, tenant: tenant.id, authorize?: false) ==
+             refreshed_bank
+
+    renamed =
+      update_in(balance_record, ["payload"], fn payload ->
+        Map.merge(payload, %{"name" => "Renamed at the bank", "status" => "closed"})
+      end)
+
+    assert {:ok, _job} =
+             run(started_job(context), tenant, fn _ -> page([renamed], "balance-cursor") end)
 
     assert Banking.get_bank_account!(bank.id, tenant: tenant.id, authorize?: false) ==
              refreshed_bank

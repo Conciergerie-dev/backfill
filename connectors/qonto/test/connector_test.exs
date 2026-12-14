@@ -193,8 +193,8 @@ defmodule BackfillQonto.ConnectorTest do
       assert {:ok, _page} =
                Connector.fetch_page(context, @transactions, prepared, third.next_checkpoint)
 
-      # One hour before the last import, for transactions settled meanwhile.
-      assert_received {:request, _path, %{"settled_at_from" => "2026-06-03T07:00:00.000Z"}}
+      # A week before the last import, for settlements Qonto shows late.
+      assert_received {:request, _path, %{"settled_at_from" => "2026-05-27T08:00:00.000Z"}}
     end
 
     test "a resumed page keeps the date filter its numbering depends on" do
@@ -222,10 +222,10 @@ defmodule BackfillQonto.ConnectorTest do
       {:ok, page} = Connector.fetch_page(context, @transactions, prepared(), checkpoint)
       refute page.done?
 
-      assert %{"account" => "acc-a", "from" => "2026-06-02T12:00:00.500Z", "page" => 1} =
+      assert %{"account" => "acc-a", "from" => "2026-06-02T11:59:59.500Z", "page" => 1} =
                page.next_checkpoint
 
-      stuck = %{checkpoint | "from" => @card["settled_at"]}
+      stuck = %{checkpoint | "from" => "2026-06-02T11:59:59.500Z"}
 
       assert {:error, %Error{kind: :invalid_payload}} =
                Connector.fetch_page(context, @transactions, prepared(), stuck)

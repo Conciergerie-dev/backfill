@@ -19,7 +19,7 @@ Fork AGPL de [backfill-io/backfill](https://github.com/backfill-io/backfill) qui
 9. Relecture d'une pièce : bouton « Read Again » sur toute pièce encore à valider, et dans les actions de la sélection de l'Inbox (job d'extraction `reread`). Les valeurs en place restent, et la pièce reste validable, tant que la nouvelle lecture n'a pas réussi ; une pièce validée entre-temps n'est jamais réécrite. La pièce repasse à « Open » une fois lue ; après trois échecs aussi, avec un avertissement sur la fiche.
 10. Factures fournisseurs, actions de la sélection : « Post » (même commande que « Post Bill », facture par facture, après confirmation) à la place de « Mark Paid », bouton d'origine dont l'action était coupée.
 11. Pas de GitHub Actions : workflows, actions, Dependabot et `bin/actionlint` retirés. `mix backfill.check` ne demande plus Docker. À chaque fusion de la base amont, les retirer de nouveau.
-12. Connecteur Qonto (`connectors/qonto`, voir son README) : comptes et transactions réglées, par clé d'API. Le SDK gagne `auth_header` (`:bearer` par défaut, `:raw` : la clé seule dans `Authorization`, comme l'attend Qonto) ; Mercury inchangé.
+12. Connecteur Qonto (`connectors/qonto`, voir son README) : comptes et transactions réglées, par clé d'API. Le SDK gagne `auth_header` (`:bearer` par défaut, `:raw` : la clé seule dans `Authorization`, comme l'attend Qonto) ; Mercury inchangé. Un compte bancaire déjà comptabilisé puis renommé ou clos ne bloque plus les imports natifs : son nom et son statut restent, seul le solde est relevé.
 
 ## Variables d'environnement ajoutées
 

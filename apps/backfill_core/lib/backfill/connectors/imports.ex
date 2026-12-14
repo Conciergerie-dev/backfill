@@ -558,14 +558,19 @@ defmodule Backfill.Connectors.Imports do
   defp resolve_references(_item, _connection, _descriptor), do: {:error, error(:invalid_payload)}
 
   defp account_payload(payload, existing) do
-    identity_fields = ~w(institution_name institution_id name mask account_type currency status
-      import_start_date)a
+    identity_fields = ~w(institution_id mask account_type currency import_start_date)a
 
+    # A bank may rename or close an account, and an admin may rename it here: once
+    # transactions are posted, the stored label and status stay and only the balance moves.
+    label_fields = ~w(institution_name name status)a
     balance_fields = ~w(current_balance available_balance balance_as_of)a
-    same_identity? = Enum.all?(identity_fields, &same_account_field?(payload, existing, &1))
+    same? = fn fields -> Enum.all?(fields, &same_account_field?(payload, existing, &1)) end
+
+    same_identity? =
+      same?.(identity_fields) and (same?.(label_fields) or protected_account?(existing))
 
     cond do
-      same_identity? and Enum.all?(balance_fields, &same_account_field?(payload, existing, &1)) ->
+      same_identity? and same?.(balance_fields) ->
         {:duplicate, existing}
 
       same_identity? ->

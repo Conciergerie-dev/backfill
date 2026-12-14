@@ -19,6 +19,7 @@ defmodule BackfillWeb.Canonical.VendorBillLive do
   alias BackfillWeb.Live.Canonical.DocumentEditor
   import DocumentEditor, only: [is_line_editor_event: 1]
 
+  alias Backfill.ApprovalSettings
   alias Backfill.Contracts.Surface.VendorBillProjectionData
   alias Backfill.Contracts.Surface.VendorBillProjectionMetadata
   alias Backfill.Csv.ResourceExporter
@@ -381,15 +382,7 @@ defmodule BackfillWeb.Canonical.VendorBillLive do
   end
 
   defp apply_action(socket, record, action, message) do
-    opts = [
-      actor: socket.assigns[:actor],
-      actor_provenance: lifecycle_provenance(socket, record, action),
-      quarantine?: false
-    ]
-
-    result = VendorBillWorkflow.process(socket.assigns.tenant, record, opts)
-
-    case result do
+    case process_action(socket, record, action) do
       {:ok, updated} ->
         {:noreply,
          socket
@@ -400,6 +393,14 @@ defmodule BackfillWeb.Canonical.VendorBillLive do
       {:error, reason} ->
         {:noreply, put_flash(socket, :error, failure_message(action, reason))}
     end
+  end
+
+  defp process_action(socket, record, action) do
+    VendorBillWorkflow.process(socket.assigns.tenant, record,
+      actor: socket.assigns[:actor],
+      actor_provenance: lifecycle_provenance(socket, record, action),
+      quarantine?: false
+    )
   end
 
   defp failure_message(:post, %Ash.Error.Invalid{} = error), do: Exception.message(error)
@@ -462,18 +463,56 @@ defmodule BackfillWeb.Canonical.VendorBillLive do
     )
   end
 
-  defp execute_bulk_action(socket, action, _bills) when is_binary(action) do
-    case action do
-      "mark_paid" ->
-        socket
-        |> put_flash(
-          :error,
-          "Vendor bills must be paid through bill payment workflows; bulk status-only mark paid is disabled."
-        )
+  # Fork: each selected draft goes through the same command as its own "Post Bill" button.
+  # A payment needs an account and a date, so no bulk "Mark Paid" here: see "Pay Bill".
+  defp execute_bulk_action(socket, "post", bills) do
+    action = ApprovalSettings.submit_action(socket.assigns.tenant, "finance.vendor_bill")
+    results = Enum.map(bills, &post_bill(socket, &1.id, action))
+    done = Enum.count(results, &(&1 == :ok))
+    refusals = for {:refused, message} <- results, do: message
 
-      _ ->
-        socket
+    socket
+    |> assign(:vendor_bill_action_command_key, Ecto.UUID.generate())
+    |> load_bills()
+    |> put_flash(
+      if(refusals == [] and done > 0, do: :success, else: :error),
+      bulk_post_message(action, done, refusals, length(results) - done - length(refusals))
+    )
+  end
+
+  defp execute_bulk_action(socket, _action, _bills), do: socket
+
+  defp post_bill(socket, id, action) do
+    opts = [tenant: socket.assigns.tenant.id, actor: socket.assigns[:actor]]
+
+    with {:ok, bill} <- Procurement.get_canonical_vendor_bill(id, opts),
+         command when command != nil <- post_command(bill.approval_status, action),
+         {:ok, _posted} <- process_action(socket, bill, command) do
+      :ok
+    else
+      nil -> :skipped
+      {:error, reason} -> {:refused, failure_message(action, reason)}
     end
+  end
+
+  # A bill refused while posting stays pending approval: posting it again is approving it, only
+  # where no approval is required.
+  defp post_command(:draft, action), do: action
+  defp post_command(:pending_approval, :post), do: :approve
+  defp post_command(_status, _action), do: nil
+
+  defp bulk_post_message(action, done, refusals, skipped) do
+    verb = if action == :submit, do: "submitted for approval", else: "posted"
+    noun = if done == 1, do: "bill", else: "bills"
+
+    [
+      "#{done} #{noun} #{verb}",
+      refusals != [] &&
+        "#{length(refusals)} refused: #{refusals |> Enum.uniq() |> Enum.take(2) |> Enum.join(" ")}",
+      skipped > 0 && "#{skipped} skipped (already posted or void)"
+    ]
+    |> Enum.filter(& &1)
+    |> Enum.join("; ")
   end
 
   # ============================================================================

@@ -79,8 +79,7 @@ defmodule BackfillWeb.VendorBillMutationInventoryTest do
     refute source =~ "VendorBillWorkflow.void("
     refute source =~ "VendorBillWorkflow.update("
 
-    assert Enum.map(VendorBillListConfig.bulk_actions(), & &1.id) == ["mark_paid"]
-    assert source =~ "bulk status-only mark paid is disabled"
+    assert Enum.map(VendorBillListConfig.bulk_actions(), & &1.id) == ["post"]
   end
 
   test "the inventory classifies indirect and retired vendor bill mutation paths" do

@@ -556,23 +556,20 @@ defmodule BackfillWeb.Canonical.VendorBillLiveTest do
   describe "bulk actions" do
     setup [:create_multiple_bills]
 
-    test "triggers mark paid bulk action", %{conn: conn} do
+    test "offers no Mark Paid: a payment goes through Pay Bill", %{conn: conn, bills: [bill | _]} do
       {:ok, view, _html} = live(conn, ~p"/vendor-bills")
+      view |> render_hook("toggle_select", %{"id" => bill.id})
 
-      view |> render_hook("select_all", %{})
-      html = view |> render_hook("bulk_action:mark_paid", %{})
-
-      assert html =~ "Vendor Bills"
+      refute has_element?(view, "#bulk-action-mark_paid")
+      assert has_element?(view, "#bulk-action-post")
     end
 
     test "cancels bulk action", %{conn: conn} do
       {:ok, view, _html} = live(conn, ~p"/vendor-bills")
 
       view |> render_hook("select_all", %{})
-      view |> render_hook("bulk_action:mark_paid", %{})
-      html = view |> render_hook("cancel_bulk_action", %{})
-
-      assert html =~ "Vendor Bills"
+      assert render_hook(view, "bulk_action:post", %{}) =~ "Post 3 records?"
+      refute render_hook(view, "cancel_bulk_action", %{}) =~ "Post 3 records?"
     end
   end
 
@@ -651,6 +648,72 @@ defmodule BackfillWeb.Canonical.VendorBillLiveTest do
       conn: conn,
       tenant: tenant
     } do
+      create_posting_accounts(tenant)
+      bill = %{id: approve_extraction(tenant, "R-101", %{})}
+
+      {:ok, view, _html} = live(conn, ~p"/vendor-bills/#{bill.id}")
+      html = view |> element("[phx-click=submit_bill]") |> render_click()
+
+      assert html =~ "Choose whether this company deducts VAT"
+
+      # Submitted for approval, the bill is refused again at approval, with the same sentence.
+      if has_element?(view, "[phx-click=approve_bill]") do
+        html = view |> element("[phx-click=approve_bill]") |> render_click()
+        assert html =~ "Choose whether this company deducts VAT"
+      end
+    end
+
+    test "posts the selected drafts in one go and says what was left", %{
+      conn: conn,
+      tenant: tenant
+    } do
+      create_posting_accounts(tenant)
+      {:ok, bill: approved, vendor: _vendor} = create_bill(%{tenant: tenant})
+
+      no_vat = fn amount ->
+        %{
+          "total_amount" => amount,
+          "subtotal" => amount,
+          "tax_amount" => 0,
+          "tax_breakdown" => [],
+          "vat_mention" => "reverse_charge"
+        }
+      end
+
+      ready =
+        for {number, amount} <- [{"R-201", 40.0}, {"R-202", 75.0}],
+            do: approve_extraction(tenant, number, no_vat.(amount))
+
+      refused = approve_extraction(tenant, "R-203", %{})
+
+      {:ok, view, _html} = live(conn, ~p"/vendor-bills")
+
+      for id <- [approved.id, refused | ready],
+          do: render_hook(view, "toggle_select", %{"id" => id})
+
+      assert view |> element("#bulk-action-post") |> render_click() =~ "Post 4 records?"
+      html = render_hook(view, "confirm_bulk_action", %{})
+
+      assert html =~ "2 bills posted"
+      assert html =~ "1 refused"
+      assert html =~ "Choose whether this company deducts VAT"
+      assert html =~ "1 skipped (already posted or void)"
+
+      status = &TenantRecords.get!(tenant.id, VendorBill, &1).approval_status
+      assert Enum.map(ready, status) == [:approved, :approved]
+      assert status.(refused) == :pending_approval
+
+      # A refused bill waits for approval: once the setting is chosen, the same action posts it.
+      tenant |> Ecto.Changeset.change(vat_settings: %{"deduction" => "none"}) |> Repo.update!()
+      {:ok, view, _html} = live(conn, ~p"/vendor-bills")
+      render_hook(view, "toggle_select", %{"id" => refused})
+      view |> element("#bulk-action-post") |> render_click()
+
+      assert render_hook(view, "confirm_bulk_action", %{}) =~ "1 bill posted"
+      assert status.(refused) == :approved
+    end
+
+    defp create_posting_accounts(tenant) do
       for {code, type, sub, slot} <- [
             {"618", "expense", "expense", "expense"},
             {"401", "liability", "accounts_payable", "ap"}
@@ -672,7 +735,9 @@ defmodule BackfillWeb.Canonical.VendorBillLiveTest do
             actor: Backfill.Actor.system()
           )
       end
+    end
 
+    defp approve_extraction(tenant, number, changes) do
       client =
         Backfill.ApiClientsFixtures.api_client_fixture(%{
           tenant: tenant,
@@ -680,19 +745,27 @@ defmodule BackfillWeb.Canonical.VendorBillLiveTest do
         })
 
       {_task, upload} =
-        Backfill.DocumentReviewFixtures.document_task!(tenant, %{
-          "document_type" => "invoice",
-          "vendor_name" => "Le Bistrot",
-          "customer_name" => tenant.name,
-          "invoice_number" => "R-101",
-          "invoice_date" => Date.to_iso8601(Date.utc_today()),
-          "currency" => "USD",
-          "total_amount" => 32.5,
-          "subtotal" => 28.18,
-          "tax_amount" => 4.32,
-          "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 28.18, "tax_amount" => 4.32}],
-          "vat_mention" => "none"
-        })
+        Backfill.DocumentReviewFixtures.document_task!(
+          tenant,
+          Map.merge(
+            %{
+              "document_type" => "invoice",
+              "vendor_name" => "Le Bistrot",
+              "customer_name" => tenant.name,
+              "invoice_number" => number,
+              "invoice_date" => Date.to_iso8601(Date.utc_today()),
+              "currency" => "USD",
+              "total_amount" => 32.5,
+              "subtotal" => 28.18,
+              "tax_amount" => 4.32,
+              "tax_breakdown" => [
+                %{"rate" => 20, "taxable_amount" => 28.18, "tax_amount" => 4.32}
+              ],
+              "vat_mention" => "none"
+            },
+            changes
+          )
+        )
 
       actor =
         Backfill.Actor.for_api_client(client.tenant,
@@ -706,18 +779,7 @@ defmodule BackfillWeb.Canonical.VendorBillLiveTest do
       {:ok, %{record_id: bill_id}} =
         Backfill.Documents.Approval.approve(tenant, upload, actor, request)
 
-      bill = %{id: bill_id}
-
-      {:ok, view, _html} = live(conn, ~p"/vendor-bills/#{bill.id}")
-      html = view |> element("[phx-click=submit_bill]") |> render_click()
-
-      assert html =~ "Choose whether this company deducts VAT"
-
-      # Submitted for approval, the bill is refused again at approval, with the same sentence.
-      if has_element?(view, "[phx-click=approve_bill]") do
-        html = view |> element("[phx-click=approve_bill]") |> render_click()
-        assert html =~ "Choose whether this company deducts VAT"
-      end
+      bill_id
     end
   end
 end

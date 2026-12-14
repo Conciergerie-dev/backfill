@@ -85,10 +85,11 @@ defmodule BackfillWeb.ListConfigs.VendorBillListConfig do
   def bulk_actions do
     [
       %{
-        id: "mark_paid",
-        label: "Mark Paid",
+        id: "post",
+        label: "Post",
         icon: "hero-check-circle",
-        dangerous?: false
+        dangerous?: false,
+        requires_input?: true
       }
     ]
   end

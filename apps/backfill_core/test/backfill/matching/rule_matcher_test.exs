@@ -273,6 +273,89 @@ defmodule Backfill.Matching.RuleMatcherTest do
       {:ok, matched} = RuleMatcher.find_matching_rule(txn, tenant)
       assert matched.id == high_priority.id
     end
+
+    test "an outflow rule never matches money coming in", %{
+      tenant: tenant,
+      bank_account: bank_account
+    } do
+      _expense_rule = direction_rule!(tenant, "Owner pay", "expense", 10)
+
+      txn =
+        create_bank_transaction!(tenant, bank_account,
+          merchant_name: "NICOLAS KEMPF",
+          amount: Decimal.new("2000.00")
+        )
+
+      assert {:ok, nil} = RuleMatcher.find_matching_rule(txn, tenant)
+    end
+
+    test "an inflow rule never matches money going out", %{
+      tenant: tenant,
+      bank_account: bank_account
+    } do
+      _deposit_rule = direction_rule!(tenant, "Owner contribution", "transfer_in", 10)
+
+      txn =
+        create_bank_transaction!(tenant, bank_account,
+          merchant_name: "NICOLAS KEMPF",
+          amount: Decimal.new("-4000.00")
+        )
+
+      assert {:ok, nil} = RuleMatcher.find_matching_rule(txn, tenant)
+    end
+
+    test "the same pattern picks the rule whose direction fits the amount", %{
+      tenant: tenant,
+      bank_account: bank_account
+    } do
+      expense_rule = direction_rule!(tenant, "Owner pay", "expense", 10)
+      transfer_in_rule = direction_rule!(tenant, "Owner contribution", "transfer_in", 0)
+
+      outflow =
+        create_bank_transaction!(tenant, bank_account,
+          merchant_name: "NICOLAS KEMPF",
+          amount: Decimal.new("-4000.00")
+        )
+
+      inflow =
+        create_bank_transaction!(tenant, bank_account,
+          merchant_name: "NICOLAS KEMPF",
+          amount: Decimal.new("2000.00")
+        )
+
+      assert {:ok, %{id: out_id}} = RuleMatcher.find_matching_rule(outflow, tenant)
+      assert out_id == expense_rule.id
+      assert {:ok, %{id: in_id}} = RuleMatcher.find_matching_rule(inflow, tenant)
+      assert in_id == transfer_in_rule.id
+    end
+
+    test "a refund rule matches money coming in", %{tenant: tenant, bank_account: bank_account} do
+      refund_rule = direction_rule!(tenant, "Amazon refund", "refund", 0)
+
+      txn =
+        create_bank_transaction!(tenant, bank_account,
+          merchant_name: "NICOLAS KEMPF",
+          amount: Decimal.new("20.79")
+        )
+
+      assert {:ok, %{id: id}} = RuleMatcher.find_matching_rule(txn, tenant)
+      assert id == refund_rule.id
+    end
+  end
+
+  defp direction_rule!(tenant, name, type, priority) do
+    Banking.create_bank_transaction_rule!(
+      %{
+        name: name,
+        tenant_id: tenant.id,
+        rule_type: "merchant",
+        merchant_pattern: "nicolas kempf",
+        transaction_type: type,
+        priority: priority,
+        enabled: true
+      },
+      tenant: tenant.id
+    )
   end
 
   describe "apply_rule/3" do

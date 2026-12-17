@@ -181,6 +181,98 @@ defmodule BackfillWeb.BankTransactionRuleLiveTest do
     end
   end
 
+  describe "rule accounts by transaction type" do
+    setup %{tenant: tenant} do
+      {:ok, partner} =
+        Ledger.create_canonical_account(
+          %{
+            tenant_id: tenant.id,
+            source_system: "manual",
+            source_id: "liab-rule-#{System.unique_integer([:positive])}",
+            name: "Associés - comptes courants",
+            code: "455",
+            type: "liability"
+          },
+          tenant: tenant.id
+        )
+
+      %{partner: partner}
+    end
+
+    test "a transfer rule offers balance sheet accounts and keeps only the transfer account", %{
+      conn: conn,
+      tenant: tenant,
+      partner: partner,
+      expense_account: expense
+    } do
+      {:ok, view, _html} = live(conn, ~p"/banking/rules/new")
+
+      view
+      |> form("form", %{"rule" => %{"name" => "Apport", "transaction_type" => "transfer_in"}})
+      |> render_change()
+
+      assert has_element?(view, "#transfer-account-select")
+      refute has_element?(view, "#expense-account-select")
+
+      offered = :sys.get_state(view.pid).socket.assigns.transfer_account_options
+      assert Enum.any?(offered, &(&1.id == partner.id))
+
+      send(view.pid, {"transfer_account_selected", %{id: partner.id, name: partner.name}})
+
+      view
+      |> form("form", %{
+        "rule" => %{
+          "name" => "Apport",
+          "merchant_pattern" => "NICOLAS KEMPF",
+          "transaction_type" => "transfer_in",
+          "priority" => "0"
+        }
+      })
+      |> render_submit(%{"rule" => %{"expense_account_id" => expense.id}})
+
+      assert {_path, _flash} = assert_redirect(view)
+
+      {:ok, [rule]} = Banking.list_bank_transaction_rules(tenant: tenant.id)
+      assert rule.transfer_account_id == partner.id
+      assert is_nil(rule.expense_account_id)
+      assert is_nil(rule.revenue_account_id)
+    end
+
+    test "a refund rule keeps the expense account it gives money back to", %{
+      conn: conn,
+      tenant: tenant,
+      expense_account: expense
+    } do
+      {:ok, view, _html} = live(conn, ~p"/banking/rules/new")
+
+      view
+      |> form("form", %{"rule" => %{"name" => "Remboursement", "transaction_type" => "refund"}})
+      |> render_change()
+
+      assert has_element?(view, "#expense-account-select")
+      refute has_element?(view, "#revenue-account-select")
+
+      send(view.pid, {"expense_account_selected", %{id: expense.id, name: expense.name}})
+
+      view
+      |> form("form", %{
+        "rule" => %{
+          "name" => "Remboursement",
+          "merchant_pattern" => "AMAZON",
+          "transaction_type" => "refund",
+          "priority" => "0"
+        }
+      })
+      |> render_submit()
+
+      assert {_path, _flash} = assert_redirect(view)
+
+      {:ok, [rule]} = Banking.list_bank_transaction_rules(tenant: tenant.id)
+      assert rule.expense_account_id == expense.id
+      assert is_nil(rule.revenue_account_id)
+    end
+  end
+
   describe "rule form validation" do
     test "validate event updates form state", %{conn: conn} do
       {:ok, view, _html} = live(conn, ~p"/banking/rules/new")

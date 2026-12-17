@@ -10,6 +10,7 @@ defmodule BackfillWeb.BankTransactionRuleLive do
 
   alias Backfill.Domains.Banking
   alias Backfill.Domains.Ledger
+  alias BackfillWeb.BankAccountsLive.Data
   alias BackfillWeb.Components.ListPage
   alias BackfillWeb.Components.SearchableSelect
   alias BackfillWeb.Helpers.AccountOptions
@@ -39,6 +40,8 @@ defmodule BackfillWeb.BankTransactionRuleLive do
         |> assign(:revenue_account_groups, [])
         |> assign(:selected_expense_account_id, nil)
         |> assign(:selected_revenue_account_id, nil)
+        |> assign(:transfer_account_options, [])
+        |> assign(:selected_transfer_account_id, nil)
         |> assign(:editing_rule, nil)
         |> assign(:form, nil)
         |> assign(:submitting, false)
@@ -72,6 +75,7 @@ defmodule BackfillWeb.BankTransactionRuleLive do
           |> assign(:page_title, "New Rule")
           |> assign(:selected_expense_account_id, nil)
           |> assign(:selected_revenue_account_id, nil)
+          |> assign(:selected_transfer_account_id, nil)
 
         :edit ->
           load_rule_for_edit(socket, params["id"])
@@ -94,6 +98,8 @@ defmodule BackfillWeb.BankTransactionRuleLive do
             revenue_account_groups={@revenue_account_groups}
             selected_expense_account_id={@selected_expense_account_id}
             selected_revenue_account_id={@selected_revenue_account_id}
+            transfer_account_options={@transfer_account_options}
+            selected_transfer_account_id={@selected_transfer_account_id}
             submitting={@submitting}
             live_action={@live_action}
           />
@@ -194,6 +200,12 @@ defmodule BackfillWeb.BankTransactionRuleLive do
                         {rule.revenue_account.code} {rule.revenue_account.name}
                       </span>
                     <% end %>
+                    <%= if rule.transfer_account do %>
+                      <span class="text-base-content/30"> &rarr; </span>
+                      <span class="text-xs text-base-content/60">
+                        {rule.transfer_account.code} {rule.transfer_account.name}
+                      </span>
+                    <% end %>
                   </div>
                   <%= if rule.category do %>
                     <div class="text-xs text-base-content/40">{rule.category}</div>
@@ -266,6 +278,8 @@ defmodule BackfillWeb.BankTransactionRuleLive do
   attr(:revenue_account_groups, :list, default: [])
   attr(:selected_expense_account_id, :string, default: nil)
   attr(:selected_revenue_account_id, :string, default: nil)
+  attr(:transfer_account_options, :list, default: [])
+  attr(:selected_transfer_account_id, :string, default: nil)
   attr(:submitting, :boolean, default: false)
   attr(:live_action, :atom, required: true)
 
@@ -434,7 +448,7 @@ defmodule BackfillWeb.BankTransactionRuleLive do
               />
             </div>
 
-            <%= if @form[:transaction_type].value in ["expense", "bank_fee"] do %>
+            <%= if @form[:transaction_type].value in ["expense", "bank_fee", "refund"] do %>
               <div>
                 <label class="block text-sm font-medium text-base-content/70 mb-1">
                   Expense Account
@@ -452,7 +466,26 @@ defmodule BackfillWeb.BankTransactionRuleLive do
               </div>
             <% end %>
 
-            <%= if @form[:transaction_type].value in ["deposit", "refund"] do %>
+            <%= if @form[:transaction_type].value in ["transfer_in", "transfer_out", "credit_card_payment"] do %>
+              <div>
+                <label class="block text-sm font-medium text-base-content/70 mb-1">
+                  {if @form[:transaction_type].value == "transfer_in",
+                    do: "Transfer From",
+                    else: "Transfer To"}
+                </label>
+                <.live_component
+                  module={SearchableSelect}
+                  id="transfer-account-select"
+                  name="rule[transfer_account_id]"
+                  value={@selected_transfer_account_id}
+                  options={@transfer_account_options}
+                  placeholder="Search balance sheet accounts..."
+                  on_select="transfer_account_selected"
+                />
+              </div>
+            <% end %>
+
+            <%= if @form[:transaction_type].value == "deposit" do %>
               <div>
                 <label class="block text-sm font-medium text-base-content/70 mb-1">
                   Income Account
@@ -520,6 +553,12 @@ defmodule BackfillWeb.BankTransactionRuleLive do
   def handle_info({"revenue_account_selected", %{id: id}}, socket) do
     account_id = if id == "", do: nil, else: id
     {:noreply, assign(socket, :selected_revenue_account_id, account_id)}
+  end
+
+  @impl true
+  def handle_info({"transfer_account_selected", %{id: id}}, socket) do
+    account_id = if id == "", do: nil, else: id
+    {:noreply, assign(socket, :selected_transfer_account_id, account_id)}
   end
 
   @impl true
@@ -634,7 +673,9 @@ defmodule BackfillWeb.BankTransactionRuleLive do
       case Banking.list_bank_transaction_rules(tenant: tenant.id) do
         {:ok, rules} ->
           rules
-          |> Ash.load!([:expense_account, :revenue_account], tenant: tenant.id)
+          |> Ash.load!([:expense_account, :revenue_account, :transfer_account],
+            tenant: tenant.id
+          )
           |> Enum.sort_by(& &1.priority, :desc)
 
         {:error, _} ->
@@ -673,7 +714,26 @@ defmodule BackfillWeb.BankTransactionRuleLive do
     expense_groups = AccountOptions.grouped_account_options(expense_accounts)
     revenue_groups = AccountOptions.grouped_account_options(revenue_accounts)
 
+    balance_sheet_accounts =
+      Enum.flat_map(~w(asset liability equity), fn type ->
+        case Ledger.list_accounts_by_type(type, tenant: tenant.id) do
+          {:ok, accounts} -> accounts
+          {:error, _} -> []
+        end
+      end)
+
+    transfer_options =
+      balance_sheet_accounts
+      |> Data.transfer_accounts(nil)
+      |> Enum.map(fn account ->
+        %{
+          id: account.id,
+          name: Enum.join(Enum.reject([account.code, account.name], &is_nil/1), " ")
+        }
+      end)
+
     socket
+    |> assign(:transfer_account_options, transfer_options)
     |> assign(:bank_accounts, bank_accounts)
     |> assign(:expense_account_groups, expense_groups)
     |> assign(:revenue_account_groups, revenue_groups)
@@ -695,6 +755,7 @@ defmodule BackfillWeb.BankTransactionRuleLive do
           "transaction_type" => rule.transaction_type || "",
           "expense_account_id" => rule.expense_account_id,
           "revenue_account_id" => rule.revenue_account_id,
+          "transfer_account_id" => rule.transfer_account_id,
           "category" => rule.category || ""
         }
 
@@ -704,6 +765,7 @@ defmodule BackfillWeb.BankTransactionRuleLive do
         |> assign(:page_title, "Edit Rule • #{rule.name}")
         |> assign(:selected_expense_account_id, rule.expense_account_id)
         |> assign(:selected_revenue_account_id, rule.revenue_account_id)
+        |> assign(:selected_transfer_account_id, rule.transfer_account_id)
 
       {:error, _} ->
         socket
@@ -713,44 +775,40 @@ defmodule BackfillWeb.BankTransactionRuleLive do
   end
 
   defp create_rule(tenant, params, actor) do
-    attrs = %{
-      tenant_id: tenant.id,
-      name: params["name"],
-      priority: parse_integer(params["priority"]),
-      bank_account_id: if(params["bank_account_id"] != "", do: params["bank_account_id"]),
-      merchant_pattern: params["merchant_pattern"],
-      description_pattern:
-        if(params["description_pattern"] != "", do: params["description_pattern"]),
-      min_amount: parse_decimal(params["min_amount"]),
-      max_amount: parse_decimal(params["max_amount"]),
-      transaction_type: params["transaction_type"],
-      expense_account_id:
-        if(params["expense_account_id"] != "", do: params["expense_account_id"]),
-      revenue_account_id:
-        if(params["revenue_account_id"] != "", do: params["revenue_account_id"]),
-      category: if(params["category"] != "", do: params["category"])
-    }
+    attrs =
+      %{
+        tenant_id: tenant.id,
+        name: params["name"],
+        priority: parse_integer(params["priority"]),
+        bank_account_id: if(params["bank_account_id"] != "", do: params["bank_account_id"]),
+        merchant_pattern: params["merchant_pattern"],
+        description_pattern:
+          if(params["description_pattern"] != "", do: params["description_pattern"]),
+        min_amount: parse_decimal(params["min_amount"]),
+        max_amount: parse_decimal(params["max_amount"]),
+        transaction_type: params["transaction_type"],
+        category: if(params["category"] != "", do: params["category"])
+      }
+      |> Map.merge(account_attrs(params))
 
     Banking.create_bank_transaction_rule(attrs, tenant: tenant.id, actor: actor)
   end
 
   defp update_rule(tenant, rule, params, actor) do
-    attrs = %{
-      name: params["name"],
-      priority: parse_integer(params["priority"]),
-      bank_account_id: if(params["bank_account_id"] != "", do: params["bank_account_id"]),
-      merchant_pattern: params["merchant_pattern"],
-      description_pattern:
-        if(params["description_pattern"] != "", do: params["description_pattern"]),
-      min_amount: parse_decimal(params["min_amount"]),
-      max_amount: parse_decimal(params["max_amount"]),
-      transaction_type: params["transaction_type"],
-      expense_account_id:
-        if(params["expense_account_id"] != "", do: params["expense_account_id"]),
-      revenue_account_id:
-        if(params["revenue_account_id"] != "", do: params["revenue_account_id"]),
-      category: if(params["category"] != "", do: params["category"])
-    }
+    attrs =
+      %{
+        name: params["name"],
+        priority: parse_integer(params["priority"]),
+        bank_account_id: if(params["bank_account_id"] != "", do: params["bank_account_id"]),
+        merchant_pattern: params["merchant_pattern"],
+        description_pattern:
+          if(params["description_pattern"] != "", do: params["description_pattern"]),
+        min_amount: parse_decimal(params["min_amount"]),
+        max_amount: parse_decimal(params["max_amount"]),
+        transaction_type: params["transaction_type"],
+        category: if(params["category"] != "", do: params["category"])
+      }
+      |> Map.merge(account_attrs(params))
 
     Banking.update_bank_transaction_rule(rule, attrs, tenant: tenant.id, actor: actor)
   end
@@ -758,6 +816,32 @@ defmodule BackfillWeb.BankTransactionRuleLive do
   # ============================================================================
   # Helpers
   # ============================================================================
+
+  # A rule keeps only the account its transaction type posts to, so switching the
+  # type never leaves a stale account behind (refunds credit the expense account).
+  defp account_attrs(params) do
+    blank = %{expense_account_id: nil, revenue_account_id: nil, transfer_account_id: nil}
+
+    field =
+      case params["transaction_type"] do
+        type when type in ["expense", "bank_fee", "refund"] ->
+          :expense_account_id
+
+        "deposit" ->
+          :revenue_account_id
+
+        type when type in ["transfer_in", "transfer_out", "credit_card_payment"] ->
+          :transfer_account_id
+
+        _ ->
+          nil
+      end
+
+    case field && params[Atom.to_string(field)] do
+      id when is_binary(id) and id != "" -> Map.put(blank, field, id)
+      _ -> blank
+    end
+  end
 
   defp default_form_data do
     %{
@@ -771,6 +855,7 @@ defmodule BackfillWeb.BankTransactionRuleLive do
       "transaction_type" => "expense",
       "expense_account_id" => nil,
       "revenue_account_id" => nil,
+      "transfer_account_id" => nil,
       "category" => ""
     }
   end

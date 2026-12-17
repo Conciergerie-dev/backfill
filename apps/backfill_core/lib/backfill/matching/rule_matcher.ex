@@ -188,7 +188,8 @@ defmodule Backfill.Matching.RuleMatcher do
     matches_merchant?(rule, txn) and
       matches_description?(rule, txn) and
       matches_amount?(rule, txn) and
-      matches_bank_account?(rule, txn)
+      matches_bank_account?(rule, txn) and
+      matches_direction?(rule, txn)
   end
 
   defp matches?(%BankTransactionRule{rule_type: _other}, _txn) do
@@ -244,6 +245,22 @@ defmodule Backfill.Matching.RuleMatcher do
 
     min_ok and max_ok
   end
+
+  # A rule sets the transaction type: it must never turn money coming in into an
+  # expense, nor money going out into a deposit. Amounts are signed as on a bank
+  # statement (positive = money in).
+  @outflow_types ~w(expense bank_fee transfer_out credit_card_charge)
+  @inflow_types ~w(deposit refund transfer_in credit_card_credit)
+
+  defp matches_direction?(%{transaction_type: type}, %{amount: %Decimal{} = amount}) do
+    cond do
+      type in @outflow_types -> Decimal.negative?(amount)
+      type in @inflow_types -> not Decimal.negative?(amount)
+      true -> true
+    end
+  end
+
+  defp matches_direction?(_rule, _txn), do: true
 
   defp matches_bank_account?(%{bank_account_id: nil}, _txn), do: true
 

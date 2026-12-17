@@ -20,6 +20,7 @@ Fork AGPL de [backfill-io/backfill](https://github.com/backfill-io/backfill) qui
 10. Factures fournisseurs, actions de la sélection : « Post » (même commande que « Post Bill », facture par facture, après confirmation) à la place de « Mark Paid », bouton d'origine dont l'action était coupée.
 11. Pas de GitHub Actions : workflows, actions, Dependabot et `bin/actionlint` retirés. `mix backfill.check` ne demande plus Docker. À chaque fusion de la base amont, les retirer de nouveau.
 12. Connecteur Qonto (`connectors/qonto`, voir son README) : comptes et transactions réglées, par clé d'API. Le SDK gagne `auth_header` (`:bearer` par défaut, `:raw` : la clé seule dans `Authorization`, comme l'attend Qonto) ; Mercury inchangé. Un compte bancaire déjà comptabilisé puis renommé ou clos ne bloque plus les imports natifs : son nom et son statut restent, seul le solde est relevé.
+13. Règles et virements vers le bilan : une règle ne s'applique qu'aux opérations de son sens (dépense, frais, virement sortant : argent qui sort ; dépôt, remboursement, virement entrant : argent qui entre), si bien qu'un même motif peut porter une règle par sens. Le formulaire des règles propose un compte de bilan pour les virements (compte courant d'associé, prêt intra-groupe, placements…) et le compte de charge pour un remboursement ; seul le compte du type choisi est gardé. Le détail d'une transaction et la catégorisation groupée proposent les mêmes comptes de bilan pour un virement.
 
 ## Variables d'environnement ajoutées
 

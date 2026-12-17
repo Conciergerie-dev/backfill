@@ -455,4 +455,41 @@ defmodule BackfillWeb.BankAccountsLive.DataTest do
       assert Map.has_key?(txn, :linked_bank_transfer)
     end
   end
+
+  describe "transfer_accounts/2" do
+    defp account(id, code, type, opts \\ []) do
+      %{
+        id: id,
+        code: code,
+        name: "#{code} #{id}",
+        account_type: type,
+        sub_type: Keyword.get(opts, :sub_type),
+        slot: Keyword.get(opts, :slot),
+        active: Keyword.get(opts, :active, true)
+      }
+    end
+
+    test "offers balance sheet accounts, bank accounts first, never the current bank's own account" do
+      accounts = [
+        account("own", "512", "asset", sub_type: "bank", slot: "bank"),
+        account("card", "5121", "asset", sub_type: "bank"),
+        account("group", "451", "asset", sub_type: "other_current_asset"),
+        account("partner", "455", "liability", sub_type: "other_current_liability"),
+        account("capital", "101", "equity", sub_type: "owner_equity"),
+        account("group", "451", "asset", sub_type: "other_current_asset")
+      ]
+
+      assert Enum.map(Data.transfer_accounts(accounts, "own"), & &1.id) ==
+               ["card", "capital", "group", "partner"]
+    end
+
+    test "leaves inactive accounts out" do
+      accounts = [
+        account("old", "455", "liability", active: false),
+        account("partner", "4551", "liability")
+      ]
+
+      assert Enum.map(Data.transfer_accounts(accounts, nil), & &1.id) == ["partner"]
+    end
+  end
 end

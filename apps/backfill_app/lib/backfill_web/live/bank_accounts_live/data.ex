@@ -424,8 +424,7 @@ defmodule BackfillWeb.BankAccountsLive.Data do
     {:ok, revenue_accounts} =
       Ledger.list_accounts_by_type("revenue", tenant: tenant.id, actor: actor)
 
-    # Load GL accounts for transfers (bank accounts and credit cards from COA)
-    # Use slot-based filtering as it's more reliably set than sub_type
+    # Slots are set more reliably than sub_type on bank and card accounts.
     slotted_accounts =
       Ledger.list_canonical_accounts!(
         query: [filter: [slot: [in: ["bank", "credit_card"]]]],
@@ -433,25 +432,21 @@ defmodule BackfillWeb.BankAccountsLive.Data do
         actor: actor
       )
 
-    # Also include asset/liability accounts with bank/credit_card sub_type as fallback
     {:ok, asset_accounts} = Ledger.list_accounts_by_type("asset", tenant: tenant.id, actor: actor)
 
     {:ok, liability_accounts} =
       Ledger.list_accounts_by_type("liability", tenant: tenant.id, actor: actor)
 
-    bank_gl_accounts = Enum.filter(asset_accounts, &(&1.sub_type == "bank"))
-    credit_card_gl_accounts = Enum.filter(liability_accounts, &(&1.sub_type == "credit_card"))
+    {:ok, equity_accounts} =
+      Ledger.list_accounts_by_type("equity", tenant: tenant.id, actor: actor)
 
-    # Combine and exclude current account's GL account if linked
     current_gl_account_id = current_account && current_account.gl_account_id
 
     transfer_accounts =
-      (slotted_accounts ++ bank_gl_accounts ++ credit_card_gl_accounts)
-      |> Enum.uniq_by(& &1.id)
-      |> Enum.filter(fn acct ->
-        is_nil(current_gl_account_id) || acct.id != current_gl_account_id
-      end)
-      |> Enum.sort_by(& &1.name)
+      transfer_accounts(
+        slotted_accounts ++ asset_accounts ++ liability_accounts ++ equity_accounts,
+        current_gl_account_id
+      )
 
     # Keep cash movements in the transfer flow, while allowing purchases to be capitalized.
     purchase_assets =
@@ -464,6 +459,22 @@ defmodule BackfillWeb.BankAccountsLive.Data do
     |> Phoenix.Component.assign(:expense_accounts, expense_accounts ++ purchase_assets)
     |> Phoenix.Component.assign(:revenue_accounts, revenue_accounts)
     |> Phoenix.Component.assign(:transfer_accounts, transfer_accounts)
+  end
+
+  @doc """
+  Balance sheet accounts a transfer can move money to or from: other banks and
+  cards first, then loans, partner current accounts, equity and investments.
+  The current bank's own GL account is never offered.
+  """
+  def transfer_accounts(accounts, current_gl_account_id) do
+    accounts
+    |> Enum.uniq_by(& &1.id)
+    |> Enum.filter(&(&1.active and &1.id != current_gl_account_id))
+    |> Enum.sort_by(&{not bank_or_card?(&1), &1.code || "", &1.name || ""})
+  end
+
+  defp bank_or_card?(account) do
+    account.sub_type in ["bank", "credit_card"] or account.slot in ["bank", "credit_card"]
   end
 
   @doc """

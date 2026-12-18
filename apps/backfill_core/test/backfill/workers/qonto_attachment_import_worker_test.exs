@@ -4,8 +4,63 @@ defmodule Backfill.Workers.QontoAttachmentImportWorkerTest do
   use Backfill.DataCase, async: false
   use Oban.Testing, repo: Backfill.Repo
 
+  import Ecto.Query
+
+  alias Backfill.Connectors.{Error, Registry}
+  alias Backfill.Documents.{Deposit, QontoAttachments}
+  alias Backfill.Domains.Platform
+  alias Backfill.Repo
+  alias Backfill.Resources.Finance.{BankAccount, BankTransaction}
   alias Backfill.TenantsFixtures
+  alias Backfill.Test.QontoStubConnector, as: StubQontoConnector
   alias Backfill.Workers.QontoAttachmentImportWorker
+
+  @pdf "%PDF-1.4\nJustificatif tardif\n"
+
+  setup do
+    original_registry = Application.get_env(:backfill_core, Registry, [])
+    original_mistral = Application.get_env(:backfill, Backfill.MistralClient)
+    original_qonto_attachments = Application.get_env(:backfill_core, QontoAttachments)
+
+    Application.put_env(:backfill_core, Registry, [
+      {StubQontoConnector,
+       package_digest: String.duplicate("b", 64), source_revision: "qonto-stub"}
+    ])
+
+    Application.put_env(:backfill, Backfill.MistralClient, api_key: "synthetic-key")
+
+    Application.put_env(:backfill_core, QontoAttachments,
+      req_options: [plug: {Req.Test, __MODULE__}]
+    )
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      Plug.Conn.send_resp(conn, 200, @pdf <> conn.request_path)
+    end)
+
+    start_supervised!(%{
+      id: StubQontoConnector,
+      start:
+        {Agent, :start_link,
+         [
+           fn -> %{calls: [], responder: fn _source_id -> {:ok, []} end} end,
+           [name: StubQontoConnector]
+         ]}
+    })
+
+    on_exit(fn ->
+      Application.put_env(:backfill_core, Registry, original_registry)
+
+      if original_mistral,
+        do: Application.put_env(:backfill, Backfill.MistralClient, original_mistral),
+        else: Application.delete_env(:backfill, Backfill.MistralClient)
+
+      if original_qonto_attachments,
+        do: Application.put_env(:backfill_core, QontoAttachments, original_qonto_attachments),
+        else: Application.delete_env(:backfill_core, QontoAttachments)
+    end)
+
+    :ok
+  end
 
   test "the cross-tenant run enqueues one job per tenant" do
     tenant = TenantsFixtures.tenant_fixture()
@@ -13,9 +68,252 @@ defmodule Backfill.Workers.QontoAttachmentImportWorkerTest do
     assert_enqueued(worker: QontoAttachmentImportWorker, args: %{"tenant_id" => tenant.id})
   end
 
+  test "the cross-tenant recheck run enqueues one recheck job per tenant" do
+    tenant = TenantsFixtures.tenant_fixture()
+    assert :ok = perform_job(QontoAttachmentImportWorker, %{all_tenants: true, mode: "recheck"})
+
+    assert_enqueued(
+      worker: QontoAttachmentImportWorker,
+      args: %{"tenant_id" => tenant.id, "mode" => "recheck"}
+    )
+  end
+
   test "a tenant without a Qonto connection has nothing to bring in" do
     tenant = TenantsFixtures.tenant_fixture()
     assert :ok = perform_job(QontoAttachmentImportWorker, %{tenant_id: tenant.id})
     refute_enqueued(worker: QontoAttachmentImportWorker, args: %{"tenant_id" => tenant.id})
+
+    assert :ok =
+             perform_job(QontoAttachmentImportWorker, %{tenant_id: tenant.id, mode: "recheck"})
+
+    refute_enqueued(
+      worker: QontoAttachmentImportWorker,
+      args: %{"tenant_id" => tenant.id, "mode" => "recheck"}
+    )
+  end
+
+  test "recheck paginates in batches of 25 spaced 60s apart, imports late attachments without mutating posted rows, and stops cleanly" do
+    {tenant, account} = qonto_tenant!()
+    base = DateTime.add(DateTime.utc_now(), -10, :day)
+
+    txns =
+      for idx <- 1..27 do
+        status =
+          case idx do
+            3 -> :posted
+            26 -> :reconciled
+            _ -> :pending
+          end
+
+        transaction!(tenant, account, "tx-#{idx}", DateTime.add(base, -idx * 60, :second),
+          status: status
+        )
+      end
+
+    posted_txn = Enum.at(txns, 2)
+    reconciled_txn = Enum.at(txns, 25)
+    batch1_last = Enum.at(txns, 24)
+
+    set_responder(fn
+      "tx-3" -> {:ok, [attachment("att-late-3")]}
+      "tx-26" -> {:ok, [attachment("att-late-26")]}
+      _other -> {:ok, []}
+    end)
+
+    assert :ok =
+             perform_job(QontoAttachmentImportWorker, %{
+               "tenant_id" => tenant.id,
+               "mode" => "recheck"
+             })
+
+    assert length(recorded_calls()) == 25
+    assert Deposit.get_by_external_reference(tenant, "qonto:att-late-3") != nil
+    assert Deposit.get_by_external_reference(tenant, "qonto:att-late-26") == nil
+
+    [next_job] =
+      all_enqueued(worker: QontoAttachmentImportWorker)
+      |> Enum.filter(&(&1.args["tenant_id"] == tenant.id and &1.args["mode"] == "recheck"))
+
+    assert next_job.args == %{
+             "tenant_id" => tenant.id,
+             "mode" => "recheck",
+             "cursor" => %{
+               "posted_at" => DateTime.to_iso8601(batch1_last.posted_at),
+               "id" => batch1_last.id
+             }
+           }
+
+    diff_seconds = DateTime.diff(next_job.scheduled_at, next_job.inserted_at, :second)
+    assert diff_seconds in 55..65
+
+    # Execute second batch with exact enqueued args
+    assert :ok = perform_job(QontoAttachmentImportWorker, next_job.args)
+
+    calls = recorded_calls()
+    assert length(calls) == 27
+    assert length(Enum.uniq(calls)) == 27
+    assert Deposit.get_by_external_reference(tenant, "qonto:att-late-26") != nil
+
+    # No third batch scheduled
+    remaining_jobs =
+      all_enqueued(worker: QontoAttachmentImportWorker)
+      |> Enum.filter(&(&1.args["tenant_id"] == tenant.id and &1.args["mode"] == "recheck"))
+
+    assert length(remaining_jobs) == 1
+
+    # Posted and reconciled BankTransaction rows were never mutated
+    for original <- [posted_txn, reconciled_txn] do
+      reloaded = Repo.with_tenant(tenant.id, fn -> Repo.get!(BankTransaction, original.id) end)
+      assert reloaded.metadata == original.metadata
+      assert reloaded.updated_at == original.updated_at
+    end
+  end
+
+  test "recheck terminates without looping on an exact batch of 25 empty responses" do
+    {tenant, account} = qonto_tenant!()
+    base = DateTime.add(DateTime.utc_now(), -10, :day)
+
+    for idx <- 1..25 do
+      transaction!(tenant, account, "tx-exact-#{idx}", DateTime.add(base, -idx * 60, :second))
+    end
+
+    assert :ok =
+             perform_job(QontoAttachmentImportWorker, %{
+               "tenant_id" => tenant.id,
+               "mode" => "recheck"
+             })
+
+    [next_job] =
+      all_enqueued(worker: QontoAttachmentImportWorker)
+      |> Enum.filter(&(&1.args["tenant_id"] == tenant.id and &1.args["mode"] == "recheck"))
+
+    assert :ok = perform_job(QontoAttachmentImportWorker, next_job.args)
+    assert length(recorded_calls()) == 25
+
+    jobs =
+      all_enqueued(worker: QontoAttachmentImportWorker)
+      |> Enum.filter(&(&1.args["tenant_id"] == tenant.id and &1.args["mode"] == "recheck"))
+
+    assert length(jobs) == 1
+  end
+
+  test "recheck stops cleanly on Qonto rate limit without advancing cursor past the failure" do
+    {tenant, account} = qonto_tenant!()
+    base = DateTime.add(DateTime.utc_now(), -10, :day)
+
+    for idx <- 1..26 do
+      transaction!(tenant, account, "tx-err-#{idx}", DateTime.add(base, -idx * 60, :second))
+    end
+
+    set_responder(fn
+      "tx-err-4" -> {:error, %Error{kind: :throttled, message: "429 Too Many Requests"}}
+      _other -> {:ok, []}
+    end)
+
+    assert :ok =
+             perform_job(QontoAttachmentImportWorker, %{
+               "tenant_id" => tenant.id,
+               "mode" => "recheck"
+             })
+
+    assert recorded_calls() == ["tx-err-1", "tx-err-2", "tx-err-3", "tx-err-4"]
+
+    refute_enqueued(
+      worker: QontoAttachmentImportWorker,
+      args: %{"tenant_id" => tenant.id, "mode" => "recheck"}
+    )
+  end
+
+  test "recheck cancels jobs with a malformed cursor" do
+    {tenant, _account} = qonto_tenant!()
+
+    assert {:cancel, :invalid_cursor} =
+             perform_job(QontoAttachmentImportWorker, %{
+               "tenant_id" => tenant.id,
+               "mode" => "recheck",
+               "cursor" => %{"posted_at" => "not-a-date", "id" => "not-a-uuid"}
+             })
+  end
+
+  defp qonto_tenant! do
+    tenant = TenantsFixtures.tenant_fixture()
+
+    Platform.create_connection!(
+      %{
+        connector: "qonto",
+        connection_id: "qonto-#{System.unique_integer([:positive])}",
+        label: "Qonto"
+      },
+      tenant: tenant.id,
+      authorize?: false
+    )
+
+    account =
+      Ash.create!(
+        BankAccount,
+        %{
+          tenant_id: tenant.id,
+          source_system: "qonto",
+          source_id: "acc-#{System.unique_integer([:positive])}",
+          institution_name: "Qonto",
+          name: "Compte principal",
+          account_type: "checking",
+          currency: "EUR"
+        },
+        tenant: tenant.id
+      )
+
+    {tenant, account}
+  end
+
+  defp transaction!(tenant, account, source_id, posted_at, opts \\ []) do
+    txn =
+      Ash.create!(
+        BankTransaction,
+        %{
+          tenant_id: tenant.id,
+          bank_account_id: account.id,
+          source_system: "qonto",
+          source_id: source_id,
+          amount: Decimal.new("-25.00"),
+          currency: "EUR",
+          posted_at: posted_at,
+          description: "OVH SAS",
+          transaction_type: Keyword.get(opts, :transaction_type, "expense"),
+          status: :pending,
+          metadata: %{"nativeMetadata" => %{"qonto" => %{"attachmentCount" => 0}}}
+        },
+        tenant: tenant.id
+      )
+
+    case Keyword.get(opts, :status, :pending) do
+      :pending ->
+        txn
+
+      status ->
+        Repo.with_tenant(tenant.id, fn ->
+          from(bt in BankTransaction, where: bt.id == ^txn.id)
+          |> Repo.update_all(set: [status: status])
+
+          Repo.get!(BankTransaction, txn.id)
+        end)
+    end
+  end
+
+  defp attachment(id) do
+    %{
+      id: id,
+      file_name: "facture-#{id}.pdf",
+      content_type: "application/pdf",
+      url: "https://qonto.s3.eu-west-3.amazonaws.com/#{id}"
+    }
+  end
+
+  defp set_responder(fun) do
+    Agent.update(StubQontoConnector, fn state -> %{state | responder: fun} end)
+  end
+
+  defp recorded_calls do
+    Agent.get(StubQontoConnector, & &1.calls)
   end
 end

@@ -4613,6 +4613,7 @@ export interface OperationMap {
       external_reference?: string;
       source?: string;
       since?: string;
+      imported_since?: string;
     };
     body: never;
     response: {

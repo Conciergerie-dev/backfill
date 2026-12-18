@@ -78,8 +78,16 @@ defmodule Backfill.Workers.CronTenantScopeTest do
       config |> Keyword.fetch!(:backfill_core) |> Keyword.fetch!(Oban) |> Keyword.fetch!(:plugins)
 
     {Oban.Plugins.Cron, opts} = Enum.find(plugins, &match?({Oban.Plugins.Cron, _}, &1))
-    configured = Enum.map(Keyword.fetch!(opts, :crontab), &elem(&1, 1))
+    crontab = Keyword.fetch!(opts, :crontab)
+    configured = crontab |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
     assert Enum.sort(configured) == Enum.sort(@cron_workers)
+
+    qonto_args =
+      for {_expr, QontoAttachmentImportWorker, entry_opts} <- crontab,
+          do: Keyword.get(entry_opts, :args)
+
+    assert %{all_tenants: true} in qonto_args
+    assert %{all_tenants: true, mode: "recheck"} in qonto_args
   end
 
   for worker <- @cron_workers do
@@ -306,6 +314,18 @@ defmodule Backfill.Workers.CronTenantScopeTest do
   end
 
   defp probe(QontoAttachmentImportWorker, tenants, _root) do
+    for tenant <- tenants do
+      Platform.create_connection!(
+        %{
+          connector: "qonto",
+          connection_id: Ecto.UUID.generate(),
+          label: "Cron scope Qonto fixture"
+        },
+        tenant: tenant.id,
+        authorize?: false
+      )
+    end
+
     assert :ok = fresh(QontoAttachmentImportWorker, %{"all_tenants" => true})
 
     for tenant <- tenants do
@@ -316,6 +336,21 @@ defmodule Backfill.Workers.CronTenantScopeTest do
 
     assert {:cancel, :tenant_not_found} =
              fresh(QontoAttachmentImportWorker, %{"tenant_id" => Ecto.UUID.generate()})
+
+    assert :ok =
+             fresh(QontoAttachmentImportWorker, %{"all_tenants" => true, "mode" => "recheck"})
+
+    for tenant <- tenants do
+      args = %{"tenant_id" => tenant.id, "mode" => "recheck"}
+      assert_enqueued(worker: QontoAttachmentImportWorker, args: args)
+      assert :ok = fresh(QontoAttachmentImportWorker, args)
+    end
+
+    assert {:cancel, :tenant_not_found} =
+             fresh(QontoAttachmentImportWorker, %{
+               "tenant_id" => Ecto.UUID.generate(),
+               "mode" => "recheck"
+             })
   end
 
   defp probe(CsvExportCleanupWorker, tenants, root) do

@@ -6,7 +6,8 @@ defmodule Backfill.Documents.QontoAttachments do
 
   Each attachment becomes a deposited document (`qonto:<attachment id>`); a file already
   in the company (same SHA-256) is linked instead of deposited again. The link lives in
-  the upload's `meta["qonto"]`: attachment ids, bank transaction and operation date.
+  the upload's `meta["qonto"]`: attachment ids, bank transaction, operation date and link
+  timestamp.
   """
 
   import Ecto.Query
@@ -18,6 +19,9 @@ defmodule Backfill.Documents.QontoAttachments do
   alias Backfill.Resources.Upload
 
   @max_bytes 20 * 1024 * 1024
+  @recheck_window_days 90
+  @outflow_types ~w(expense bank_fee)
+  @recheck_statuses [:pending, :posted, :reconciled]
 
   @doc "Qonto transactions with more attachments than the ones already brought in."
   @spec pending(String.t(), pos_integer()) :: [BankTransaction.t()]
@@ -38,6 +42,48 @@ defmodule Backfill.Documents.QontoAttachments do
       |> limit(^limit)
       |> Repo.all()
     end)
+  end
+
+  @doc """
+  Qonto outflows (`expense`, `bank_fee`) of the last 90 days without a linked upload,
+  paginated by `(posted_at, id)` descending.
+  """
+  @spec missing_attachments(String.t(), pos_integer(), keyword()) :: [BankTransaction.t()]
+  def missing_attachments(tenant_id, limit, opts \\ []) do
+    now = Keyword.get_lazy(opts, :now, &DateTime.utc_now/0)
+    days = Keyword.get(opts, :days, @recheck_window_days)
+    cutoff = DateTime.add(now, -days, :day)
+    cursor = Keyword.get(opts, :after)
+
+    Repo.with_tenant(tenant_id, fn ->
+      BankTransaction
+      |> where(
+        [t],
+        t.tenant_id == ^tenant_id and
+          t.source_system == "qonto" and
+          t.transaction_type in @outflow_types and
+          t.status in @recheck_statuses and
+          t.posted_at >= ^cutoff
+      )
+      |> where(
+        [t],
+        fragment(
+          "NOT EXISTS (SELECT 1 FROM uploads u WHERE u.tenant_id = ? AND u.meta->'qonto'->>'bank_transaction_id' = ?::text)",
+          t.tenant_id,
+          t.id
+        )
+      )
+      |> apply_cursor(cursor)
+      |> order_by([t], desc: t.posted_at, desc: t.id)
+      |> limit(^limit)
+      |> Repo.all()
+    end)
+  end
+
+  defp apply_cursor(query, nil), do: query
+
+  defp apply_cursor(query, {%DateTime{} = posted_at, id}) when is_binary(id) do
+    where(query, [t], t.posted_at < ^posted_at or (t.posted_at == ^posted_at and t.id < ^id))
   end
 
   @doc """
@@ -64,18 +110,52 @@ defmodule Backfill.Documents.QontoAttachments do
   defp count({:ok, outcome}, {:ok, acc}), do: {:cont, {:ok, Map.update!(acc, outcome, &(&1 + 1))}}
   defp count({:error, _reason} = error, _acc), do: {:halt, error}
 
-  @doc "Qonto attachments of the company whose operation is on or after `date` (UTC day)."
-  @spec since(String.t(), Date.t()) :: [Upload.t()]
-  def since(tenant_id, %Date{} = date) do
-    day = Date.to_iso8601(date)
+  @doc """
+  Qonto attachments of the company filtered by operation day (`:since`), link/import day
+  (`:imported_since`, falling back to `inserted_at` UTC when `linked_at` is absent), or both.
+  """
+  @spec list(String.t(), keyword()) :: [Upload.t()]
+  def list(tenant_id, opts) when is_list(opts) do
+    since_date = Keyword.get(opts, :since)
+    imported_since_date = Keyword.get(opts, :imported_since)
 
     Repo.with_tenant(tenant_id, fn ->
       Upload
       |> where([u], u.tenant_id == ^tenant_id)
-      |> where([u], fragment("?->'qonto'->>'settled_on' >= ?", u.meta, ^day))
-      |> order_by([u], asc: u.inserted_at)
+      |> where([u], fragment("? \\? 'qonto'", u.meta))
+      |> filter_since(since_date)
+      |> filter_imported_since(imported_since_date)
+      |> order_by([u], asc: u.inserted_at, asc: u.id)
       |> Repo.all()
     end)
+  end
+
+  @doc "Qonto attachments of the company whose operation is on or after `date` (UTC day)."
+  @spec since(String.t(), Date.t()) :: [Upload.t()]
+  def since(tenant_id, %Date{} = date), do: list(tenant_id, since: date)
+
+  defp filter_since(query, nil), do: query
+
+  defp filter_since(query, %Date{} = date) do
+    day = Date.to_iso8601(date)
+    where(query, [u], fragment("?->'qonto'->>'settled_on' >= ?", u.meta, ^day))
+  end
+
+  defp filter_imported_since(query, nil), do: query
+
+  defp filter_imported_since(query, %Date{} = date) do
+    start_of_day = DateTime.new!(date, ~T[00:00:00], "Etc/UTC")
+
+    where(
+      query,
+      [u],
+      fragment(
+        "COALESCE(NULLIF(?->'qonto'->>'linked_at', '')::timestamptz, ? AT TIME ZONE 'UTC') >= ?",
+        u.meta,
+        u.inserted_at,
+        ^start_of_day
+      )
+    )
   end
 
   @doc "A Qonto-linked upload of the company, nil otherwise."
@@ -113,12 +193,12 @@ defmodule Backfill.Documents.QontoAttachments do
   @spec download(String.t()) :: {:ok, binary()} | {:error, atom()}
   def download(url) do
     if allowed_url?(url) do
-      case Req.get(url,
-             redirect: false,
-             retry: false,
-             receive_timeout: 30_000,
-             decode_body: false
-           ) do
+      options =
+        [receive_timeout: 30_000]
+        |> Keyword.merge(req_options())
+        |> Keyword.merge(redirect: false, retry: false, decode_body: false)
+
+      case Req.get(url, options) do
         {:ok, %{status: 200, body: body}}
         when is_binary(body) and byte_size(body) <= @max_bytes ->
           {:ok, body}
@@ -132,6 +212,12 @@ defmodule Backfill.Documents.QontoAttachments do
     else
       {:error, :attachment_host_refused}
     end
+  end
+
+  defp req_options do
+    :backfill_core
+    |> Application.get_env(__MODULE__, [])
+    |> Keyword.get(:req_options, [])
   end
 
   defp bring(tenant, txn, attachment, download) do
@@ -202,12 +288,13 @@ defmodule Backfill.Documents.QontoAttachments do
   # First link wins: a file attached to two operations keeps the first one, gains both ids.
   defp link(tenant_id, upload, attachment_id, txn) do
     current = Map.get(upload.meta || %{}, "qonto", %{})
+    existing_ids = current["attachment_ids"] || []
 
     qonto = %{
-      "attachment_ids" => Enum.uniq((current["attachment_ids"] || []) ++ [attachment_id]),
+      "attachment_ids" => Enum.uniq(existing_ids ++ [attachment_id]),
       "bank_transaction_id" => current["bank_transaction_id"] || txn.id,
-      "settled_on" =>
-        current["settled_on"] || txn.posted_at |> DateTime.to_date() |> Date.to_iso8601()
+      "settled_on" => current["settled_on"] || settled_on(txn),
+      "linked_at" => linked_at(current, existing_ids, attachment_id)
     }
 
     meta = Map.put(upload.meta || %{}, "qonto", qonto)
@@ -222,4 +309,14 @@ defmodule Backfill.Documents.QontoAttachments do
       _other -> {:error, :link_failed}
     end
   end
+
+  defp settled_on(txn), do: txn.posted_at |> DateTime.to_date() |> Date.to_iso8601()
+
+  defp linked_at(%{"linked_at" => ts}, existing_ids, attachment_id)
+       when is_binary(ts) and ts != "" do
+    if attachment_id in existing_ids, do: ts, else: DateTime.utc_now() |> DateTime.to_iso8601()
+  end
+
+  defp linked_at(_current, _existing_ids, _attachment_id),
+    do: DateTime.utc_now() |> DateTime.to_iso8601()
 end

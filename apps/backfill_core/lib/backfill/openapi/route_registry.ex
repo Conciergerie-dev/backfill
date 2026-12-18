@@ -670,11 +670,16 @@ defmodule Backfill.OpenAPI.RouteRegistry do
             parameters: [
               query_parameter("external_reference", "string", "Reference given at deposit"),
               query_parameter("source", "string", "`qonto`: list the Qonto attachments"),
-              query_parameter("since", "string", "With `source=qonto`: first operation day")
+              query_parameter("since", "string", "With `source=qonto`: first operation day"),
+              query_parameter(
+                "imported_since",
+                "string",
+                "With `source=qonto`: first link/import day (UTC, YYYY-MM-DD)"
+              )
             ],
             success_description:
               "Deposited document; with `source=qonto`, a list (`data`) of documents, " <>
-                "each with its `qonto` link (attachment ids, bank transaction, operation day)",
+                "each with its `qonto` link (attachment ids, bank transaction, operation day, linked_at)",
             success_schema: document_status_response_schema(),
             required_scopes: ["documents:write", "finance:read"],
             scope_mode: "any"

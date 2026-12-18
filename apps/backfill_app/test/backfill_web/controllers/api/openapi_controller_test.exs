@@ -446,6 +446,15 @@ defmodule BackfillWeb.Api.OpenAPIControllerTest do
 
       assert account_bulk["security"] == [%{"BearerAuth" => []}]
       assert get_in(account_bulk, ["requestBody", "required"]) == true
+
+      documents_list = get_in(paths, ["/v1/documents", "get"])
+
+      assert Enum.map(documents_list["parameters"], & &1["name"]) == [
+               "external_reference",
+               "source",
+               "since",
+               "imported_since"
+             ]
     end
 
     test "includes request and response examples", %{conn: conn} do

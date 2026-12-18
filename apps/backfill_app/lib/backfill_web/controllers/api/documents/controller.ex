@@ -91,23 +91,24 @@ defmodule BackfillWeb.Api.Documents.Controller do
   end
 
   @doc """
-  GET /v1/documents?source=qonto&since=<YYYY-MM-DD> lists the Qonto attachments of operations
-  since that day; GET /v1/documents?external_reference=<ref> reads one deposited document.
+  GET /v1/documents?source=qonto&since=<YYYY-MM-DD>&imported_since=<YYYY-MM-DD> lists Qonto
+  attachments filtered by operation day, link/import day, or both;
+  GET /v1/documents?external_reference=<ref> reads one deposited document.
   """
-  def index(conn, %{"source" => "qonto", "since" => since}) when is_binary(since) do
-    case Date.from_iso8601(since) do
-      {:ok, date} ->
+  def index(conn, %{"source" => "qonto"} = params) do
+    case parse_qonto_filters(params) do
+      {:ok, filters} ->
         tenant = conn.assigns.current_tenant
 
         data =
-          for upload <- QontoAttachments.since(tenant.id, date) do
+          for upload <- QontoAttachments.list(tenant.id, filters) do
             upload |> found_body(tenant) |> Map.put("qonto", upload.meta["qonto"])
           end
 
         conn |> put_status(:ok) |> json(%{"object" => "list", "data" => data})
 
-      {:error, _reason} ->
-        {:error, {:invalid_payload, %{"since" => ["must be an ISO date"]}}}
+      {:error, errors} ->
+        {:error, {:invalid_payload, errors}}
     end
   end
 
@@ -118,6 +119,36 @@ defmodule BackfillWeb.Api.Documents.Controller do
 
   def index(_conn, _params),
     do: {:error, {:invalid_payload, %{"external_reference" => ["is required"]}}}
+
+  defp parse_qonto_filters(params) do
+    if Map.has_key?(params, "since") or Map.has_key?(params, "imported_since") do
+      {[], %{}}
+      |> parse_qonto_date(params, "since", :since)
+      |> parse_qonto_date(params, "imported_since", :imported_since)
+      |> case do
+        {filters, errors} when map_size(errors) == 0 -> {:ok, filters}
+        {_filters, errors} -> {:error, errors}
+      end
+    else
+      {:error, %{"since" => ["or imported_since is required"]}}
+    end
+  end
+
+  defp parse_qonto_date({filters, errors}, params, param_name, opt_key) do
+    case Map.fetch(params, param_name) do
+      :error ->
+        {filters, errors}
+
+      {:ok, value} when is_binary(value) ->
+        case Date.from_iso8601(value) do
+          {:ok, date} -> {Keyword.put(filters, opt_key, date), errors}
+          {:error, _reason} -> {filters, Map.put(errors, param_name, ["must be an ISO date"])}
+        end
+
+      {:ok, _non_binary} ->
+        {filters, Map.put(errors, param_name, ["must be an ISO date"])}
+    end
+  end
 
   @doc "GET /v1/documents/:id/content: the file of a Qonto attachment, under its original name"
   def content(conn, %{"id" => id}) do

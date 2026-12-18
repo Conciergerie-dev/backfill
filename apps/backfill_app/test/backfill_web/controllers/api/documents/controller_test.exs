@@ -112,30 +112,39 @@ defmodule BackfillWeb.Api.Documents.ControllerTest do
   end
 
   describe "Qonto attachments" do
-    defp qonto!(client, ref, settled_on) do
+    defp qonto!(client, ref, settled_on, opts \\ []) do
       %{"id" => id} =
         build_conn()
         |> bearer_auth(client)
         |> post("/v1/documents", body(%{"external_reference" => ref}))
         |> json_response(201)
 
-      tenant_id = client.tenant.id
+      qonto =
+        %{
+          "attachment_ids" => [ref],
+          "bank_transaction_id" => Ecto.UUID.generate(),
+          "settled_on" => settled_on
+        }
+        |> maybe_put("linked_at", Keyword.get(opts, :linked_at))
 
-      Backfill.Repo.with_tenant(tenant_id, fn ->
+      Backfill.Repo.with_tenant(client.tenant.id, fn ->
         import Ecto.Query
         upload = Backfill.Repo.one!(from(u in Upload, where: u.id == ^id))
-
-        meta =
-          Map.put(upload.meta, "qonto", %{
-            "attachment_ids" => [ref],
-            "bank_transaction_id" => Ecto.UUID.generate(),
-            "settled_on" => settled_on
-          })
-
-        from(u in Upload, where: u.id == ^id) |> Backfill.Repo.update_all(set: [meta: meta])
+        updates = qonto_updates(Map.put(upload.meta, "qonto", qonto), opts)
+        from(u in Upload, where: u.id == ^id) |> Backfill.Repo.update_all(set: updates)
       end)
 
       id
+    end
+
+    defp maybe_put(map, _key, nil), do: map
+    defp maybe_put(map, key, value), do: Map.put(map, key, value)
+
+    defp qonto_updates(meta, opts) do
+      case Keyword.fetch(opts, :inserted_at) do
+        {:ok, dt} -> [meta: meta, inserted_at: dt]
+        :error -> [meta: meta]
+      end
     end
 
     test "lists the attachments of operations since a day, with their status", %{client: client} do
@@ -154,10 +163,70 @@ defmodule BackfillWeb.Api.Documents.ControllerTest do
     end
 
     test "an invalid day is refused", %{client: client} do
-      assert build_conn()
-             |> bearer_auth(client)
-             |> get("/v1/documents", %{"source" => "qonto", "since" => "hier"})
-             |> json_response(422)
+      for params <- [
+            %{"source" => "qonto"},
+            %{"source" => "qonto", "since" => "hier"},
+            %{"source" => "qonto", "since" => ""},
+            %{"source" => "qonto", "imported_since" => "hier"},
+            %{"source" => "qonto", "imported_since" => ""},
+            %{"source" => "qonto", "imported_since" => ["2026-12-18"]},
+            %{"source" => "qonto", "since" => "2026-12-01", "imported_since" => "hier"},
+            %{"source" => "qonto", "since" => "hier", "imported_since" => "2026-12-01"}
+          ] do
+        assert build_conn()
+               |> bearer_auth(client)
+               |> get("/v1/documents", params)
+               |> json_response(422)
+      end
+    end
+
+    test "lists attachments by imported_since with linked_at, inserted_at fallback, and combined since",
+         %{client: client} do
+      # Non-Qonto document uploaded today must not be listed
+      build_conn()
+      |> bearer_auth(client)
+      |> post("/v1/documents", body(%{"external_reference" => "mail:other:doc.pdf"}))
+      |> json_response(201)
+
+      late =
+        qonto!(client, "qonto:att-late", "2026-10-05",
+          linked_at: "2026-12-18T02:15:00Z",
+          inserted_at: ~U[2026-10-06 08:00:00.000000Z]
+        )
+
+      legacy_recent =
+        qonto!(client, "qonto:att-legacy-recent", "2026-12-15",
+          inserted_at: ~U[2026-12-18 01:00:00.000000Z]
+        )
+
+      _legacy_old =
+        qonto!(client, "qonto:att-legacy-old", "2026-12-16",
+          inserted_at: ~U[2026-12-17 23:59:59.000000Z]
+        )
+
+      listed =
+        build_conn()
+        |> bearer_auth(client)
+        |> get("/v1/documents", %{"source" => "qonto", "imported_since" => "2026-12-18"})
+        |> json_response(200)
+
+      assert [%{"id" => ^late, "qonto" => late_qonto}, %{"id" => ^legacy_recent}] =
+               listed["data"]
+
+      assert late_qonto["settled_on"] == "2026-10-05"
+      assert late_qonto["linked_at"] == "2026-12-18T02:15:00Z"
+
+      combined =
+        build_conn()
+        |> bearer_auth(client)
+        |> get("/v1/documents", %{
+          "source" => "qonto",
+          "since" => "2026-12-01",
+          "imported_since" => "2026-12-18"
+        })
+        |> json_response(200)
+
+      assert [%{"id" => ^legacy_recent}] = combined["data"]
     end
 
     test "serves the file of a Qonto attachment, never another company's", %{client: client} do

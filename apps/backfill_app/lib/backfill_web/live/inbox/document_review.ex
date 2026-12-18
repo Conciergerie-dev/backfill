@@ -47,6 +47,7 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
   attr(:revenue_accounts, :list, default: [])
   attr(:expense_accounts, :list, default: [])
   attr(:tenant, :any, default: nil)
+  attr(:qonto_match, :any, default: nil)
 
   def document_review_form(assigns) do
     metadata = assigns.task.metadata || %{}
@@ -126,6 +127,7 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
   attr(:selected_transaction_ids, :any, default: MapSet.new())
   attr(:tenant, :any, default: nil)
   attr(:document_form, :map, default: %{})
+  attr(:qonto_match, :any, default: nil)
 
   def footer_actions(assigns) do
     metadata = assigns.task.metadata || %{}
@@ -157,7 +159,7 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
         <% "invoice" -> %>
           <button type="submit" form="doc-review-form" class="btn btn-primary btn-sm">
             <.icon name="hero-check" class="size-4" />
-            {if @direction == :purchase, do: "Create Bill", else: "Create Invoice"}
+            {invoice_submit_label(@direction, @qonto_match)}
           </button>
         <% "quote" -> %>
           <button :if={@direction == :sale} type="submit" form="doc-review-form" class="btn btn-primary btn-sm">
@@ -166,9 +168,7 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
         <% "receipt" -> %>
           <button type="submit" form="doc-review-form" class="btn btn-primary btn-sm">
             <.icon name="hero-check" class="size-4" />
-            {if receipt_as(@document_form) == :vendor_bill,
-              do: "Create Supplier Bill",
-              else: "Create Expense"}
+            {receipt_submit_label(@document_form, @qonto_match)}
           </button>
         <% "bank_statement" -> %>
           <button type="submit" form="doc-review-form" class="btn btn-primary btn-sm">
@@ -604,6 +604,7 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
         <input type="hidden" name="action" value="create_vendor_bill" />
         <input type="hidden" name="task_id" value={@task.id} />
         <.direction_selector direction={@direction} />
+        <.qonto_banner :if={@qonto_match} qonto_match={@qonto_match} />
 
         <div class="bg-base-100 rounded-lg border border-neutral p-4">
           <div class="grid grid-cols-2 gap-4">
@@ -646,6 +647,7 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
               </select>
             </div>
             <.expense_account_field
+              :if={not attachment_only_qonto?(@qonto_match)}
               expense_accounts={@expense_accounts}
               selected={@selected_expense_account}
             />
@@ -737,6 +739,103 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
     """
   end
 
+  defp invoice_submit_label(:sale, _qonto_match), do: "Create Invoice"
+  defp invoice_submit_label(:purchase, %{action: :attach_expense}), do: "Attach to Expense"
+  defp invoice_submit_label(:purchase, %{action: :attach_bill}), do: "Attach to Bill"
+
+  defp invoice_submit_label(:purchase, %{action: :vat_switch}),
+    do: "Replace Expense with Bill (VAT)"
+
+  defp invoice_submit_label(:purchase, %{action: :link_pending}),
+    do: "Create Bill & Match Payment"
+
+  defp invoice_submit_label(:purchase, _qonto_match), do: "Create Bill"
+
+  defp receipt_submit_label(_document_form, %{action: :attach_expense}), do: "Attach to Expense"
+  defp receipt_submit_label(_document_form, %{action: :attach_bill}), do: "Attach to Bill"
+
+  defp receipt_submit_label(_document_form, %{action: :vat_switch}),
+    do: "Replace Expense with Bill (VAT)"
+
+  defp receipt_submit_label(document_form, %{action: :link_pending}) do
+    if receipt_as(document_form) == :vendor_bill,
+      do: "Create Bill & Match Payment",
+      else: "Create Expense"
+  end
+
+  defp receipt_submit_label(document_form, _qonto_match) do
+    if receipt_as(document_form) == :vendor_bill,
+      do: "Create Supplier Bill",
+      else: "Create Expense"
+  end
+
+  defp attachment_only_qonto?(%{action: action}) when action in [:attach_expense, :attach_bill],
+    do: true
+
+  defp attachment_only_qonto?(_qonto_match), do: false
+
+  attr(:qonto_match, :map, required: true)
+
+  defp qonto_banner(assigns) do
+    txn = assigns.qonto_match.transaction
+    warning? = assigns.qonto_match.action == :vat_deduction_unset
+
+    assigns =
+      assigns
+      |> assign(:txn, txn)
+      |> assign(:warning?, warning?)
+      |> assign(:summary, qonto_action_summary(assigns.qonto_match.action))
+
+    ~H"""
+    <div
+      id="doc-review-qonto-banner"
+      class={[
+        "rounded-lg border p-3 text-sm space-y-1",
+        @warning? && "border-warning/40 bg-warning/10 text-base-content",
+        not @warning? && "border-info/30 bg-info/10 text-base-content"
+      ]}
+    >
+      <div class="flex items-center gap-2 font-medium">
+        <.icon
+          name={if @warning?, do: "hero-exclamation-triangle", else: "hero-link"}
+          class={if @warning?, do: "size-4 shrink-0 text-warning", else: "size-4 shrink-0 text-info"}
+        />
+        <span>
+          Linked Qonto transaction: {@txn.description || @txn.merchant_name || "Outflow"}
+          ({Formatting.format_currency(Decimal.abs(@txn.amount), @txn.currency)}
+          · {Formatting.format_date(@txn.posted_at)}
+          · {@txn.status})
+        </span>
+      </div>
+      <p class="text-xs text-base-content/75 pl-6">{@summary}</p>
+    </div>
+    """
+  end
+
+  defp qonto_action_summary(:attach_expense) do
+    "This file will be attached as a receipt to the existing expense. " <>
+      "No new charge or ledger entry will be created."
+  end
+
+  defp qonto_action_summary(:vat_switch) do
+    "Approving will unpost the bank expense, create and post a supplier bill " <>
+      "with deductible VAT (44566), and record the bill payment."
+  end
+
+  defp qonto_action_summary(:vat_deduction_unset) do
+    "This purchase carries VAT. Choose whether this company deducts VAT " <>
+      "in Settings > Accounting before approving."
+  end
+
+  defp qonto_action_summary(:attach_bill) do
+    "This file will be attached to the existing paid supplier bill without creating a duplicate."
+  end
+
+  defp qonto_action_summary(:link_pending) do
+    "Approving will create a draft supplier bill and link this pending Qonto transaction " <>
+      "as its bill payment."
+  end
+
   defp account_label(account) do
     case Map.get(account, :code) do
       code when code in [nil, ""] -> account.name
@@ -777,6 +876,11 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
             Supplier bill (paid, invoice to come)
           </label>
         </div>
+
+        <.qonto_banner
+          :if={@qonto_match && not (@qonto_match.action == :link_pending && @receipt_as == :expense)}
+          qonto_match={@qonto_match}
+        />
 
         <div class="grid grid-cols-2 gap-4">
           <div>
@@ -827,7 +931,7 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
             />
           </div>
           <.expense_account_field
-            :if={@receipt_as == :vendor_bill}
+            :if={@receipt_as == :vendor_bill and not attachment_only_qonto?(@qonto_match)}
             expense_accounts={@expense_accounts}
             selected={@selected_expense_account}
           />

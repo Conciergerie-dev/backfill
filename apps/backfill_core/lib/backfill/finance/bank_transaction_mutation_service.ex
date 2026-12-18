@@ -27,8 +27,9 @@ defmodule Backfill.Finance.BankTransactionMutationService do
 
   alias Backfill.Actor
   alias Backfill.Domains.Banking
-  alias Backfill.Finance.BankTransactionSuccessorService
+  alias Backfill.Finance.{BankTransactionSuccessorService, VendorBillAutoPost}
   alias Backfill.Inbound.Finance.{BillPaymentWorkflow, ExpenseWorkflow, PaymentWorkflow}
+  alias Backfill.Inbox.DocumentApproval.QontoMatch
   alias Backfill.Platform.ConnectionDefaults
 
   alias Backfill.Provenance.{
@@ -66,8 +67,89 @@ defmodule Backfill.Finance.BankTransactionMutationService do
 
   @doc "Posts an already categorized transaction through its registered target workflow."
   def post(%BankTransaction{} = transaction, tenant, opts) when is_list(opts) do
-    categorization = categorization_from_transaction(transaction)
-    execute_post(transaction, categorization, :standard, tenant, opts)
+    case matched_bill_selection(transaction) do
+      {:ok, bill_id, amount} ->
+        post_matched_vendor_bill(transaction, bill_id, amount, tenant, opts)
+
+      :standard ->
+        categorization = categorization_from_transaction(transaction)
+        execute_post(transaction, categorization, :standard, tenant, opts)
+    end
+  end
+
+  defp post_matched_vendor_bill(
+         %BankTransaction{status: status} = transaction,
+         bill_id,
+         amount,
+         tenant,
+         opts
+       )
+       when status != :pending do
+    # Already posted/non-pending: delegate directly so accepted_post_retry handles idempotent retries.
+    categorization =
+      opts
+      |> Keyword.get(:categorization, categorization_from_transaction(transaction))
+      |> Map.put("transaction_type", "bill_payment")
+
+    apply_to_vendor_bill(
+      transaction,
+      bill_id,
+      amount,
+      tenant,
+      Keyword.put(opts, :categorization, categorization)
+    )
+  end
+
+  defp post_matched_vendor_bill(transaction, bill_id, amount, tenant, opts) do
+    with :ok <- validate_tenant(transaction, tenant),
+         :ok <- require_transaction_direction(transaction, :outflow),
+         {:ok, bill} <- tenant_resource(VendorBill, bill_id, tenant.id),
+         :ok <- validate_matched_bill_for_post(tenant, bill, transaction, amount, opts),
+         {:ok, posted_bill} <-
+           VendorBillAutoPost.ensure_posted(bill, tenant,
+             actor: Keyword.get(opts, :actor),
+             surface: Keyword.get(opts, :surface, :ui),
+             idempotency_key: "bank-txn-auto-post:#{transaction.id}:#{bill.id}",
+             executor_id:
+               Keyword.get(
+                 opts,
+                 :executor_id,
+                 "Backfill.Finance.BankTransactionMutationService/auto_post_bill"
+               )
+           ) do
+      categorization =
+        opts
+        |> Keyword.get(:categorization, categorization_from_transaction(transaction))
+        |> Map.put("transaction_type", "bill_payment")
+        |> Map.put("vendor_id", posted_bill.vendor_id)
+
+      apply_to_vendor_bill(
+        transaction,
+        posted_bill.id,
+        amount,
+        tenant,
+        Keyword.put(opts, :categorization, categorization)
+      )
+    end
+  end
+
+  defp matched_bill_selection(%BankTransaction{transaction_type: "bill_payment"} = transaction) do
+    case QontoMatch.matched_vendor_bill_id(transaction) do
+      bill_id when is_binary(bill_id) -> {:ok, bill_id, Decimal.abs(transaction.amount)}
+      nil -> :standard
+    end
+  end
+
+  defp matched_bill_selection(_transaction), do: :standard
+
+  defp validate_matched_bill_for_post(tenant, bill, transaction, amount, opts) do
+    VendorBillAutoPost.preflight_bank_settlement(
+      tenant,
+      bill,
+      transaction,
+      amount,
+      actor: Keyword.get(opts, :actor)
+    )
   end
 
   @doc "Atomically applies explicit categorization and posts the selected transaction."
@@ -164,6 +246,7 @@ defmodule Backfill.Finance.BankTransactionMutationService do
     opts = Keyword.put_new(opts, :idempotency_key, batch_idempotency_key(transactions, :post))
 
     with :ok <- validate_batch(transactions),
+         :ok <- prepare_batch_matched_bills(transactions, tenant, opts),
          {:ok, plans} <- build_batch_plans(transactions, tenant, opts),
          {:ok, {context, batch_authority}} <-
            batch_context(plans, transactions, :post, tenant, opts),
@@ -2001,14 +2084,95 @@ defmodule Backfill.Finance.BankTransactionMutationService do
     )
   end
 
+  # Preflight every batch item (standard plans and matched bills) before auto-posting any draft bill.
+  defp prepare_batch_matched_bills(transactions, tenant, opts) do
+    {matched_items, standard_items} = split_batch_items(transactions)
+
+    with :ok <- preflight_batch_standard_items(standard_items, tenant, opts),
+         {:ok, validated} <- preflight_batch_matched_bills(matched_items, tenant, opts) do
+      auto_post_batch_bills(validated, tenant, opts)
+    end
+  end
+
+  defp split_batch_items(transactions) do
+    Enum.reduce(transactions, {[], []}, fn transaction, {matched, standard} ->
+      case matched_bill_selection(transaction) do
+        {:ok, bill_id, amount} -> {[{transaction, bill_id, amount} | matched], standard}
+        :standard -> {matched, [transaction | standard]}
+      end
+    end)
+    |> then(fn {matched, standard} -> {Enum.reverse(matched), Enum.reverse(standard)} end)
+  end
+
+  defp preflight_batch_standard_items(standard_items, tenant, opts) do
+    Enum.reduce_while(standard_items, :ok, fn transaction, :ok ->
+      categorization = categorization_from_transaction(transaction)
+
+      case posting_plan(transaction, categorization, :standard, tenant, opts) do
+        {:ok, _plan} -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, {transaction.id, reason}}}
+      end
+    end)
+  end
+
+  defp auto_post_batch_bills(validated, tenant, opts) do
+    Enum.reduce_while(validated, :ok, fn {transaction, bill}, :ok ->
+      case VendorBillAutoPost.ensure_posted(bill, tenant,
+             actor: Keyword.get(opts, :actor),
+             surface: Keyword.get(opts, :surface, :ui),
+             idempotency_key: "bank-txn-auto-post:#{transaction.id}:#{bill.id}",
+             executor_id:
+               Keyword.get(
+                 opts,
+                 :executor_id,
+                 "Backfill.Finance.BankTransactionMutationService/batch_auto_post_bill"
+               )
+           ) do
+        {:ok, _posted} -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, {transaction.id, reason}}}
+      end
+    end)
+  end
+
+  defp preflight_batch_matched_bills(matched_items, tenant, opts) do
+    Enum.reduce_while(matched_items, {:ok, [], MapSet.new()}, fn {transaction, bill_id, amount},
+                                                                 {:ok, acc, seen_bills} ->
+      with :ok <- check_unique_batch_bill(seen_bills, bill_id),
+           :ok <- validate_tenant(transaction, tenant),
+           :ok <- require_transaction_direction(transaction, :outflow),
+           {:ok, bill} <- tenant_resource(VendorBill, bill_id, tenant.id),
+           :ok <- validate_matched_bill_for_post(tenant, bill, transaction, amount, opts) do
+        {:cont, {:ok, [{transaction, bill} | acc], MapSet.put(seen_bills, bill_id)}}
+      else
+        {:error, reason} -> {:halt, {:error, {transaction.id, reason}}}
+      end
+    end)
+    |> case do
+      {:ok, items, _seen} -> {:ok, Enum.reverse(items)}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp check_unique_batch_bill(seen_bills, bill_id) do
+    if MapSet.member?(seen_bills, bill_id),
+      do: {:error, :duplicate_matched_vendor_bill},
+      else: :ok
+  end
+
   defp build_batch_plans(transactions, tenant, opts) do
     transactions
     |> Enum.reduce_while({:ok, []}, fn transaction, {:ok, plans} ->
       categorization = categorization_from_transaction(transaction)
 
-      case posting_plan(transaction, categorization, :standard, tenant, opts) do
+      selection =
+        case matched_bill_selection(transaction) do
+          {:ok, bill_id, amount} -> {:vendor_bill, bill_id, amount}
+          :standard -> :standard
+        end
+
+      case posting_plan(transaction, categorization, selection, tenant, opts) do
         {:ok, plan} ->
-          plan = Map.put(plan, :request_identity, selection_identity(:standard))
+          plan = Map.put(plan, :request_identity, selection_identity(selection))
           {:cont, {:ok, [{transaction, plan} | plans]}}
 
         {:error, reason} ->

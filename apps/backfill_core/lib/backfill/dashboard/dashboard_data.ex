@@ -39,6 +39,7 @@ defmodule Backfill.Dashboard.DashboardData do
   }
 
   alias Backfill.Finance.BankTransactionPostingService
+  alias Backfill.Inbox.DocumentApproval.QontoMatch
 
   alias Backfill.Resources.{
     CanonicalVersion,
@@ -745,7 +746,8 @@ defmodule Backfill.Dashboard.DashboardData do
           revenue_account_id: t.revenue_account_id,
           transfer_account_id: t.transfer_account_id,
           vendor_id: t.vendor_id,
-          customer_id: t.customer_id
+          customer_id: t.customer_id,
+          metadata: t.metadata
         },
         order_by: [desc: t.posted_at],
         limit: ^limit
@@ -775,11 +777,41 @@ defmodule Backfill.Dashboard.DashboardData do
         |> Map.new()
       end
 
+    bill_labels = load_matched_bill_labels(tenant_id, rows)
+
     Enum.map(rows, fn row ->
       account_id = BankTransactionPostingService.suggested_account_id(row)
-      Map.put(row, :suggested_account_name, account_id && Map.get(names, account_id))
+      bill_id = QontoMatch.matched_vendor_bill_id(row)
+
+      suggested_name =
+        (account_id && Map.get(names, account_id)) ||
+          (bill_id && Map.get(bill_labels, bill_id))
+
+      Map.put(row, :suggested_account_name, suggested_name)
     end)
   end
+
+  defp load_matched_bill_labels(tenant_id, rows) do
+    bill_ids =
+      rows
+      |> Enum.map(&QontoMatch.matched_vendor_bill_id/1)
+      |> Enum.reject(&is_nil/1)
+      |> Enum.uniq()
+
+    if bill_ids == [] do
+      %{}
+    else
+      from(b in VendorBill,
+        where: b.tenant_id == ^tenant_id and b.id in ^bill_ids,
+        select: {b.id, b.document_number}
+      )
+      |> Repo.all()
+      |> Map.new(fn {id, number} -> {id, matched_bill_label(number)} end)
+    end
+  end
+
+  defp matched_bill_label(number) when is_binary(number) and number != "", do: "Bill ##{number}"
+  defp matched_bill_label(_number), do: "Supplier bill"
 
   # ============================================================================
   # Top Vendors

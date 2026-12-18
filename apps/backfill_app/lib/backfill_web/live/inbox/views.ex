@@ -117,6 +117,7 @@ defmodule BackfillWeb.InboxLive.Views do
               selected_transaction_ids={@selected_transaction_ids}
               tenant={@tenant}
               document_form={@document_form}
+              qonto_match={assigns[:qonto_match]}
             />
           <% :import_error -> %>
             <.import_error_footer_actions
@@ -184,6 +185,7 @@ defmodule BackfillWeb.InboxLive.Views do
               revenue_accounts={@revenue_accounts}
               transfer_accounts={@transfer_accounts}
               document_form={@document_form}
+              qonto_match={assigns[:qonto_match]}
               selected_transaction_ids={@selected_transaction_ids}
               bank_accounts={@doc_review_bank_accounts}
               selected_bank_account_id={@selected_bank_account_id}
@@ -212,6 +214,7 @@ defmodule BackfillWeb.InboxLive.Views do
             revenue_accounts={@revenue_accounts}
             transfer_accounts={@transfer_accounts}
             document_form={@document_form}
+            qonto_match={assigns[:qonto_match]}
             selected_transaction_ids={@selected_transaction_ids}
             bank_accounts={@doc_review_bank_accounts}
             selected_bank_account_id={@selected_bank_account_id}

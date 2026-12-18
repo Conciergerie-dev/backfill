@@ -17,8 +17,9 @@ defmodule Backfill.Inbox.DocumentApproval do
   alias Backfill.Actor
   alias Backfill.ApiClients.ApiClient
   alias Backfill.DocumentExtractionEvidence
-  alias Backfill.Domains.{Document, Finance, Inbox, Ledger}
-  alias Backfill.Inbox.DocumentApproval.{Evidence, ExtractedBill}
+  alias Backfill.Domains.{Banking, Document, Finance, Inbox, Ledger, Procurement}
+  alias Backfill.Finance.{BankTransactionMutationService, VendorBillAutoPost}
+  alias Backfill.Inbox.DocumentApproval.{Evidence, ExtractedBill, QontoMatch}
   alias Backfill.Permissions
 
   alias Backfill.Inbound.Finance.{
@@ -36,7 +37,7 @@ defmodule Backfill.Inbox.DocumentApproval do
   alias Backfill.Provenance.Codecs.Invoice, as: InvoiceCodec
   alias Backfill.Repo
   alias Backfill.Resources.{Attachment, CanonicalMutation, CanonicalVersion}
-  alias Backfill.Resources.Finance.{Account, Customer, Vendor}
+  alias Backfill.Resources.Finance.{Account, BankAccount, BankTransaction, Customer, Vendor}
   alias Backfill.Resources.Finance.{Expense, Invoice, Quote, VendorBill}
   alias Backfill.Resources.Inbox.Task
   alias Backfill.Resources.{Tenant, TenantUser}
@@ -44,6 +45,7 @@ defmodule Backfill.Inbox.DocumentApproval do
   alias Backfill.Storage
   alias Backfill.TenantContext
   alias Backfill.Uploads
+  alias Backfill.Vat.Accounts, as: VatAccounts
 
   @schema_version Evidence.schema_version()
   @completion_key "document_approval_completion"
@@ -212,8 +214,42 @@ defmodule Backfill.Inbox.DocumentApproval do
          %Upload{} = upload <- lock_upload(tenant.id, task.source_id),
          {:ok, verified} <- DocumentExtractionEvidence.verify(task, upload),
          :ok <- verify_document_kind(kind, verified.result),
-         {:ok, blob} <- verify_blob(upload),
-         :ok <- verify_task_state(task, kind, actor),
+         {:ok, blob} <- verify_blob(upload) do
+      case ui_qonto_or_retry(tenant, task, upload, blob, kind, reviewed_payload, verified, actor) do
+        {:handled, outcome} ->
+          outcome
+
+        :continue ->
+          continue_canonical_approve(%{
+            tenant: tenant,
+            task: task,
+            upload: upload,
+            blob: blob,
+            kind: kind,
+            reviewed_payload: reviewed_payload,
+            verified: verified,
+            actor: actor,
+            request_identity: request_identity
+          })
+      end
+    else
+      nil -> {:error, :document_approval_authority_missing}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp continue_canonical_approve(%{
+         tenant: tenant,
+         task: task,
+         upload: upload,
+         blob: blob,
+         kind: kind,
+         reviewed_payload: reviewed_payload,
+         verified: verified,
+         actor: actor,
+         request_identity: request_identity
+       }) do
+    with :ok <- verify_task_state(task, kind, actor),
          prepared <- prepare_payload(reviewed_payload, tenant, task, kind),
          {:ok, workflow_payload, reads} <- authorize_payload(tenant.id, kind, prepared),
          {:ok, reactor_payload} <- canonical_approval_payload(kind, workflow_payload),
@@ -247,9 +283,6 @@ defmodule Backfill.Inbox.DocumentApproval do
          :ok <- attach_source_file(tenant.id, kind, upload, blob, result, actor),
          {:ok, _task} <- resolve_task(task, kind, result, actor, tenant.id, command_key) do
       {:ok, result}
-    else
-      nil -> {:error, :document_approval_authority_missing}
-      {:error, _reason} = error -> error
     end
   end
 
@@ -259,6 +292,7 @@ defmodule Backfill.Inbox.DocumentApproval do
       finish_approval(approve_direct_locked(tenant, task_id, kind, reviewed_payload, actor))
     end)
     |> Repo.unwrap_transaction()
+    |> maybe_run_vat_switch()
   end
 
   defp approve_direct_locked(tenant, task_id, kind, reviewed_payload, actor) do
@@ -268,8 +302,40 @@ defmodule Backfill.Inbox.DocumentApproval do
          %Upload{} = upload <- lock_upload(tenant.id, task.source_id),
          {:ok, verified} <- DocumentExtractionEvidence.verify(task, upload),
          :ok <- verify_document_kind(kind, verified.result),
-         {:ok, blob} <- verify_blob(upload),
-         :ok <- verify_task_state(task, kind, actor),
+         {:ok, blob} <- verify_blob(upload) do
+      case ui_qonto_or_retry(tenant, task, upload, blob, kind, reviewed_payload, verified, actor) do
+        {:handled, outcome} ->
+          outcome
+
+        :continue ->
+          continue_direct_approve(
+            tenant,
+            task,
+            upload,
+            blob,
+            kind,
+            reviewed_payload,
+            verified,
+            actor
+          )
+      end
+    else
+      nil -> {:error, :document_approval_authority_missing}
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp continue_direct_approve(
+         tenant,
+         task,
+         upload,
+         blob,
+         kind,
+         reviewed_payload,
+         verified,
+         actor
+       ) do
+    with :ok <- verify_task_state(task, kind, actor),
          command_key = command_key(task, kind, verified.authority),
          proof = direct_proof(kind, verified.result),
          payload =
@@ -281,9 +347,327 @@ defmodule Backfill.Inbox.DocumentApproval do
          {:ok, _task} <-
            resolve_direct_task(task, kind, result, actor, tenant.id, command_key, proof: proof) do
       {:ok, result}
+    end
+  end
+
+  defp ui_qonto_or_retry(
+         _tenant,
+         %Task{status: :resolved} = task,
+         _upload,
+         _blob,
+         kind,
+         _payload,
+         _verified,
+         actor
+       )
+       when kind in [:vendor_bill, :expense] do
+    case ui_completion(task, actor) do
+      {:ok, result} -> {:handled, {:ok, result}}
+      :none -> :continue
+    end
+  end
+
+  defp ui_qonto_or_retry(
+         tenant,
+         %Task{status: status} = task,
+         upload,
+         blob,
+         kind,
+         reviewed_payload,
+         verified,
+         actor
+       )
+       when status in [:open, :in_progress] and kind in [:vendor_bill, :expense] do
+    ctx = %{
+      tenant: tenant,
+      task: task,
+      upload: upload,
+      blob: blob,
+      kind: kind,
+      reviewed_payload: reviewed_payload,
+      verified: verified,
+      actor: actor,
+      proof: direct_proof(:vendor_bill, verified.result)
+    }
+
+    total = reviewed_payload["total_amount"] || reviewed_payload["amount"]
+
+    currency =
+      presence(reviewed_payload["currency"]) || Map.get(tenant, :functional_currency) || "EUR"
+
+    tenant.id
+    |> QontoMatch.resolve(upload, total, currency, lock?: true)
+    |> dispatch_ui_qonto_match(ctx)
+  end
+
+  defp ui_qonto_or_retry(_tenant, _task, _upload, _blob, _kind, _payload, _verified, _actor),
+    do: :continue
+
+  defp dispatch_ui_qonto_match({:ok, {:reconciled_expense, _txn, expense}}, ctx) do
+    command_key = command_key(ctx.task, :expense, ctx.verified.authority)
+
+    {:handled,
+     attach_to_existing_expense(
+       ctx.tenant.id,
+       ctx.task,
+       ctx.upload,
+       ctx.blob,
+       expense,
+       ctx.actor,
+       command_key,
+       []
+     )}
+  end
+
+  defp dispatch_ui_qonto_match({:ok, {:posted_expense, txn, expense}}, ctx) do
+    allocation = ui_vat_allocation(ctx.kind, ctx.reviewed_payload)
+
+    case QontoMatch.deductible_vat_decision(
+           ctx.tenant,
+           ctx.reviewed_payload["lines"],
+           allocation,
+           ctx.reviewed_payload["tax_amount"]
+         ) do
+      :no_deductible_vat ->
+        command_key = command_key(ctx.task, :expense, ctx.verified.authority)
+
+        {:handled,
+         attach_to_existing_expense(
+           ctx.tenant.id,
+           ctx.task,
+           ctx.upload,
+           ctx.blob,
+           expense,
+           ctx.actor,
+           command_key,
+           []
+         )}
+
+      {:error, :vat_deduction_unset} ->
+        {:handled, {:error, :vat_deduction_unset}}
+
+      :deductible_vat ->
+        {:handled, {:ok, {:vat_switch, build_ui_vat_switch_ctx(ctx, txn)}}}
+    end
+  end
+
+  defp dispatch_ui_qonto_match({:ok, {:bill_payment, _txn, bill}}, ctx) do
+    {:handled,
+     attach_to_existing_bill(%{
+       tenant: ctx.tenant,
+       task: ctx.task,
+       upload: ctx.upload,
+       blob: ctx.blob,
+       bill: bill,
+       proof: ctx.proof,
+       actor: ctx.actor,
+       command_key: command_key(ctx.task, :vendor_bill, ctx.verified.authority),
+       provenance: [surface: :ui],
+       extra: []
+     })}
+  end
+
+  defp dispatch_ui_qonto_match({:ok, {:pending, txn}}, %{kind: :vendor_bill} = ctx) do
+    outcome =
+      with {:ok, result} <-
+             continue_direct_approve(
+               ctx.tenant,
+               ctx.task,
+               ctx.upload,
+               ctx.blob,
+               ctx.kind,
+               ctx.reviewed_payload,
+               ctx.verified,
+               ctx.actor
+             ),
+           :ok <- link_pending_bank_transaction(ctx.tenant.id, txn, result.document_id, ctx.actor) do
+        {:ok, Map.put(result, :qonto_action, :linked_pending)}
+      end
+
+    {:handled, outcome}
+  end
+
+  defp dispatch_ui_qonto_match(_other, _ctx), do: :continue
+
+  defp ui_vat_allocation(:vendor_bill, payload),
+    do: get_in(payload, ["metadata", "vat_allocation"]) || "shared"
+
+  defp ui_vat_allocation(_kind, _payload), do: "shared"
+
+  defp build_ui_vat_switch_ctx(ctx, txn) do
+    bill_payload =
+      ctx.reviewed_payload
+      |> normalize_for_vat_switch_bill(ctx.kind)
+      |> prepare_direct_payload(ctx.tenant, ctx.task, :vendor_bill)
+      |> put_proof(ctx.proof)
+
+    %{
+      surface: :ui,
+      tenant: ctx.tenant,
+      actor: ctx.actor,
+      task: ctx.task,
+      upload: ctx.upload,
+      blob: ctx.blob,
+      txn: txn,
+      payload: bill_payload,
+      vendor: nil,
+      proof: ctx.proof,
+      command_key: command_key(ctx.task, :vendor_bill, ctx.verified.authority),
+      provenance: [],
+      extra: [proof: ctx.proof]
+    }
+  end
+
+  defp ui_completion(
+         %Task{status: :resolved, resolution_type: :completed, metadata: metadata} = task,
+         actor
+       ) do
+    completion = get_in(metadata || %{}, [@completion_key, "state"]) || %{}
+    kind = completion["document_kind"]
+    doc_id = completion["document_id"]
+
+    if task.resolved_by_id == Actor.user_id(actor) and
+         kind in ["vendor_bill", "expense"] and
+         completed_record?(task.tenant_id, completion_kind_atom(kind), doc_id) do
+      {:ok, %{document_id: doc_id, record_type: kind}}
     else
-      nil -> {:error, :document_approval_authority_missing}
+      :none
+    end
+  end
+
+  defp ui_completion(_task, _actor), do: :none
+
+  defp attach_to_existing_expense(
+         tenant_id,
+         task,
+         upload,
+         blob,
+         expense,
+         actor,
+         command_key,
+         extra
+       ) do
+    result = %{document_id: expense.id}
+
+    with :ok <- attach_source_file(tenant_id, :expense, upload, blob, result, actor),
+         {:ok, _task} <-
+           resolve_direct_task(task, :expense, result, actor, tenant_id, command_key, extra) do
+      {:ok,
+       %{
+         document_id: expense.id,
+         record_type: "expense",
+         merged: true,
+         qonto_action: :attached_expense
+       }}
+    end
+  end
+
+  defp attach_to_existing_bill(%{
+         tenant: tenant,
+         task: task,
+         upload: upload,
+         blob: blob,
+         bill: bill,
+         proof: proof,
+         actor: actor,
+         command_key: command_key,
+         provenance: provenance,
+         extra: extra
+       }) do
+    result = %{document_id: bill.id}
+
+    with {:ok, _upgraded} <-
+           maybe_upgrade_bill_proof(tenant, bill, proof, actor, command_key, provenance),
+         :ok <- attach_source_file(tenant.id, :vendor_bill, upload, blob, result, actor),
+         {:ok, _task} <-
+           resolve_direct_task(
+             task,
+             :vendor_bill,
+             result,
+             actor,
+             tenant.id,
+             command_key,
+             Keyword.put(extra, :proof, proof)
+           ) do
+      {:ok,
+       %{
+         document_id: bill.id,
+         record_type: "vendor_bill",
+         merged: true,
+         qonto_action: :attached_bill
+       }}
+    end
+  end
+
+  defp maybe_upgrade_bill_proof(tenant, bill, "invoice", actor, command_key, provenance) do
+    if ExtractedBill.bill_proof(bill) == "receipt" do
+      upgrade_proof(tenant, bill, actor, command_key, provenance)
+    else
+      {:ok, %{document_id: bill.id, merged: true}}
+    end
+  end
+
+  defp maybe_upgrade_bill_proof(_tenant, bill, _proof, _actor, _command_key, _provenance),
+    do: {:ok, %{document_id: bill.id, merged: true}}
+
+  defp link_pending_bank_transaction(tenant_id, txn, bill_id, actor) do
+    case VendorBill |> where([b], b.tenant_id == ^tenant_id and b.id == ^bill_id) |> Repo.one() do
+      nil ->
+        {:error, :document_approval_target_changed}
+
+      %VendorBill{approval_status: status} when status in [:void, :rejected] ->
+        :ok
+
+      %VendorBill{payment_status: :paid} ->
+        :ok
+
+      %VendorBill{} = bill ->
+        persist_pending_bill_link(tenant_id, txn, bill, actor)
+    end
+  end
+
+  defp persist_pending_bill_link(tenant_id, txn, bill, actor) do
+    vendor_uuid = resolve_vendor_uuid(tenant_id, bill.vendor_id)
+
+    metadata =
+      (txn.metadata || %{})
+      |> Map.delete("matched_rule")
+      |> Map.put("matched_vendor_bill_id", bill.id)
+
+    case Banking.categorize_bank_transaction(
+           txn,
+           %{
+             transaction_type: "bill_payment",
+             vendor_id: vendor_uuid,
+             expense_account_id: nil,
+             expense_account_code: nil,
+             revenue_account_id: nil,
+             revenue_account_code: nil,
+             transfer_account_id: nil,
+             transfer_account_code: nil,
+             metadata: metadata
+           },
+           tenant: tenant_id,
+           actor: actor
+         ) do
+      {:ok, _updated} -> :ok
       {:error, _reason} = error -> error
+    end
+  end
+
+  defp resolve_vendor_uuid(_tenant_id, nil), do: nil
+
+  defp resolve_vendor_uuid(tenant_id, vendor_ref) when is_binary(vendor_ref) do
+    case Ecto.UUID.cast(vendor_ref) do
+      {:ok, uuid} ->
+        uuid
+
+      :error ->
+        Vendor
+        |> where([v], v.tenant_id == ^tenant_id and v.source_id == ^vendor_ref)
+        |> select([v], v.id)
+        |> limit(1)
+        |> Repo.one()
     end
   end
 
@@ -293,6 +677,7 @@ defmodule Backfill.Inbox.DocumentApproval do
       finish_approval(approve_extracted_locked(tenant_id, task_id, actor, request_identity))
     end)
     |> Repo.unwrap_transaction()
+    |> maybe_run_vat_switch()
   end
 
   defp approve_extracted_locked(tenant_id, task_id, actor, request_identity) do
@@ -320,9 +705,146 @@ defmodule Backfill.Inbox.DocumentApproval do
            |> ExtractedBill.payload(proof, tenant)
            |> then(&prepare_direct_payload(&1, tenant, task, :vendor_bill)),
          {:ok, vendor, _read} <-
-           authorize_party(tenant.id, Vendor, nil, payload["vendor_name"]),
-         provenance = api_provenance(request_identity),
-         {:ok, outcome} <-
+           authorize_party(tenant.id, Vendor, nil, payload["vendor_name"]) do
+      approve_extracted_with_qonto(%{
+        tenant: tenant,
+        task: task,
+        upload: upload,
+        blob: blob,
+        payload: payload,
+        vendor: vendor,
+        proof: proof,
+        actor: actor,
+        verified: verified,
+        command_key: command_key,
+        provenance: api_provenance(request_identity),
+        request_identity: request_identity
+      })
+    end
+  end
+
+  defp approve_extracted_with_qonto(ctx) do
+    case QontoMatch.resolve(
+           ctx.tenant.id,
+           ctx.upload,
+           ctx.payload["total_amount"],
+           ctx.payload["currency"],
+           lock?: true
+         ) do
+      {:ok, {:reconciled_expense, _txn, expense}} ->
+        attach_api_expense(ctx, expense)
+
+      {:ok, {:posted_expense, txn, expense}} ->
+        handle_api_posted_expense(ctx, txn, expense)
+
+      {:ok, {:bill_payment, _txn, bill}} ->
+        attach_to_existing_bill(%{
+          tenant: ctx.tenant,
+          task: ctx.task,
+          upload: ctx.upload,
+          blob: ctx.blob,
+          bill: bill,
+          proof: ctx.proof,
+          actor: ctx.actor,
+          command_key: ctx.command_key,
+          provenance: ctx.provenance,
+          extra: [
+            metadata: %{
+              "api_approval" =>
+                api_approval(ctx.actor, ctx.request_identity, ctx.proof, %{merged: true})
+            },
+            notes_suffix: ":api-client:#{ctx.actor.api_client_id}"
+          ]
+        })
+
+      {:ok, {:pending, txn}} ->
+        with {:ok, outcome} <- approve_extracted_standard(ctx),
+             :ok <-
+               link_pending_bank_transaction(ctx.tenant.id, txn, outcome.document_id, ctx.actor) do
+          {:ok, outcome}
+        end
+
+      _other ->
+        approve_extracted_standard(ctx)
+    end
+  end
+
+  defp attach_api_expense(ctx, expense) do
+    expense_key = command_key(ctx.task, :expense, ctx.verified.authority)
+
+    attach_to_existing_expense(
+      ctx.tenant.id,
+      ctx.task,
+      ctx.upload,
+      ctx.blob,
+      expense,
+      ctx.actor,
+      expense_key,
+      metadata: %{
+        "api_approval" =>
+          api_approval(ctx.actor, ctx.request_identity, ctx.proof, %{merged: true})
+      },
+      notes_suffix: ":api-client:#{ctx.actor.api_client_id}"
+    )
+  end
+
+  defp handle_api_posted_expense(ctx, txn, expense) do
+    allocation = ExtractedBill.vat_allocation(ctx.tenant.id, ctx.vendor)
+
+    case QontoMatch.deductible_vat_decision(
+           ctx.tenant,
+           ctx.payload["lines"],
+           allocation,
+           ctx.payload["tax_amount"]
+         ) do
+      :no_deductible_vat ->
+        attach_api_expense(ctx, expense)
+
+      {:error, :vat_deduction_unset} ->
+        {:error, :vat_deduction_unset}
+
+      :deductible_vat ->
+        {:ok,
+         {:vat_switch,
+          %{
+            surface: :api,
+            tenant: ctx.tenant,
+            actor: ctx.actor,
+            task: ctx.task,
+            upload: ctx.upload,
+            blob: ctx.blob,
+            txn: txn,
+            payload: put_metadata(ctx.payload, "vat_allocation", allocation),
+            vendor: ctx.vendor,
+            proof: ctx.proof,
+            command_key: ctx.command_key,
+            provenance: ctx.provenance,
+            extra: [
+              proof: ctx.proof,
+              metadata: %{
+                "api_approval" =>
+                  api_approval(ctx.actor, ctx.request_identity, ctx.proof, %{merged: false})
+              },
+              notes_suffix: ":api-client:#{ctx.actor.api_client_id}"
+            ]
+          }}}
+    end
+  end
+
+  defp approve_extracted_standard(%{
+         tenant: tenant,
+         task: task,
+         upload: upload,
+         blob: blob,
+         payload: payload,
+         vendor: vendor,
+         proof: proof,
+         actor: actor,
+         command_key: command_key,
+         provenance: provenance,
+         request_identity: request_identity
+       }) do
+    with {:ok, outcome} <-
            api_bill(tenant, task, payload, vendor, proof, actor, command_key, provenance),
          result = %{document_id: outcome.document_id},
          :ok <- attach_source_file(tenant.id, :vendor_bill, upload, blob, result, actor),
@@ -332,7 +854,8 @@ defmodule Backfill.Inbox.DocumentApproval do
              metadata: %{"api_approval" => api_approval(actor, request_identity, proof, outcome)},
              notes_suffix: ":api-client:#{actor.api_client_id}"
            ) do
-      {:ok, %{document_id: outcome.document_id, merged: outcome.merged}}
+      {:ok,
+       %{document_id: outcome.document_id, record_type: "vendor_bill", merged: outcome.merged}}
     end
   end
 
@@ -425,15 +948,27 @@ defmodule Backfill.Inbox.DocumentApproval do
   defp api_completion(%Task{status: :resolved, metadata: metadata} = task, actor) do
     approval = Map.get(metadata || %{}, "api_approval") || %{}
     completion = get_in(metadata || %{}, [@completion_key, "state"]) || %{}
+    kind = completion["document_kind"]
 
     if approval["api_client_id"] == actor.api_client_id and
-         completion["document_kind"] == "vendor_bill" and
-         completed_record?(task.tenant_id, :vendor_bill, completion["document_id"]),
-       do: {:ok, %{document_id: completion["document_id"], merged: approval["merged"] == true}},
+         kind in ["vendor_bill", "expense"] and
+         completed_record?(task.tenant_id, completion_kind_atom(kind), completion["document_id"]),
+       do:
+         {:ok,
+          %{
+            document_id: completion["document_id"],
+            record_type: kind,
+            merged: approval["merged"] == true
+          }},
        else: :none
   end
 
   defp api_completion(_task, _actor), do: :none
+
+  defp completion_kind_atom("vendor_bill"), do: :vendor_bill
+  defp completion_kind_atom("expense"), do: :expense
+  defp completion_kind_atom("quote"), do: :quote
+  defp completion_kind_atom(_other), do: nil
 
   defp validate_api_actor(%Actor{user: nil} = actor, tenant_id) do
     if is_binary(actor.api_client_id) and Actor.tenant_id(actor) == tenant_id,
@@ -464,7 +999,11 @@ defmodule Backfill.Inbox.DocumentApproval do
            |> Repo.one() do
       {:ok, tenant,
        Actor.for_api_client(tenant,
-         scopes: Enum.uniq((client.scopes || []) ++ ["finance:read", "finance:write"]),
+         scopes:
+           Enum.uniq(
+             (client.scopes || []) ++
+               ["finance:read", "finance:write", "banking:read", "banking:write"]
+           ),
          api_client_id: client.id,
          api_client_name: client.name
        )}
@@ -507,8 +1046,14 @@ defmodule Backfill.Inbox.DocumentApproval do
     end
   end
 
-  defp completed_record?(tenant_id, kind, document_id) when is_binary(document_id) do
-    resource = if kind == :vendor_bill, do: VendorBill, else: Quote
+  defp completed_record?(tenant_id, kind, document_id)
+       when kind in [:vendor_bill, :quote, :expense] and is_binary(document_id) do
+    resource =
+      case kind do
+        :vendor_bill -> VendorBill
+        :expense -> Expense
+        :quote -> Quote
+      end
 
     resource
     |> where([row], row.tenant_id == ^tenant_id and row.id == ^document_id)
@@ -708,7 +1253,7 @@ defmodule Backfill.Inbox.DocumentApproval do
       "document-approval:v1:#{kind}:#{CanonicalJSON.sha256(%{"key" => command_key})}:#{document_id}" <>
         Keyword.get(extra, :notes_suffix, "")
 
-    with %CanonicalVersion{} = version <- lock_target_head(tenant_id, document_id),
+    with {:ok, version} <- target_head_for_completion(tenant_id, kind, document_id),
          state =
            kind
            |> completed_target_state(%{id: document_id}, version, command_key)
@@ -731,8 +1276,21 @@ defmodule Backfill.Inbox.DocumentApproval do
         actor: actor
       )
     else
-      nil -> {:error, :document_approval_target_changed}
       {:error, _reason} = error -> error
+    end
+  end
+
+  defp target_head_for_completion(tenant_id, :expense, document_id) do
+    case lock_target_head(tenant_id, document_id) do
+      %CanonicalVersion{} = version -> {:ok, version}
+      nil -> {:ok, nil}
+    end
+  end
+
+  defp target_head_for_completion(tenant_id, _kind, document_id) do
+    case lock_target_head(tenant_id, document_id) do
+      %CanonicalVersion{} = version -> {:ok, version}
+      nil -> {:error, :document_approval_target_changed}
     end
   end
 
@@ -1096,9 +1654,9 @@ defmodule Backfill.Inbox.DocumentApproval do
     %{
       "document_kind" => Atom.to_string(kind),
       "document_id" => target.id,
-      "document_version_id" => version.id,
-      "mutation_id" => version.mutation_id,
-      "canonical_content_hash" => version.canonical_content_hash,
+      "document_version_id" => version && version.id,
+      "mutation_id" => version && version.mutation_id,
+      "canonical_content_hash" => version && version.canonical_content_hash,
       "command_key_digest" => CanonicalJSON.sha256(%{"command_key" => command_key})
     }
   end
@@ -1327,6 +1885,301 @@ defmodule Backfill.Inbox.DocumentApproval do
       )
     end)
     |> Repo.unwrap_transaction()
+    |> maybe_run_vat_switch()
+  end
+
+  defp maybe_run_vat_switch({:ok, {:vat_switch, ctx}}), do: execute_vat_switch(ctx)
+  defp maybe_run_vat_switch(other), do: other
+
+  # Orchestrated outside any wrapping transaction so 44566 creation, unpost, bill posting,
+  # and bill payment each own their transaction and Ash notifications. Serialized per task
+  # so concurrent retries observe the resolved task instead of duplicating work.
+  defp execute_vat_switch(ctx) do
+    :global.trans({{:qonto_vat_switch, ctx.tenant.id, ctx.task.id}, self()}, fn ->
+      case recheck_vat_switch_state(ctx) do
+        {:already_completed, result} ->
+          {:ok, result}
+
+        {:proceed, fresh_txn} ->
+          run_vat_switch_steps(%{ctx | txn: fresh_txn})
+
+        {:error, _reason} = error ->
+          error
+      end
+    end)
+  end
+
+  defp recheck_vat_switch_state(ctx) do
+    Repo.transaction(fn ->
+      Repo.put_tenant(ctx.tenant.id)
+      evaluate_fresh_vat_switch_state(ctx)
+    end)
+    |> Repo.unwrap_transaction()
+  end
+
+  defp evaluate_fresh_vat_switch_state(ctx) do
+    case lock_task(ctx.tenant.id, ctx.task.id) do
+      %Task{} = task -> check_fresh_task_and_txn(task, ctx)
+      nil -> {:error, :document_approval_authority_missing}
+    end
+  end
+
+  defp check_fresh_task_and_txn(%Task{status: :resolved} = task, ctx) do
+    case existing_completion(task, ctx.surface, ctx.actor) do
+      {:ok, result} -> {:already_completed, result}
+      :none -> {:error, :document_approval_task_terminal}
+    end
+  end
+
+  defp check_fresh_task_and_txn(%Task{status: status}, ctx)
+       when status in [:open, :in_progress] do
+    fresh_txn =
+      BankTransaction
+      |> where([t], t.tenant_id == ^ctx.tenant.id and t.id == ^ctx.txn.id)
+      |> lock("FOR UPDATE")
+      |> Repo.one()
+
+    case fresh_txn do
+      %BankTransaction{status: :posted} = txn -> {:proceed, txn}
+      _other -> {:error, :document_approval_target_changed}
+    end
+  end
+
+  defp check_fresh_task_and_txn(_task, _ctx), do: {:error, :document_approval_task_terminal}
+
+  defp existing_completion(task, :api, actor), do: api_completion(task, actor)
+  defp existing_completion(task, _surface, actor), do: ui_completion(task, actor)
+
+  defp run_vat_switch_steps(%{tenant: tenant, actor: actor, txn: txn} = ctx) do
+    with {:ok, payload} <- prepare_vat_switch_payload(ctx),
+         :ok <- preflight_vat_switch(tenant, txn, payload, actor),
+         {:ok, %{bank_transaction: unposted_txn}} <-
+           BankTransactionMutationService.unpost(txn, tenant,
+             actor: actor,
+             surface: ctx.surface,
+             executor_id: "Backfill.Inbox.DocumentApproval/qonto_vat_switch/unpost"
+           ),
+         {:ok, bill} <- create_vat_switch_bill(ctx, payload),
+         {:ok, posted_bill} <-
+           VendorBillAutoPost.ensure_posted(bill, tenant,
+             actor: actor,
+             surface: ctx.surface,
+             idempotency_key: "#{ctx.command_key}:vat-switch-post",
+             executor_id: "Backfill.Inbox.DocumentApproval/qonto_vat_switch/post"
+           ),
+         {:ok, _applied} <-
+           BankTransactionMutationService.apply_to_vendor_bill(
+             unposted_txn,
+             posted_bill.id,
+             Decimal.abs(unposted_txn.amount),
+             tenant,
+             actor: actor,
+             surface: ctx.surface,
+             categorization: %{
+               "transaction_type" => "bill_payment",
+               "vendor_id" => posted_bill.vendor_id
+             },
+             executor_id: "Backfill.Inbox.DocumentApproval/qonto_vat_switch/apply"
+           ),
+         :ok <- resolve_vat_switch_task(ctx, posted_bill.id) do
+      {:ok,
+       %{
+         document_id: posted_bill.id,
+         record_type: "vendor_bill",
+         merged: false,
+         qonto_action: :vat_switched
+       }}
+    end
+  end
+
+  defp prepare_vat_switch_payload(%{
+         surface: :api,
+         tenant: tenant,
+         vendor: vendor,
+         payload: payload
+       }) do
+    Repo.with_tenant(tenant.id, fn ->
+      with {:ok, account_id} <- ExtractedBill.expense_account(tenant.id, vendor) do
+        {:ok, Map.update!(payload, "lines", &put_charge_account(&1, account_id))}
+      end
+    end)
+  end
+
+  defp prepare_vat_switch_payload(%{payload: payload}), do: {:ok, payload}
+
+  defp preflight_vat_switch(tenant, txn, payload, actor) do
+    lines = Map.get(payload, "lines", [])
+
+    with :ok <- verify_unpostable_txn(tenant.id, txn),
+         {:ok, _conn_id} <- ConnectionDefaults.api_connection_id(tenant),
+         :ok <- verify_vat_switch_bill_inputs(tenant.id, payload, lines),
+         :ok <- ensure_vat_account_when_postable(tenant, actor, lines, payload) do
+      VendorBillAutoPost.preflight_for_new_bill(
+        tenant,
+        lines,
+        payload["tax_amount"],
+        payload["currency"]
+      )
+    end
+  end
+
+  defp ensure_vat_account_when_postable(tenant, actor, lines, payload) do
+    # Check approval mode first so refusing :vendor_bill_approval_required does not create 44566.
+    case VendorBillAutoPost.preflight_for_new_bill(
+           tenant,
+           lines,
+           payload["tax_amount"],
+           payload["currency"]
+         ) do
+      {:error, :vendor_bill_approval_required} = err ->
+        err
+
+      {:error, :vat_deduction_unset} = err ->
+        err
+
+      {:error, :bill_payment_allocation_valuation_unsupported} = err ->
+        err
+
+      _ok_or_missing_slot ->
+        VatAccounts.ensure_for_purchase(tenant, actor, lines)
+    end
+  end
+
+  defp verify_unpostable_txn(tenant_id, txn) do
+    attempt_id = get_in(txn.metadata || %{}, ["bank_mutation_attempt_id"])
+
+    with true <-
+           (txn.status == :posted and is_binary(attempt_id)) ||
+             {:error, :bank_posting_attempt_missing},
+         {:ok, %BankAccount{status: :active, gl_account_id: gl_id}} when is_binary(gl_id) <-
+           Ash.get(BankAccount, txn.bank_account_id,
+             tenant: tenant_id,
+             authorize?: false,
+             not_found_error?: false
+           ) do
+      :ok
+    else
+      {:error, _reason} = error -> error
+      _invalid -> {:error, :bank_account_gl_account_id_required}
+    end
+  end
+
+  defp verify_vat_switch_bill_inputs(tenant_id, payload, lines) do
+    Repo.with_tenant(tenant_id, fn ->
+      with true <- valid_lines?(lines) || {:error, :document_approval_vendor_bill_lines_required},
+           {:ok, _accounts} <-
+             authorize_accounts(
+               tenant_id,
+               lines |> Enum.reject(&tax_line?/1) |> Enum.map(& &1["account_id"])
+             ),
+           {:ok, party, _read} <-
+             authorize_party(tenant_id, Vendor, payload["vendor_id"], payload["vendor_name"]),
+           true <-
+             (not is_nil(party) or presence(payload["vendor_name"]) != nil) ||
+               {:error, :document_approval_party_required} do
+        :ok
+      end
+    end)
+  end
+
+  defp create_vat_switch_bill(ctx, payload) do
+    Repo.transaction(fn ->
+      Repo.put_tenant(ctx.tenant.id)
+
+      with %Task{} = task <- lock_task(ctx.tenant.id, ctx.task.id),
+           %Upload{} = upload <- lock_upload(ctx.tenant.id, ctx.upload.id),
+           {:ok, %{document_id: bill_id} = result} <-
+             create_direct(
+               ctx.tenant,
+               task,
+               :vendor_bill,
+               payload,
+               ctx.actor,
+               ctx.command_key,
+               ctx.provenance
+             ),
+           :ok <-
+             attach_source_file(
+               ctx.tenant.id,
+               :vendor_bill,
+               upload,
+               ctx.blob,
+               result,
+               ctx.actor
+             ),
+           {:ok, bill} <-
+             Procurement.get_canonical_vendor_bill(bill_id,
+               tenant: ctx.tenant.id,
+               authorize?: false
+             ) do
+        {:ok, bill}
+      else
+        nil -> Repo.rollback(:document_approval_authority_missing)
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
+    |> Repo.unwrap_transaction()
+  end
+
+  defp resolve_vat_switch_task(ctx, bill_id) do
+    Repo.transaction(fn ->
+      Repo.put_tenant(ctx.tenant.id)
+
+      with %Task{} = task <- lock_task(ctx.tenant.id, ctx.task.id),
+           {:ok, _resolved} <-
+             resolve_direct_task(
+               task,
+               :vendor_bill,
+               %{document_id: bill_id},
+               ctx.actor,
+               ctx.tenant.id,
+               ctx.command_key,
+               ctx.extra
+             ) do
+        :ok
+      else
+        nil -> Repo.rollback(:document_approval_authority_missing)
+        {:error, reason} -> Repo.rollback(reason)
+      end
+    end)
+    |> Repo.unwrap_transaction()
+  end
+
+  defp normalize_for_vat_switch_bill(payload, :vendor_bill), do: payload
+
+  defp normalize_for_vat_switch_bill(payload, :expense) do
+    default_account = payload["expense_account_id"]
+    total = payload["total_amount"] || payload["amount"]
+    lines = Enum.map(payload["lines"] || [], &normalize_vat_switch_line(&1, default_account))
+
+    %{
+      "vendor_id" => payload["vendor_id"],
+      "vendor_name" => payload["vendor_name"] || payload["description"],
+      "currency" => payload["currency"],
+      "total_amount" => total,
+      "subtotal" => vat_switch_subtotal(total, payload["tax_amount"], payload["subtotal"]),
+      "tax_amount" => payload["tax_amount"],
+      "bill_date" => payload["bill_date"] || payload["expense_date"],
+      "due_date" => payload["due_date"] || payload["expense_date"],
+      "metadata" => Map.put(payload["metadata"] || %{}, "vat_allocation", "shared"),
+      "lines" => lines
+    }
+  end
+
+  defp normalize_vat_switch_line(line, default_account) do
+    if tax_line?(line) do
+      line
+    else
+      account_id = line["account_id"] || line["expense_account_id"] || default_account
+      line |> Map.delete("expense_account_id") |> Map.put("account_id", account_id)
+    end
+  end
+
+  defp vat_switch_subtotal(total, tax_amount, fallback) do
+    case {Decimal.cast(total), Decimal.cast(tax_amount)} do
+      {{:ok, total_dec}, {:ok, tax_dec}} -> Decimal.sub(total_dec, tax_dec) |> Decimal.to_string()
+      _other -> fallback || total
+    end
   end
 
   defp finish_approval({:ok, result}), do: {:ok, result}

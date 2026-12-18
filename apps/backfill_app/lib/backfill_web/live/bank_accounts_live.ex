@@ -233,35 +233,12 @@ defmodule BackfillWeb.BankAccountsLive do
       {:ok, transaction} ->
         socket = Data.load_accounts_if_needed(socket)
         socket = Data.load_parties(socket)
-
-        metadata = transaction.metadata || %{}
-        bank_account = socket.assigns[:selected_account]
-
-        form = %{
-          "transaction_type" =>
-            transaction.transaction_type || detect_default_type(transaction, bank_account),
-          "expense_account_id" => transaction.expense_account_id,
-          "revenue_account_id" => transaction.revenue_account_id,
-          "transfer_account_id" => transaction.transfer_account_id,
-          "customer_id" => Map.get(transaction, :customer_id) || metadata["customer_id"],
-          "vendor_id" => Map.get(transaction, :vendor_id) || metadata["vendor_id"],
-          "category" => transaction.category || "",
-          "save_as_rule" => false
-        }
-
-        transaction_title =
-          case transaction.description do
-            description when is_binary(description) and description != "" ->
-              description
-
-            _ ->
-              transaction.source_id || String.slice(transaction.id, 0, 8)
-          end
+        form = build_categorize_form(transaction, socket.assigns[:selected_account])
 
         socket
         |> assign(:selected_transaction_id, transaction_id)
         |> assign(:selected_transaction, transaction)
-        |> assign(:page_title, "Bank Transaction • #{transaction_title}")
+        |> assign(:page_title, "Bank Transaction • #{transaction_title(transaction)}")
         |> assign(:categorize_form, form)
         |> assign(:active_tab, "overview")
         |> assign(:matching_invoices, [])
@@ -270,6 +247,7 @@ defmodule BackfillWeb.BankAccountsLive do
         |> assign(:matching_bills, [])
         |> assign(:selected_bills, MapSet.new())
         |> assign(:bill_allocations, %{})
+        |> maybe_load_payment_matches(transaction.status, form["transaction_type"])
 
       {:error, _} ->
         socket
@@ -277,6 +255,37 @@ defmodule BackfillWeb.BankAccountsLive do
         |> assign(:selected_transaction, nil)
     end
   end
+
+  defp build_categorize_form(transaction, bank_account) do
+    metadata = transaction.metadata || %{}
+
+    %{
+      "transaction_type" =>
+        transaction.transaction_type || detect_default_type(transaction, bank_account),
+      "expense_account_id" => transaction.expense_account_id,
+      "revenue_account_id" => transaction.revenue_account_id,
+      "transfer_account_id" => transaction.transfer_account_id,
+      "customer_id" => Map.get(transaction, :customer_id) || metadata["customer_id"],
+      "vendor_id" => Map.get(transaction, :vendor_id) || metadata["vendor_id"],
+      "category" => transaction.category || "",
+      "save_as_rule" => false
+    }
+  end
+
+  defp transaction_title(%{description: description})
+       when is_binary(description) and description != "",
+       do: description
+
+  defp transaction_title(transaction),
+    do: transaction.source_id || String.slice(transaction.id, 0, 8)
+
+  defp maybe_load_payment_matches(socket, :pending, "bill_payment"),
+    do: Categorization.handle_load_bill_matches(socket)
+
+  defp maybe_load_payment_matches(socket, :pending, "invoice_payment"),
+    do: Categorization.handle_load_invoice_matches(socket)
+
+  defp maybe_load_payment_matches(socket, _status, _type), do: socket
 
   # ============================================================================
   # handle_event — navigation & misc

@@ -15,8 +15,11 @@ defmodule Backfill.Resources.Finance.BankTransaction do
   use Backfill.ResourceRls
   use Backfill.ResourcePolicy
 
+  import Ecto.Query
+
   alias Ash.Changeset
   alias Backfill.Matching.RuleMatcher
+  alias Backfill.Repo
   require Logger
 
   @valid_transaction_types ~w(deposit expense transfer_in transfer_out bank_fee refund credit_card_charge credit_card_payment credit_card_credit invoice_payment bill_payment other)
@@ -266,12 +269,24 @@ defmodule Backfill.Resources.Finance.BankTransaction do
         tenant_id = Changeset.get_argument(changeset, :tenant_id)
         bank_account_id = Changeset.get_argument(changeset, :bank_account_id)
         canonical = Changeset.get_argument(changeset, :canonical)
+        source_system = Map.get(canonical, "source_system") || "csv"
+        source_id = Map.get(canonical, "source_id")
+
+        {transaction_type, metadata} =
+          preserve_matched_bill_link(
+            tenant_id,
+            bank_account_id,
+            source_system,
+            source_id,
+            Map.get(canonical, "transaction_type") || "other",
+            Map.get(canonical, "metadata") || %{}
+          )
 
         attrs = %{
           tenant_id: tenant_id,
           bank_account_id: bank_account_id,
-          source_system: Map.get(canonical, "source_system") || "csv",
-          source_id: Map.get(canonical, "source_id"),
+          source_system: source_system,
+          source_id: source_id,
           amount: Map.get(canonical, "amount"),
           currency: Map.get(canonical, "currency"),
           posted_at: Map.get(canonical, "posted_at"),
@@ -280,7 +295,7 @@ defmodule Backfill.Resources.Finance.BankTransaction do
           merchant_name: Map.get(canonical, "merchant_name"),
           merchant_category_code: Map.get(canonical, "merchant_category_code"),
           category: Map.get(canonical, "category"),
-          transaction_type: Map.get(canonical, "transaction_type") || "other",
+          transaction_type: transaction_type,
           expense_account_code: Map.get(canonical, "expense_account_code"),
           revenue_account_code: Map.get(canonical, "revenue_account_code"),
           transfer_account_code: Map.get(canonical, "transfer_account_code"),
@@ -289,7 +304,7 @@ defmodule Backfill.Resources.Finance.BankTransaction do
           reference_number: Map.get(canonical, "reference_number"),
           running_balance: Map.get(canonical, "running_balance"),
           raw_description: Map.get(canonical, "raw_description"),
-          metadata: Map.get(canonical, "metadata") || %{}
+          metadata: metadata
         }
 
         Enum.reduce(attrs, changeset, fn {field, value}, acc ->
@@ -568,6 +583,60 @@ defmodule Backfill.Resources.Finance.BankTransaction do
       )
     end
   end
+
+  # Keeps a Qonto-matched pending bill link (and unpost chain id) across provider resync upserts.
+  defp preserve_matched_bill_link(
+         tenant_id,
+         bank_account_id,
+         source_system,
+         source_id,
+         incoming_type,
+         incoming_metadata
+       ) do
+    case existing_pending_bill_metadata(tenant_id, bank_account_id, source_system, source_id) do
+      %{"matched_vendor_bill_id" => bill_id} = existing_meta
+      when is_binary(bill_id) and bill_id != "" ->
+        merged =
+          incoming_metadata
+          |> Map.put("matched_vendor_bill_id", bill_id)
+          |> copy_if_present(existing_meta, "bank_unpost_attempt_id")
+          |> copy_if_present(existing_meta, "bank_unpost_authority_digest")
+
+        {"bill_payment", merged}
+
+      _other ->
+        {incoming_type, incoming_metadata}
+    end
+  end
+
+  defp copy_if_present(dest, src, key) do
+    case Map.get(src, key) do
+      value when is_binary(value) and value != "" -> Map.put(dest, key, value)
+      _other -> dest
+    end
+  end
+
+  defp existing_pending_bill_metadata(tenant_id, bank_account_id, source_system, source_id)
+       when is_binary(tenant_id) and is_binary(bank_account_id) and is_binary(source_system) and
+              is_binary(source_id) do
+    Repo.with_tenant(tenant_id, fn ->
+      __MODULE__
+      |> where(
+        [t],
+        t.tenant_id == ^tenant_id and
+          t.bank_account_id == ^bank_account_id and
+          t.source_system == ^source_system and
+          t.source_id == ^source_id and
+          t.status == :pending and
+          t.transaction_type == "bill_payment"
+      )
+      |> select([t], t.metadata)
+      |> Repo.one()
+    end)
+  end
+
+  defp existing_pending_bill_metadata(_tenant_id, _bank_account_id, _source_system, _source_id),
+    do: nil
 
   defp evaluate_rules_after_ingest(changeset, _context) do
     Changeset.after_action(changeset, fn _changeset, transaction ->

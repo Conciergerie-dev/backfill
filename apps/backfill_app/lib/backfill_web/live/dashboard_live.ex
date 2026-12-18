@@ -15,7 +15,7 @@ defmodule BackfillWeb.DashboardLive do
   alias Backfill.Dashboard.{DashboardData, SetupChecklist}
   alias Backfill.DashboardConfig
   alias Backfill.Domains.Banking
-  alias Backfill.Finance.BankTransactionPostingService
+  alias Backfill.Finance.{BankTransactionPostingService, VendorBillAutoPost}
   alias Backfill.Ledger.{CurrencyResolution, UnresolvedCurrencyError}
   alias Backfill.NavCounts
   alias Backfill.Repo
@@ -187,7 +187,7 @@ defmodule BackfillWeb.DashboardLive do
         {:error, {:post, _transaction, reason}} ->
           {:noreply,
            socket
-           |> put_flash(:error, "Posting failed; no changes were applied: #{inspect(reason)}")
+           |> put_flash(:error, VendorBillAutoPost.error_message(reason))
            |> refresh_action_data()}
       end
     else

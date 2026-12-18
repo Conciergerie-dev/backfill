@@ -101,6 +101,8 @@ defmodule BackfillWeb.InboxLive do
      |> assign(:detail_expanded, false)
      # Document review state
      |> assign(:document_form, %{})
+     |> assign(:qonto_upload, nil)
+     |> assign(:qonto_match, nil)
      |> assign(:selected_transaction_ids, MapSet.new())
      |> assign(:doc_review_bank_accounts, [])
      |> assign(:selected_bank_account_id, nil)

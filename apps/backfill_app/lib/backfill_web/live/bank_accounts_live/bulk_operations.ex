@@ -16,7 +16,8 @@ defmodule BackfillWeb.BankAccountsLive.BulkOperations do
   import Phoenix.Component, only: [assign: 3]
 
   alias Backfill.Domains.Banking
-  alias Backfill.Finance.BankTransactionMutationService
+  alias Backfill.Finance.{BankTransactionMutationService, VendorBillAutoPost}
+  alias Backfill.Inbox.DocumentApproval.QontoMatch
   alias BackfillWeb.BankAccountsLive.Data
 
   # ============================================================================
@@ -272,6 +273,9 @@ defmodule BackfillWeb.BankAccountsLive.BulkOperations do
                |> put_flash(:info, "Posted #{length(posted)} transactions")
                |> Data.load_filtered_transactions()}
 
+            {:error, {_txn_id, reason}} ->
+              {:noreply, put_flash(socket, :error, VendorBillAutoPost.error_message(reason))}
+
             {:error, reason} ->
               {:noreply, put_flash(socket, :error, "Bulk posting failed: #{inspect(reason)}")}
           end
@@ -493,6 +497,9 @@ defmodule BackfillWeb.BankAccountsLive.BulkOperations do
 
       type when type in ["transfer_in", "transfer_out", "credit_card_payment"] ->
         has_account_id?(txn.transfer_account_id)
+
+      "bill_payment" ->
+        is_binary(QontoMatch.matched_vendor_bill_id(txn))
 
       _ ->
         false

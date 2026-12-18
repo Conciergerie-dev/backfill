@@ -16,6 +16,7 @@ defmodule Backfill.Finance.BankTransactionPostingService do
   """
 
   alias Backfill.Finance.BankTransactionMutationService
+  alias Backfill.Inbox.DocumentApproval.QontoMatch
 
   @expense_types ["expense", "bank_fee", "credit_card_charge", "credit_card_credit", "refund"]
   @revenue_types ["deposit"]
@@ -54,8 +55,19 @@ defmodule Backfill.Finance.BankTransactionPostingService do
   `:customer_id`). Returns `{:ok, params}` or `:incomplete`.
   """
   def suggested_categorize_params(txn) do
-    type = Map.get(txn, :transaction_type)
+    case {Map.get(txn, :transaction_type), QontoMatch.matched_vendor_bill_id(txn)} do
+      {"bill_payment", bill_id} when is_binary(bill_id) ->
+        {:ok,
+         %{transaction_type: "bill_payment", matched_vendor_bill_id: bill_id}
+         |> maybe_put(:category, Map.get(txn, :category))
+         |> maybe_put(:vendor_id, Map.get(txn, :vendor_id))}
 
+      {type, _bill_id} ->
+        suggested_account_params(txn, type)
+    end
+  end
+
+  defp suggested_account_params(txn, type) do
     cond do
       type in @expense_types and Map.get(txn, :expense_account_id) ->
         {:ok, suggestion(txn, type, :expense_account_id)}
@@ -110,12 +122,20 @@ defmodule Backfill.Finance.BankTransactionPostingService do
         "Backfill.Finance.BankTransactionPostingService/categorize_and_post"
       )
 
-    case BankTransactionMutationService.categorize_and_post(
-           transaction,
-           categorize_params,
-           tenant,
-           command_opts
-         ) do
+    result =
+      if fetch(categorize_params, :transaction_type) == "bill_payment" and
+           is_binary(QontoMatch.matched_vendor_bill_id(transaction)) do
+        BankTransactionMutationService.post(transaction, tenant, command_opts)
+      else
+        BankTransactionMutationService.categorize_and_post(
+          transaction,
+          categorize_params,
+          tenant,
+          command_opts
+        )
+      end
+
+    case result do
       {:ok, result} -> {:ok, result.bank_transaction}
       {:error, reason} -> {:error, {:post, transaction, reason}}
     end

@@ -1,0 +1,376 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
+  @moduledoc """
+  Fork: resolves the Qonto bank transaction linked to an uploaded document and determines
+  how document approval should reconcile with it.
+  """
+
+  import Ecto.Query
+
+  alias Backfill.Repo
+  alias Backfill.Resources.{CanonicalVersion, DocumentEdge}
+  alias Backfill.Resources.Finance.{BankTransaction, BillPayment, Expense, VendorBill}
+  alias Backfill.Vat.Deduction
+
+  @pending_outflow_types [
+    nil,
+    "",
+    "other",
+    "expense",
+    "bank_fee",
+    "credit_card_charge",
+    "bill_payment"
+  ]
+
+  @type match_result ::
+          {:pending, BankTransaction.t()}
+          | {:posted_expense, BankTransaction.t(), Expense.t()}
+          | {:reconciled_expense, BankTransaction.t(), Expense.t()}
+          | {:bill_payment, BankTransaction.t(), VendorBill.t()}
+
+  @type preview :: %{
+          transaction: BankTransaction.t(),
+          action:
+            :attach_expense
+            | :vat_switch
+            | :vat_deduction_unset
+            | :attach_bill
+            | :link_pending,
+          target: Expense.t() | VendorBill.t() | nil
+        }
+
+  @doc "Returns the matched VendorBill UUID stored in a pending transaction's metadata, or nil."
+  @spec matched_vendor_bill_id(map() | nil) :: Ecto.UUID.t() | nil
+  def matched_vendor_bill_id(%{metadata: metadata}) when is_map(metadata) do
+    cast_uuid(metadata["matched_vendor_bill_id"])
+  end
+
+  def matched_vendor_bill_id(_txn), do: nil
+
+  @doc "Returns the linked Qonto BankTransaction UUID from an upload's metadata, or nil."
+  @spec bank_transaction_id(map() | nil) :: Ecto.UUID.t() | nil
+  def bank_transaction_id(%{meta: meta}) when is_map(meta) do
+    cast_uuid(get_in(meta, ["qonto", "bank_transaction_id"]))
+  end
+
+  def bank_transaction_id(_upload), do: nil
+
+  @doc """
+  Resolves and strictly validates the Qonto bank transaction linked to `upload`.
+
+  Pass `lock?: true` inside an approval transaction to lock the `BankTransaction` row
+  (`FOR UPDATE`) before branching on its status.
+  """
+  @spec resolve(Ecto.UUID.t(), map() | nil, term(), String.t() | nil, keyword()) ::
+          {:ok, match_result()} | :none
+  def resolve(tenant_id, upload, total_amount, currency, opts \\ []) do
+    lock? = Keyword.get(opts, :lock?, false)
+
+    with txn_id when is_binary(txn_id) <- bank_transaction_id(upload),
+         {:ok, validated_total} <- positive_decimal(total_amount),
+         expected_currency when is_binary(expected_currency) <- normalize_currency(currency),
+         %BankTransaction{} = txn <- fetch_transaction(tenant_id, txn_id, lock?),
+         true <- eligible_transaction?(txn, validated_total, expected_currency) do
+      classify_transaction(tenant_id, txn)
+    else
+      _ineligible -> :none
+    end
+  end
+
+  @doc """
+  Evaluates whether a purchase document carries deductible VAT for `tenant`.
+
+  Returns `:no_deductible_vat` when the document carries no VAT or the deductible rate is 0,
+  `:deductible_vat` when the deductible rate is strictly positive, or
+  `{:error, :vat_deduction_unset}` when the document carries VAT and the company has not
+  configured its VAT deduction setting.
+  """
+  @spec deductible_vat_decision(map(), [map()] | nil, String.t() | nil, term()) ::
+          :deductible_vat | :no_deductible_vat | {:error, :vat_deduction_unset}
+  def deductible_vat_decision(tenant, lines, vat_allocation \\ "shared", tax_amount \\ nil) do
+    if carries_vat?(lines, tax_amount) do
+      deductible_rate_decision(tenant.vat_settings, vat_allocation)
+    else
+      :no_deductible_vat
+    end
+  end
+
+  defp deductible_rate_decision(vat_settings, vat_allocation) do
+    case Deduction.rate(Deduction.setting(vat_settings), vat_allocation) do
+      {:error, :vat_deduction_unset} ->
+        {:error, :vat_deduction_unset}
+
+      {:ok, rate} ->
+        if Decimal.compare(rate, 0) == :gt, do: :deductible_vat, else: :no_deductible_vat
+    end
+  end
+
+  @doc "True when any tax line or header tax amount is non-zero."
+  @spec carries_vat?([map()] | nil, term()) :: boolean()
+  def carries_vat?(lines, tax_amount \\ nil) do
+    line_vat? =
+      lines
+      |> List.wrap()
+      |> Enum.any?(fn line ->
+        line_type = line["line_type"] || line[:line_type]
+        amount = line["tax_amount"] || line[:tax_amount] || line["amount"] || line[:amount]
+        to_string(line_type) == "tax" and non_zero?(amount)
+      end)
+
+    line_vat? or non_zero?(tax_amount)
+  end
+
+  @doc """
+  Read-only preview of the Qonto reconciliation action for the Inbox review UI.
+  """
+  @spec preview(
+          map(),
+          map() | nil,
+          term(),
+          String.t() | nil,
+          [map()] | nil,
+          String.t() | nil,
+          term()
+        ) ::
+          preview() | nil
+  def preview(
+        tenant,
+        upload,
+        total_amount,
+        currency,
+        lines,
+        vat_allocation \\ "shared",
+        tax_amount \\ nil
+      ) do
+    Repo.with_tenant(tenant.id, fn ->
+      case resolve(tenant.id, upload, total_amount, currency, lock?: false) do
+        :none ->
+          nil
+
+        {:ok, {:pending, txn}} ->
+          %{transaction: txn, action: :link_pending, target: nil}
+
+        {:ok, {:reconciled_expense, txn, expense}} ->
+          %{transaction: txn, action: :attach_expense, target: expense}
+
+        {:ok, {:bill_payment, txn, bill}} ->
+          %{transaction: txn, action: :attach_bill, target: bill}
+
+        {:ok, {:posted_expense, txn, expense}} ->
+          preview_posted_expense(tenant, txn, expense, lines, vat_allocation, tax_amount)
+      end
+    end)
+  end
+
+  defp preview_posted_expense(tenant, txn, expense, lines, vat_allocation, tax_amount) do
+    action =
+      case deductible_vat_decision(tenant, lines, vat_allocation, tax_amount) do
+        :no_deductible_vat -> :attach_expense
+        :deductible_vat -> :vat_switch
+        {:error, :vat_deduction_unset} -> :vat_deduction_unset
+      end
+
+    %{transaction: txn, action: action, target: expense}
+  end
+
+  defp fetch_transaction(tenant_id, txn_id, lock?) do
+    query =
+      BankTransaction
+      |> where([t], t.tenant_id == ^tenant_id and t.id == ^txn_id)
+
+    query = if lock?, do: lock(query, "FOR UPDATE"), else: query
+    Repo.one(query)
+  end
+
+  defp eligible_transaction?(%BankTransaction{} = txn, validated_total, expected_currency) do
+    txn.status in [:pending, :posted, :reconciled] and
+      is_struct(txn.amount, Decimal) and
+      Decimal.negative?(txn.amount) and
+      Decimal.compare(Decimal.abs(txn.amount), validated_total) == :eq and
+      normalize_currency(txn.currency) == expected_currency
+  end
+
+  defp classify_transaction(_tenant_id, %BankTransaction{status: :pending} = txn) do
+    if txn.transaction_type in @pending_outflow_types,
+      do: {:ok, {:pending, txn}},
+      else: :none
+  end
+
+  defp classify_transaction(tenant_id, %BankTransaction{status: status} = txn)
+       when status in [:posted, :reconciled] do
+    case linked_target(tenant_id, txn) do
+      {:expense, expense_id} ->
+        resolve_expense(tenant_id, txn, expense_id)
+
+      {:bill_payment, bill_payment_id} ->
+        resolve_bill_payment(tenant_id, txn, bill_payment_id)
+
+      :none ->
+        :none
+    end
+  end
+
+  defp linked_target(tenant_id, txn) do
+    linked_target_from_edge(tenant_id, txn) || linked_target_from_version(tenant_id, txn) || :none
+  end
+
+  defp linked_target_from_edge(tenant_id, txn) do
+    attempt_id = get_in(txn.metadata || %{}, ["bank_mutation_attempt_id"])
+
+    query =
+      DocumentEdge
+      |> where(
+        [e],
+        e.tenant_id == ^tenant_id and
+          e.source_document_type == "bank_transaction" and
+          e.source_document_id == ^txn.id and
+          e.source_system == "bank_transaction_mutation" and
+          fragment("COALESCE(?->>'application_status', 'active') = 'active'", e.metadata)
+      )
+
+    query =
+      if is_binary(attempt_id) do
+        where(query, [e], e.source_ref == ^attempt_id)
+      else
+        order_by(query, [e], desc: e.inserted_at)
+      end
+
+    case query |> limit(1) |> Repo.one() do
+      %DocumentEdge{target_document_type: type, target_document_id: id} ->
+        classify_document_type(type, id)
+
+      nil ->
+        nil
+    end
+  end
+
+  defp linked_target_from_version(_tenant_id, %{canonical_document_version_id: nil}), do: nil
+
+  defp linked_target_from_version(tenant_id, %{canonical_document_version_id: version_id}) do
+    CanonicalVersion
+    |> where([v], v.tenant_id == ^tenant_id and v.id == ^version_id)
+    |> Repo.one()
+    |> case do
+      %CanonicalVersion{document_type: type, document_id: id} ->
+        classify_document_type(type, id)
+
+      nil ->
+        nil
+    end
+  end
+
+  defp classify_document_type(type, id) when type in ["expense", "finance.expense"],
+    do: {:expense, id}
+
+  defp classify_document_type(type, id) when type in ["bill_payment", "finance.bill_payment"],
+    do: {:bill_payment, id}
+
+  defp classify_document_type(_type, _id), do: nil
+
+  defp resolve_expense(tenant_id, txn, expense_id) do
+    Expense
+    |> where(
+      [e],
+      e.tenant_id == ^tenant_id and e.id == ^expense_id and e.approval_status != :void
+    )
+    |> Repo.one()
+    |> case do
+      %Expense{} = expense ->
+        tag = if txn.status == :reconciled, do: :reconciled_expense, else: :posted_expense
+        {:ok, {tag, txn, expense}}
+
+      nil ->
+        :none
+    end
+  end
+
+  defp resolve_bill_payment(tenant_id, txn, bill_payment_id) do
+    bill_ids = settled_vendor_bill_ids(tenant_id, bill_payment_id)
+
+    case bill_ids do
+      [bill_id] ->
+        VendorBill
+        |> where(
+          [b],
+          b.tenant_id == ^tenant_id and b.id == ^bill_id and
+            b.approval_status not in [:void, :rejected]
+        )
+        |> Repo.one()
+        |> case do
+          %VendorBill{} = bill -> {:ok, {:bill_payment, txn, bill}}
+          nil -> :none
+        end
+
+      _zero_or_multiple ->
+        :none
+    end
+  end
+
+  defp settled_vendor_bill_ids(tenant_id, bill_payment_id) do
+    edge_ids =
+      DocumentEdge
+      |> where(
+        [e],
+        e.tenant_id == ^tenant_id and
+          e.source_document_type == "bill_payment" and
+          e.source_document_id == ^bill_payment_id and
+          e.target_document_type == "vendor_bill" and
+          e.edge_type == :settles and
+          fragment("COALESCE(?->>'application_status', 'active') = 'active'", e.metadata)
+      )
+      |> select([e], e.target_document_id)
+      |> Repo.all()
+      |> Enum.uniq()
+
+    if edge_ids != [] do
+      edge_ids
+    else
+      BillPayment
+      |> where([p], p.tenant_id == ^tenant_id and p.id == ^bill_payment_id and p.status != :void)
+      |> select([p], p.bill_id)
+      |> Repo.one()
+      |> cast_uuid()
+      |> List.wrap()
+    end
+  end
+
+  defp cast_uuid(value) when is_binary(value) do
+    case Ecto.UUID.cast(value) do
+      {:ok, uuid} -> uuid
+      :error -> nil
+    end
+  end
+
+  defp cast_uuid(_value), do: nil
+
+  defp positive_decimal(value) when not is_nil(value) do
+    case Decimal.cast(value) do
+      {:ok, decimal} ->
+        if Decimal.positive?(decimal), do: {:ok, decimal}, else: :error
+
+      :error ->
+        :error
+    end
+  end
+
+  defp positive_decimal(_value), do: :error
+
+  defp non_zero?(nil), do: false
+
+  defp non_zero?(amount) do
+    case Decimal.cast(amount) do
+      {:ok, decimal} -> not Decimal.equal?(decimal, 0)
+      :error -> false
+    end
+  end
+
+  defp normalize_currency(currency) when is_binary(currency) do
+    case currency |> String.trim() |> String.upcase() do
+      "" -> nil
+      code -> code
+    end
+  end
+
+  defp normalize_currency(_currency), do: nil
+end

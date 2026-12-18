@@ -816,6 +816,8 @@ defmodule BackfillWeb.InboxLive.TaskActions do
     |> assign(:selected_customer, nil)
     |> assign(:document_preview_url, nil)
     |> assign(:document_preview_content_type, nil)
+    |> assign(:qonto_upload, nil)
+    |> assign(:qonto_match, nil)
   end
 
   defp maybe_load_categorization_data_for_transaction(socket, transaction) do
@@ -888,6 +890,8 @@ defmodule BackfillWeb.InboxLive.TaskActions do
     |> assign(:active_inbox_txn_tab, "overview")
     |> assign(:document_preview_url, nil)
     |> assign(:document_preview_content_type, nil)
+    |> assign(:qonto_upload, nil)
+    |> assign(:qonto_match, nil)
   end
 
   defp subscribe_to_task(socket, nil), do: socket

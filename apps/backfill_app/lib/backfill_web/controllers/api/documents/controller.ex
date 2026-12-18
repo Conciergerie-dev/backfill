@@ -197,48 +197,102 @@ defmodule BackfillWeb.Api.Documents.Controller do
 
         conn |> put_status(:ok) |> json(body)
 
-      {:error, {:not_awaiting_review, status}} ->
-        conn
-        |> put_status(:conflict)
-        |> json(
-          ResponseHelpers.with_request_id(conn, %{
-            status: status,
-            code: "document_not_awaiting_review",
-            message: "Only a document awaiting review can be approved"
-          })
-        )
-
-      {:error, :document_type_not_supported} ->
-        error(
-          conn,
-          :unprocessable_entity,
-          "document_type_not_supported",
-          "Only an extracted purchase invoice or receipt can be approved"
-        )
-
-      {:error, :no_expense_account} ->
-        error(
-          conn,
-          :unprocessable_entity,
-          "no_expense_account",
-          "No expense account for this vendor or the company"
-        )
-
-      {:error, :probable_duplicate} ->
-        error(
-          conn,
-          :conflict,
-          "probable_duplicate",
-          "A vendor bill of the same vendor, amount and date already exists"
-        )
-
-      {:error, :forbidden} ->
-        error(conn, :forbidden, "forbidden", "This endpoint requires the documents:write scope")
-
       {:error, reason} ->
-        {:error, reason}
+        render_approval_error(conn, reason)
     end
   end
+
+  defp render_approval_error(conn, {:not_awaiting_review, status}) do
+    conn
+    |> put_status(:conflict)
+    |> json(
+      ResponseHelpers.with_request_id(conn, %{
+        status: status,
+        code: "document_not_awaiting_review",
+        message: "Only a document awaiting review can be approved"
+      })
+    )
+  end
+
+  defp render_approval_error(conn, :document_type_not_supported) do
+    error(
+      conn,
+      :unprocessable_entity,
+      "document_type_not_supported",
+      "Only an extracted purchase invoice or receipt can be approved"
+    )
+  end
+
+  defp render_approval_error(conn, :no_expense_account) do
+    error(
+      conn,
+      :unprocessable_entity,
+      "no_expense_account",
+      "No expense account for this vendor or the company"
+    )
+  end
+
+  defp render_approval_error(conn, :probable_duplicate) do
+    error(
+      conn,
+      :conflict,
+      "probable_duplicate",
+      "A vendor bill of the same vendor, amount and date already exists"
+    )
+  end
+
+  defp render_approval_error(conn, :vat_deduction_unset) do
+    error(
+      conn,
+      :unprocessable_entity,
+      "vat_deduction_unset",
+      "Choose whether this company deducts VAT in Settings > Accounting before posting."
+    )
+  end
+
+  defp render_approval_error(conn, :vendor_bill_approval_required) do
+    error(
+      conn,
+      :unprocessable_entity,
+      "vendor_bill_approval_required",
+      "Supplier bills require approval before posting."
+    )
+  end
+
+  defp render_approval_error(conn, {:missing_posting_slots, slots}) do
+    slot_names = Enum.map_join(slots, ", ", &"'#{&1}'")
+
+    error(
+      conn,
+      :unprocessable_entity,
+      "missing_posting_slots",
+      "Cannot post: missing account for #{slot_names}. Assign accounts in Settings > Accounting."
+    )
+  end
+
+  defp render_approval_error(conn, :bill_payment_allocation_valuation_unsupported) do
+    error(
+      conn,
+      :unprocessable_entity,
+      "bill_payment_allocation_valuation_unsupported",
+      "Foreign-currency bill settlement is not supported automatically."
+    )
+  end
+
+  defp render_approval_error(conn, :bank_account_gl_account_id_required) do
+    error(
+      conn,
+      :unprocessable_entity,
+      "bank_account_gl_account_id_required",
+      "The bank account has no linked GL account."
+    )
+  end
+
+  defp render_approval_error(conn, :forbidden) do
+    error(conn, :forbidden, "forbidden", "This endpoint requires the documents:write scope")
+  end
+
+  defp render_approval_error(_conn, reason), do: {:error, reason}
 
   defp request_identity(conn) do
     %{

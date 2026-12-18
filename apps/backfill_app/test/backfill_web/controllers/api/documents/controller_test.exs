@@ -468,6 +468,170 @@ defmodule BackfillWeb.Api.Documents.ControllerTest do
       reader = api_client_fixture(%{scopes: ["finance:read"], tenant: tenant})
       assert reader |> approve(upload.id) |> json_response(403)
     end
+
+    test "reconciles Qonto-linked documents over HTTP (attach expense, VAT switch, unset VAT 422, pending match)",
+         %{client: client, tenant: tenant} do
+      alias Backfill.AccountsFixtures
+      alias Backfill.Actor
+      alias Backfill.Domains.Banking
+      alias Backfill.Finance.BankTransactionMutationService
+      alias Backfill.Platform.ConnectionDefaults
+      alias Backfill.Repo
+      alias Backfill.Resources.Finance.Account
+      alias Backfill.Resources.Upload
+      import Ecto.Query
+
+      Repo.query!("UPDATE tenants SET functional_currency = 'EUR' WHERE id = $1", [
+        Ecto.UUID.dump!(tenant.id)
+      ])
+
+      tenant = %{tenant | functional_currency: "EUR"}
+      _conn = ConnectionDefaults.ensure_api_connection_id!(tenant)
+      {user, _t, tu} = AccountsFixtures.user_with_tenant_fixture(%{tenant: tenant})
+      ui_actor = Actor.new(user, tenant, tu)
+
+      bank_gl =
+        Account
+        |> Ash.Query.for_read(:by_slot, %{slot: "cash"})
+        |> Ash.read_one!(tenant: tenant.id)
+
+      exp_acc =
+        Account
+        |> Ash.Query.for_read(:by_slot, %{slot: "expense"})
+        |> Ash.read_one!(tenant: tenant.id)
+
+      {:ok, bank_account} =
+        Banking.ingest_bank_account(
+          %{
+            tenant_id: tenant.id,
+            canonical: %{
+              "source_system" => "qonto",
+              "source_id" => "qonto-http-acc",
+              "institution_name" => "Qonto",
+              "name" => "Compte Qonto",
+              "account_type" => "checking",
+              "currency" => "EUR",
+              "gl_account_id" => bank_gl.id
+            }
+          },
+          tenant: tenant.id,
+          authorize?: false
+        )
+
+      link_qonto = fn upload, txn ->
+        meta =
+          Map.put(upload.meta || %{}, "qonto", %{
+            "attachment_ids" => ["qonto-http-#{System.unique_integer([:positive])}"],
+            "bank_transaction_id" => txn.id,
+            "settled_on" => "2026-12-01",
+            "linked_at" => "2026-12-01T10:00:00Z"
+          })
+
+        Repo.with_tenant(tenant.id, fn ->
+          Upload
+          |> where([u], u.tenant_id == ^tenant.id and u.id == ^upload.id)
+          |> Repo.update_all(set: [meta: meta])
+        end)
+      end
+
+      # 1. Posted expense without VAT -> attaches to existing Expense (merged: true)
+      {:ok, txn_exp} =
+        Banking.ingest_bank_transaction(
+          %{
+            tenant_id: tenant.id,
+            bank_account_id: bank_account.id,
+            canonical: %{
+              "source_system" => "qonto",
+              "source_id" => "qonto-http-exp",
+              "amount" => Decimal.new("-24.00"),
+              "currency" => "EUR",
+              "posted_at" => ~U[2026-12-01 12:00:00Z],
+              "description" => "OVH",
+              "transaction_type" => "expense"
+            }
+          },
+          tenant: tenant.id,
+          authorize?: false
+        )
+
+      {:ok, posted} =
+        BankTransactionMutationService.categorize_and_post(
+          txn_exp,
+          %{"transaction_type" => "expense", "expense_account_id" => exp_acc.id},
+          tenant,
+          actor: ui_actor,
+          surface: :ui
+        )
+
+      upload_exp = deposited!(tenant, extracted_invoice(), "qonto:http-exp")
+      link_qonto.(upload_exp, txn_exp)
+
+      body_exp = client |> approve(upload_exp.id) |> json_response(200)
+      assert body_exp["record_type"] == "expense"
+      assert body_exp["record_id"] == posted.linked_document.id
+      assert body_exp["merged"] == true
+      assert client |> approve(upload_exp.id) |> json_response(200) == body_exp
+
+      # 2. Posted expense with VAT + unset VAT setting -> 422 vat_deduction_unset
+      {:ok, txn_vat} =
+        Banking.ingest_bank_transaction(
+          %{
+            tenant_id: tenant.id,
+            bank_account_id: bank_account.id,
+            canonical: %{
+              "source_system" => "qonto",
+              "source_id" => "qonto-http-vat",
+              "amount" => Decimal.new("-120.00"),
+              "currency" => "EUR",
+              "posted_at" => ~U[2026-12-01 12:00:00Z],
+              "description" => "OVH VAT",
+              "transaction_type" => "expense"
+            }
+          },
+          tenant: tenant.id,
+          authorize?: false
+        )
+
+      {:ok, _posted_vat} =
+        BankTransactionMutationService.categorize_and_post(
+          txn_vat,
+          %{"transaction_type" => "expense", "expense_account_id" => exp_acc.id},
+          tenant,
+          actor: ui_actor,
+          surface: :ui
+        )
+
+      upload_vat =
+        deposited!(
+          tenant,
+          extracted_invoice(%{
+            "invoice_number" => "F-VAT-1",
+            "total_amount" => 120.0,
+            "subtotal" => 100.0,
+            "tax_amount" => 20.0,
+            "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+          }),
+          "qonto:http-vat"
+        )
+
+      link_qonto.(upload_vat, txn_vat)
+
+      err_body = client |> approve(upload_vat.id) |> json_response(422)
+      assert err_body["code"] == "vat_deduction_unset"
+
+      # Configure VAT full -> succeeds with VAT switch
+      Repo.query!("UPDATE tenants SET vat_settings = $1 WHERE id = $2", [
+        %{"deduction" => "full"},
+        Ecto.UUID.dump!(tenant.id)
+      ])
+
+      body_vat = client |> approve(upload_vat.id) |> json_response(200)
+      assert body_vat["record_type"] == "vendor_bill"
+      refute Map.has_key?(body_vat, "merged")
+
+      assert Banking.get_bank_transaction!(txn_vat.id, tenant: tenant.id, authorize?: false).status ==
+               :posted
+    end
   end
 
   defp bearer_auth(conn, client) do

@@ -16,11 +16,15 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
   alias Backfill.Domains.Banking
   alias Backfill.Domains.Inbox
   alias Backfill.Domains.Ledger
+  alias Backfill.Finance.VendorBillAutoPost
   alias Backfill.Inbound.Finance.JournalEntryWorkflow
   alias Backfill.Inbox.DocumentApproval
+  alias Backfill.Inbox.DocumentApproval.QontoMatch
   alias Backfill.Inbox.DocumentExtractionRetry
   alias Backfill.Provenance.ManualJournalSourceEvidence
+  alias Backfill.Repo
   alias Backfill.Resources.Finance.Account
+  alias Backfill.Resources.Upload
   alias BackfillWeb.Components.LineItemsColumns
   alias BackfillWeb.Components.LineItemsEditor
   alias BackfillWeb.Helpers.AccountOptions
@@ -76,8 +80,17 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
         )
       end
 
+    qonto_upload = load_qonto_upload(tenant_id, task.source_id || metadata["upload_id"])
+
+    qonto_match =
+      compute_qonto_match(socket.assigns.tenant, task, qonto_upload, document_form)
+
+    document_form = default_qonto_receipt_form(metadata, qonto_match, document_form)
+
     socket
     |> assign(:document_form, document_form)
+    |> assign(:qonto_upload, qonto_upload)
+    |> assign(:qonto_match, qonto_match)
     |> assign(:line_items, line_items)
     |> assign(:line_visible_columns, LineItemsColumns.default_visible(:invoice))
     |> assign(:line_column_picker_open, false)
@@ -94,6 +107,17 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
     |> assign(:document_preview_url, preview_url)
     |> assign(:document_preview_content_type, metadata["content_type"])
   end
+
+  defp default_qonto_receipt_form(
+         %{"document_type" => "receipt"},
+         %{action: action},
+         form
+       )
+       when action in [:link_pending, :vat_switch] do
+    Map.put_new(form, "receipt_as", "vendor_bill")
+  end
+
+  defp default_qonto_receipt_form(_metadata, _qonto_match, form), do: form
 
   defp expense_account_options(tenant_id, %{"document_type" => type})
        when type in ["invoice", "receipt"] do
@@ -228,7 +252,7 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
         socket
       end
 
-    {:noreply, socket}
+    {:noreply, refresh_qonto_match(socket)}
   end
 
   # ============================================================================
@@ -548,22 +572,10 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
   end
 
   def handle_approve(%{"action" => "create_expense"} = params, socket) do
-    case prepare_expense_approval(params, socket) do
-      {:ok, _task, payload, _actor} = ready ->
-        if Accounts.deduction_missing?(socket.assigns.tenant, payload["lines"] || []) do
-          {:noreply,
-           put_flash(
-             socket,
-             :error,
-             "Choose whether this company deducts VAT in Settings > Accounting before posting."
-           )}
-        else
-          approve_expense(ready, params, socket)
-        end
-
-      {:error, reason} ->
-        {:noreply,
-         put_flash(socket, :error, "Required expense account is unavailable: #{inspect(reason)}")}
+    if attachment_only_qonto?(socket) do
+      approve_qonto_expense_attachment(params, socket)
+    else
+      handle_standard_expense_approve(params, socket)
     end
   end
 
@@ -759,15 +771,23 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
     next = rates |> Map.keys() |> Enum.map(&String.to_integer/1) |> Enum.max(fn -> -1 end)
     rates = Map.put(rates, Integer.to_string(next + 1), %{})
 
-    {:noreply,
-     assign(socket, :document_form, Map.put(socket.assigns.document_form, "vat_rates", rates))}
+    socket =
+      socket
+      |> assign(:document_form, Map.put(socket.assigns.document_form, "vat_rates", rates))
+      |> refresh_qonto_match()
+
+    {:noreply, socket}
   end
 
   def handle_remove_vat_rate(%{"index" => index}, socket) do
     rates = Map.delete(current_vat_rates(socket), index)
 
-    {:noreply,
-     assign(socket, :document_form, Map.put(socket.assigns.document_form, "vat_rates", rates))}
+    socket =
+      socket
+      |> assign(:document_form, Map.put(socket.assigns.document_form, "vat_rates", rates))
+      |> refresh_qonto_match()
+
+    {:noreply, socket}
   end
 
   # ============================================================================
@@ -778,10 +798,10 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
     Accounts.ensure_for_purchase(socket.assigns.tenant, actor, payload["lines"] || [])
 
     case approve_document(task, params, :expense, payload, actor, socket) do
-      {:ok, _result} ->
+      {:ok, result} ->
         {:noreply,
          socket
-         |> put_flash(:success, "Expense created successfully")
+         |> put_flash(:success, qonto_success_message(result, "Expense"))
          |> load_tasks_and_advance()}
 
       {:error, reason} ->
@@ -792,7 +812,7 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
 
   defp approve_and_report(socket, params, kind, payload, label) do
     # Fork: before the approval transaction, where Ash notifications (audit) would be lost.
-    if kind == :vendor_bill do
+    if kind == :vendor_bill and not attachment_only_qonto?(socket) do
       Accounts.ensure_for_purchase(
         socket.assigns.tenant,
         socket.assigns.actor,
@@ -808,10 +828,10 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
            socket.assigns.actor,
            socket
          ) do
-      {:ok, _result} ->
+      {:ok, result} ->
         {:noreply,
          socket
-         |> put_flash(:success, "#{label} created successfully")
+         |> put_flash(:success, qonto_success_message(result, label))
          |> load_tasks_and_advance()}
 
       {:error, :document_approval_party_required} ->
@@ -825,6 +845,147 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
            "Failed to create #{String.downcase(label)}. #{approval_error_message(reason)}"
          )}
     end
+  end
+
+  defp qonto_success_message(%{qonto_action: :attached_expense}, _label),
+    do: "Document attached to existing expense"
+
+  defp qonto_success_message(%{qonto_action: :attached_bill}, _label),
+    do: "Document attached to existing supplier bill"
+
+  defp qonto_success_message(%{qonto_action: :vat_switched}, _label),
+    do: "Expense replaced with supplier bill and VAT"
+
+  defp qonto_success_message(%{qonto_action: :linked_pending}, _label),
+    do: "Bill created and matched to pending bank transaction"
+
+  defp qonto_success_message(_result, label), do: "#{label} created successfully"
+
+  defp attachment_only_qonto?(socket) do
+    match?(
+      %{action: action} when action in [:attach_expense, :attach_bill],
+      socket.assigns[:qonto_match]
+    )
+  end
+
+  defp handle_standard_expense_approve(params, socket) do
+    case prepare_expense_approval(params, socket) do
+      {:ok, _task, payload, _actor} = ready ->
+        if Accounts.deduction_missing?(socket.assigns.tenant, payload["lines"] || []) do
+          {:noreply,
+           put_flash(
+             socket,
+             :error,
+             "Choose whether this company deducts VAT in Settings > Accounting before posting."
+           )}
+        else
+          approve_expense(ready, params, socket)
+        end
+
+      {:error, reason} ->
+        {:noreply,
+         put_flash(socket, :error, "Required expense account is unavailable: #{inspect(reason)}")}
+    end
+  end
+
+  defp approve_qonto_expense_attachment(params, socket) do
+    task = socket.assigns.detail
+    metadata = task.metadata || %{}
+    tenant = socket.assigns.tenant
+    actor = socket.assigns.actor
+    amount = review_value(params, metadata, "receipt_total")
+    merchant = review_value(params, metadata, "merchant_name")
+
+    currency =
+      review_value(params, metadata, "currency") || Map.get(tenant, :functional_currency) || "EUR"
+
+    payload =
+      %{
+        "amount" => amount,
+        "total_amount" => amount,
+        "currency" => currency
+      }
+      |> Map.merge(vat_payload(params, metadata, "receipt_total", merchant))
+
+    case approve_document(task, params, :expense, payload, actor, socket) do
+      {:ok, result} ->
+        {:noreply,
+         socket
+         |> put_flash(:success, qonto_success_message(result, "Expense"))
+         |> load_tasks_and_advance()}
+
+      {:error, reason} ->
+        {:noreply,
+         put_flash(socket, :error, "Failed to attach document. #{approval_error_message(reason)}")}
+    end
+  end
+
+  defp load_qonto_upload(tenant_id, upload_id) when is_binary(upload_id) do
+    case Ecto.UUID.cast(upload_id) do
+      {:ok, uuid} ->
+        Repo.with_tenant(tenant_id, fn ->
+          Repo.get_by(Upload, id: uuid, tenant_id: tenant_id)
+        end)
+
+      :error ->
+        nil
+    end
+  end
+
+  defp load_qonto_upload(_tenant_id, _upload_id), do: nil
+
+  defp refresh_qonto_match(socket) do
+    case {socket.assigns[:detail], socket.assigns[:qonto_upload]} do
+      {%{task_type: :document_review} = task, %Upload{} = upload} ->
+        match =
+          compute_qonto_match(
+            socket.assigns.tenant,
+            task,
+            upload,
+            socket.assigns.document_form
+          )
+
+        assign(socket, :qonto_match, match)
+
+      _other ->
+        socket
+    end
+  end
+
+  defp compute_qonto_match(_tenant, _task, nil, _document_form), do: nil
+
+  defp compute_qonto_match(tenant, task, upload, document_form) do
+    metadata = task.metadata || %{}
+    doc_type = metadata["document_type"]
+
+    cond do
+      doc_type == "invoice" and DocumentReview.direction(task, tenant, document_form) == :purchase ->
+        preview_qonto(tenant, upload, metadata, document_form, "total_amount", "invoice")
+
+      doc_type == "receipt" ->
+        preview_qonto(tenant, upload, metadata, document_form, "receipt_total", "receipt")
+
+      true ->
+        nil
+    end
+  end
+
+  defp preview_qonto(tenant, upload, metadata, document_form, total_key, doc_type) do
+    total = document_form[total_key] || metadata[total_key]
+
+    currency =
+      document_form["currency"] || metadata["currency"] || Map.get(tenant, :functional_currency) ||
+        "EUR"
+
+    vat_form = DocumentReview.vat_form(metadata, document_form, total_key)
+    vat = vat_form |> Amounts.from_form("invoice") |> Lines.build(currency, "Purchase")
+
+    allocation =
+      if doc_type == "receipt" and DocumentReview.receipt_as(document_form) == :expense,
+        do: "shared",
+        else: vat_form["vat_allocation"] || "shared"
+
+    QontoMatch.preview(tenant, upload, total, currency, vat.lines, allocation, vat.tax_amount)
   end
 
   defp prepare_expense_approval(params, socket) do
@@ -930,60 +1091,77 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
     end
   end
 
+  defp approval_error_message(reason)
+       when reason in [
+              :document_approval_evidence_changed,
+              :document_approval_authority_missing,
+              :document_approval_kind_changed,
+              :invalid_evidence
+            ] do
+    "The extracted data for this document could not be verified. " <>
+      "Dismiss this task and upload the document again."
+  end
+
+  defp approval_error_message(reason)
+       when reason in [:document_approval_file_changed, :document_approval_file_unavailable] do
+    "The original document file is missing or has changed. Upload the document again."
+  end
+
+  defp approval_error_message(reason)
+       when reason in [
+              :document_approval_task_terminal,
+              :document_approval_task_changed,
+              :document_approval_target_changed
+            ] do
+    "This task was already completed or changed elsewhere. Refresh the inbox and try again."
+  end
+
+  defp approval_error_message(reason)
+       when reason in [:document_approval_account_id_required, :document_approval_account_changed] do
+    "Every line needs an active account. Choose a product/service or account for each line."
+  end
+
+  defp approval_error_message(reason)
+       when reason in [:document_approval_reference_invalid, :document_approval_reference_changed] do
+    "The selected customer or vendor could not be found or matches more than one record. " <>
+      "Select it again."
+  end
+
+  defp approval_error_message(reason)
+       when reason in [
+              :document_approval_invoice_lines_required,
+              :document_approval_expense_lines_required,
+              :document_approval_vendor_bill_lines_required,
+              :document_approval_quote_lines_required
+            ] do
+    "Add at least one line item."
+  end
+
+  defp approval_error_message(reason)
+       when reason in [
+              :document_approval_actor_unauthorized,
+              :document_approval_actor_changed,
+              :document_approval_request_invalid
+            ] do
+    "Your session could not be verified. Refresh the page and try again."
+  end
+
+  defp approval_error_message(reason)
+       when reason in [
+              :vat_deduction_unset,
+              :vendor_bill_approval_required,
+              :bill_payment_allocation_valuation_unsupported
+            ] do
+    VendorBillAutoPost.error_message(reason)
+  end
+
+  defp approval_error_message({:missing_posting_slots, _slots} = reason) do
+    VendorBillAutoPost.error_message(reason)
+  end
+
   defp approval_error_message(reason) do
-    case reason do
-      reason
-      when reason in [
-             :document_approval_evidence_changed,
-             :document_approval_authority_missing,
-             :document_approval_kind_changed,
-             :invalid_evidence
-           ] ->
-        "The extracted data for this document could not be verified. " <>
-          "Dismiss this task and upload the document again."
-
-      reason
-      when reason in [:document_approval_file_changed, :document_approval_file_unavailable] ->
-        "The original document file is missing or has changed. Upload the document again."
-
-      reason
-      when reason in [
-             :document_approval_task_terminal,
-             :document_approval_task_changed,
-             :document_approval_target_changed
-           ] ->
-        "This task was already completed or changed elsewhere. Refresh the inbox and try again."
-
-      reason
-      when reason in [:document_approval_account_id_required, :document_approval_account_changed] ->
-        "Every line needs an active account. Choose a product/service or account for each line."
-
-      reason
-      when reason in [:document_approval_reference_invalid, :document_approval_reference_changed] ->
-        "The selected customer or vendor could not be found or matches more than one record. " <>
-          "Select it again."
-
-      reason
-      when reason in [
-             :document_approval_invoice_lines_required,
-             :document_approval_expense_lines_required,
-             :document_approval_vendor_bill_lines_required,
-             :document_approval_quote_lines_required
-           ] ->
-        "Add at least one line item."
-
-      reason
-      when reason in [
-             :document_approval_actor_unauthorized,
-             :document_approval_actor_changed,
-             :document_approval_request_invalid
-           ] ->
-        "Your session could not be verified. Refresh the page and try again."
-
-      reason ->
-        Logger.warning("Document approval failed: #{inspect(reason)}")
-        "An unexpected error occurred. Please try again."
-    end
+    Logger.warning("Document approval failed: #{inspect(reason)}")
+    "An unexpected error occurred. Please try again."
   end
 
   defp parse_date_to_datetime(nil), do: nil

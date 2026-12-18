@@ -9,6 +9,7 @@ defmodule Backfill.Matching.BillMatcher do
   """
 
   alias Backfill.Finance.BankTransactionMutationService
+  alias Backfill.Inbox.DocumentApproval.QontoMatch
   alias Backfill.Resources.Finance.BankTransaction
   alias Backfill.Resources.Finance.Expense
   alias Backfill.Resources.Finance.Vendor
@@ -47,19 +48,45 @@ defmodule Backfill.Matching.BillMatcher do
     with {:ok, bills} <- get_open_vendor_bills(tenant, start_date, end_date),
          {:ok, expenses} <-
            get_unlinked_expenses(tenant, start_date, end_date, lower_bound, upper_bound) do
-      vendor_names = vendor_names_by_reference(tenant.id, bills, expenses)
+      matched_bill = load_matched_bill(txn, tenant)
+      all_bills = prepend_unique_bill(bills, matched_bill)
+      vendor_names = vendor_names_by_reference(tenant.id, all_bills, expenses)
+      matched_entries = matched_bill_entries(txn, matched_bill, tolerance, vendor_names)
+      other_bills = reject_matched_bill(bills, matched_bill)
 
-      matches =
-        bills
+      other_matches =
+        other_bills
         |> Enum.filter(&amount_in_range?(payable_amount(&1), lower_bound, upper_bound))
         |> Enum.map(&score_match(txn, &1, :vendor_bill, tolerance, vendor_names))
         |> Kernel.++(Enum.map(expenses, &score_match(txn, &1, :expense, tolerance, vendor_names)))
         |> Enum.sort_by(& &1.confidence, :desc)
-        |> Enum.take(limit)
+
+      matches = Enum.take(matched_entries ++ other_matches, limit)
 
       {:ok, matches}
     end
   end
+
+  defp prepend_unique_bill(bills, nil), do: bills
+
+  defp prepend_unique_bill(bills, %VendorBill{id: bill_id} = bill) do
+    if Enum.any?(bills, &(&1.id == bill_id)), do: bills, else: [bill | bills]
+  end
+
+  defp matched_bill_entries(_txn, nil, _tolerance, _vendor_names), do: []
+
+  defp matched_bill_entries(txn, %VendorBill{} = bill, tolerance, vendor_names) do
+    [
+      txn
+      |> score_match(bill, :vendor_bill, tolerance, vendor_names)
+      |> Map.put(:confidence, 1.0)
+    ]
+  end
+
+  defp reject_matched_bill(bills, nil), do: bills
+
+  defp reject_matched_bill(bills, %VendorBill{id: matched_id}),
+    do: Enum.reject(bills, &(&1.id == matched_id))
 
   @doc """
   Links a bank outflow to a selected payable match.
@@ -122,8 +149,30 @@ defmodule Backfill.Matching.BillMatcher do
   def match_candidate?(txn) do
     Decimal.negative?(txn.amount) and
       txn.status != :excluded and
-      txn.transaction_type in [nil, "other", "expense", "bank_fee", "credit_card_charge"] and
+      txn.transaction_type in [
+        nil,
+        "other",
+        "expense",
+        "bank_fee",
+        "credit_card_charge",
+        "bill_payment"
+      ] and
       not looks_like_transfer?(txn)
+  end
+
+  defp load_matched_bill(txn, tenant) do
+    with bill_id when is_binary(bill_id) <- QontoMatch.matched_vendor_bill_id(txn),
+         {:ok, %VendorBill{} = bill} <-
+           Ash.get(VendorBill, bill_id,
+             tenant: tenant.id,
+             authorize?: false,
+             not_found_error?: false
+           ),
+         true <- bill.approval_status not in [:void, :rejected] and bill.payment_status != :paid do
+      bill
+    else
+      _other -> nil
+    end
   end
 
   def score_match(txn, document, document_type, tolerance, vendor_names \\ %{}) do

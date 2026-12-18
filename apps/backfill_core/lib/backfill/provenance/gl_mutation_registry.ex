@@ -1153,6 +1153,7 @@ defmodule Backfill.Provenance.GlMutationRegistry do
         "apps/backfill_core/lib/backfill/inbound/finance/linked_document_factory.ex",
         "apps/backfill_core/lib/backfill/documents/bank_transaction_",
         "apps/backfill_core/lib/backfill/finance/bank_transaction_",
+        "apps/backfill_core/lib/backfill/finance/vendor_bill_auto_post.ex",
         "apps/backfill_core/lib/backfill/matching/bill_matcher.ex",
         "apps/backfill_core/lib/backfill/matching/invoice_matcher.ex",
         "apps/backfill_core/lib/backfill/workers/bank_transaction_",

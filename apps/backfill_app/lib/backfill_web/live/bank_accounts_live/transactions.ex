@@ -19,7 +19,7 @@ defmodule BackfillWeb.BankAccountsLive.Transactions do
     router: BackfillWeb.Router
 
   alias Backfill.Domains.Banking
-  alias Backfill.Finance.BankTransactionMutationService
+  alias Backfill.Finance.{BankTransactionMutationService, VendorBillAutoPost}
   alias BackfillWeb.BankAccountsLive.Data
 
   def handle_quick_post(%{"id" => transaction_id}, socket) do
@@ -42,7 +42,7 @@ defmodule BackfillWeb.BankAccountsLive.Transactions do
        |> Data.load_filtered_transactions()}
     else
       {:error, reason} ->
-        {:noreply, put_flash(socket, :error, "Failed to post: #{inspect(reason)}")}
+        {:noreply, put_flash(socket, :error, VendorBillAutoPost.error_message(reason))}
     end
   end
 

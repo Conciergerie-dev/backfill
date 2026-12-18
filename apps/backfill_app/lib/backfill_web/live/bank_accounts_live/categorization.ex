@@ -16,7 +16,14 @@ defmodule BackfillWeb.BankAccountsLive.Categorization do
   import Phoenix.Component, only: [assign: 3]
 
   alias Backfill.Domains.Banking
-  alias Backfill.Finance.{BankTransactionPostingService, BankTransactionSuccessorService}
+
+  alias Backfill.Finance.{
+    BankTransactionPostingService,
+    BankTransactionSuccessorService,
+    VendorBillAutoPost
+  }
+
+  alias Backfill.Inbox.DocumentApproval.QontoMatch
   alias Backfill.Matching.BillMatcher
   alias Backfill.Matching.InvoiceMatcher
   alias BackfillWeb.BankAccountsLive.Data
@@ -190,10 +197,13 @@ defmodule BackfillWeb.BankAccountsLive.Categorization do
     else
       case BillMatcher.suggest_matches(transaction, tenant, date_window_days: 90, limit: 20) do
         {:ok, matches} ->
+          {selected_bills, bill_allocations} =
+            preselect_matched_bill(transaction, matches)
+
           socket
           |> assign(:matching_bills, matches)
-          |> assign(:selected_bills, MapSet.new())
-          |> assign(:bill_allocations, %{})
+          |> assign(:selected_bills, selected_bills)
+          |> assign(:bill_allocations, bill_allocations)
 
         {:error, _reason} ->
           socket
@@ -201,6 +211,22 @@ defmodule BackfillWeb.BankAccountsLive.Categorization do
           |> assign(:selected_bills, MapSet.new())
           |> assign(:bill_allocations, %{})
       end
+    end
+  end
+
+  defp preselect_matched_bill(transaction, matches) do
+    case QontoMatch.matched_vendor_bill_id(transaction) do
+      bill_id when is_binary(bill_id) ->
+        match_key = "vendor_bill:#{bill_id}"
+
+        if Enum.any?(matches, &(&1.match_key == match_key)) do
+          {MapSet.new([match_key]), %{match_key => Decimal.abs(transaction.amount)}}
+        else
+          {MapSet.new(), %{}}
+        end
+
+      nil ->
+        {MapSet.new(), %{}}
     end
   end
 
@@ -821,6 +847,7 @@ defmodule BackfillWeb.BankAccountsLive.Categorization do
     amount = Map.get(socket.assigns.bill_allocations, match_key, Decimal.abs(transaction.amount))
 
     with %{document_type: _} = match <- match,
+         {:ok, match} <- maybe_auto_post_bill_match(match, transaction, amount, tenant, socket),
          {:ok, result} <-
            BillMatcher.link_to_bill(transaction, tenant, match, amount,
              actor: socket.assigns[:actor],
@@ -851,9 +878,38 @@ defmodule BackfillWeb.BankAccountsLive.Categorization do
         {:noreply, put_flash(socket, :error, "Selected match was not found")}
 
       {:error, reason} ->
-        {:noreply, put_flash(socket, :error, "Failed to match payment: #{inspect(reason)}")}
+        {:noreply, put_flash(socket, :error, VendorBillAutoPost.error_message(reason))}
     end
   end
+
+  defp maybe_auto_post_bill_match(
+         %{document_type: :vendor_bill, document: bill} = match,
+         transaction,
+         amount,
+         tenant,
+         socket
+       ) do
+    with :ok <-
+           VendorBillAutoPost.preflight_bank_settlement(
+             tenant,
+             bill,
+             transaction,
+             amount,
+             actor: socket.assigns[:actor]
+           ),
+         {:ok, posted_bill} <-
+           VendorBillAutoPost.ensure_posted(bill, tenant,
+             actor: socket.assigns[:actor],
+             surface: :ui,
+             idempotency_key: "bank-detail-auto-post:#{transaction.id}:#{bill.id}",
+             executor_id: "BackfillWeb.BankAccountsLive.Categorization/auto_post_bill"
+           ) do
+      {:ok, %{match | document: posted_bill}}
+    end
+  end
+
+  defp maybe_auto_post_bill_match(match, _transaction, _amount, _tenant, _socket),
+    do: {:ok, match}
 
   defp reset_bill_payment_state(socket) do
     socket

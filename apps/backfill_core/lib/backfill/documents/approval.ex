@@ -50,6 +50,9 @@ defmodule Backfill.Documents.Approval do
   end
 
   # Outside the approval transaction: Ash notifications (audit) are lost inside one.
+  defp ensure_vat_account({:ok, %{document_id: _id, record_type: "expense"}}, _tenant, _actor),
+    do: :ok
+
   defp ensure_vat_account({:ok, %{document_id: id}}, tenant, actor),
     do: Accounts.ensure_for_purchase(tenant, actor, latest_lines(tenant.id, id))
 
@@ -74,8 +77,14 @@ defmodule Backfill.Documents.Approval do
 
   defp authorized?(_tenant, _actor), do: false
 
-  defp result({:ok, %{document_id: id, merged: merged}}, _upload, _task),
-    do: {:ok, %{record_type: "vendor_bill", record_id: id, merged: merged}}
+  defp result({:ok, %{document_id: id, merged: merged} = res}, _upload, _task) do
+    {:ok,
+     %{
+       record_type: Map.get(res, :record_type, "vendor_bill"),
+       record_id: id,
+       merged: merged
+     }}
+  end
 
   defp result({:error, :document_not_awaiting_review}, upload, task),
     do: {:error, {:not_awaiting_review, Status.classify(upload, task).status}}

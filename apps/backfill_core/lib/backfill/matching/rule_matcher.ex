@@ -271,8 +271,16 @@ defmodule Backfill.Matching.RuleMatcher do
   defp categorized?(txn) do
     not is_nil(txn.expense_account_id) or
       not is_nil(txn.revenue_account_id) or
-      not is_nil(txn.transfer_account_id)
+      not is_nil(txn.transfer_account_id) or
+      matched_vendor_bill?(txn)
   end
+
+  defp matched_vendor_bill?(%{transaction_type: "bill_payment", metadata: metadata})
+       when is_map(metadata) do
+    is_binary(metadata["matched_vendor_bill_id"]) and metadata["matched_vendor_bill_id"] != ""
+  end
+
+  defp matched_vendor_bill?(_txn), do: false
 
   defp normalize_pattern(value) when is_binary(value) do
     case String.trim(value) do

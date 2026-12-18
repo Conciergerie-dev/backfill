@@ -51,6 +51,11 @@
                 <%= if match.confidence >= 0.7 do %>
                   <span class="badge badge-xs badge-success">High match</span>
                 <% end %>
+                <%= if match.document_type == :vendor_bill and match.document.approval_status in [:draft, :pending_approval] do %>
+                  <span class="badge badge-xs badge-warning ml-1">
+                    {if match.document.approval_status == :draft, do: "Draft", else: "Pending"} · will post
+                  </span>
+                <% end %>
               </td>
               <td class="px-3 py-2 text-right font-mono">
                 {format_currency(match.payable_amount, @transaction.currency)}

@@ -1,0 +1,948 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule Backfill.Inbox.DocumentApprovalQontoTest do
+  use Backfill.DataCase, async: false
+  use Oban.Testing, repo: Backfill.Repo
+
+  import Backfill.ApiClientsFixtures
+  import Backfill.DocumentReviewFixtures
+  import Ecto.Query
+
+  alias Backfill.AccountsFixtures
+  alias Backfill.Actor
+  alias Backfill.Documents.{Approval, Status}
+  alias Backfill.Domains.{Banking, Finance, Inbox, Ledger, Procurement}
+  alias Backfill.Finance.BankTransactionMutationService
+  alias Backfill.Inbound.Finance.VendorBillWorkflow
+  alias Backfill.Inbox.DocumentApproval
+  alias Backfill.Inbox.DocumentApproval.QontoMatch
+  alias Backfill.Matching.RuleMatcher
+  alias Backfill.Platform.ConnectionDefaults
+  alias Backfill.Repo
+  alias Backfill.Resources.{Attachment, DocumentEdge, Upload}
+  alias Backfill.Resources.Finance.{Account, BillPayment, Expense, VendorBill}
+  alias Backfill.TenantsFixtures
+  alias Backfill.Test.TenantRecords
+
+  @ui_request %{request_id: "qonto-ui-req-1", session_digest: String.duplicate("a", 64)}
+
+  setup do
+    tenant =
+      TenantsFixtures.tenant_fixture(%{
+        with_default_chart: true,
+        name: "Conciergerie Dev",
+        functional_currency: "EUR"
+      })
+
+    {user, _tenant, tenant_user} = AccountsFixtures.user_with_tenant_fixture(%{tenant: tenant})
+    ui_actor = Actor.new(user, tenant, tenant_user)
+    client = api_client_fixture(%{tenant: tenant, scopes: ["documents:write"]})
+
+    _api_connection_id = ConnectionDefaults.ensure_api_connection_id!(tenant)
+    bank_gl = account_by_slot!(tenant, "cash")
+    expense_account = account_by_slot!(tenant, "expense")
+
+    {:ok, bank_account} =
+      Banking.ingest_bank_account(
+        %{
+          tenant_id: tenant.id,
+          canonical: %{
+            "source_system" => "qonto",
+            "source_id" => "qonto-acc-1",
+            "institution_name" => "Qonto",
+            "name" => "Compte Pro",
+            "account_type" => "checking",
+            "currency" => "EUR",
+            "gl_account_id" => bank_gl.id
+          }
+        },
+        tenant: tenant.id,
+        authorize?: false
+      )
+
+    %{
+      tenant: tenant,
+      ui_actor: ui_actor,
+      client: client,
+      bank_account: bank_account,
+      expense_account: expense_account,
+      bank_gl: bank_gl
+    }
+  end
+
+  describe "Task 1: QontoMatch and attachment to posted/reconciled Expense" do
+    test "API approval attaches Qonto document without VAT to posted Expense and keeps Unpost working",
+         context do
+      txn = create_bank_txn!(context, "-24.00", "EUR", "expense")
+      posted = post_expense!(context, txn)
+      expense_id = posted.linked_document.id
+
+      {task, upload} =
+        qonto_document_task!(context.tenant, invoice(%{"total_amount" => 24.0}), txn)
+
+      assert {:ok, %{record_type: "expense", record_id: ^expense_id, merged: true}} =
+               api_approve(context, upload)
+
+      assert count_records(context.tenant.id, VendorBill) == 0
+      assert count_records(context.tenant.id, Expense) == 1
+
+      expense = Finance.get_expense!(expense_id, tenant: context.tenant.id, authorize?: false)
+      assert is_binary(expense.receipt_storage_path)
+
+      assert [%Attachment{record_type: "expense", record_id: ^expense_id}] =
+               attachments(context.tenant.id, expense_id)
+
+      assert %{status: "approved", record_type: "expense", record_id: ^expense_id} =
+               Status.for_upload(context.tenant, upload)
+
+      # Idempotent retry returns same result without duplicating attachments
+      assert {:ok, %{record_type: "expense", record_id: ^expense_id, merged: true}} =
+               api_approve(context, upload, "retry-1")
+
+      assert length(attachments(context.tenant.id, expense_id)) == 1
+
+      # Unpost remains fully functional because ledger / canonical version was not touched
+      fresh_txn =
+        Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false)
+
+      assert {:ok, %{bank_transaction: unposted}} =
+               BankTransactionMutationService.unpost(fresh_txn, context.tenant,
+                 actor: context.ui_actor,
+                 surface: :ui
+               )
+
+      assert unposted.status == :pending
+      assert Inbox.get_task!(task.id, tenant: context.tenant.id).status == :resolved
+    end
+
+    test "UI approval attaches Qonto document with VAT to posted Expense when VAT deduction is none",
+         context do
+      set_vat(context.tenant.id, %{"deduction" => "none"})
+      txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+      posted = post_expense!(context, txn)
+      expense_id = posted.linked_document.id
+
+      extracted =
+        invoice(%{
+          "total_amount" => 120.0,
+          "subtotal" => 100.0,
+          "tax_amount" => 20.0,
+          "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+        })
+
+      {task, upload} = qonto_document_task!(context.tenant, extracted, txn)
+
+      payload = %{
+        "vendor_name" => "OVH",
+        "currency" => "EUR",
+        "total_amount" => "120.00",
+        "subtotal" => "100.00",
+        "tax_amount" => "20.00",
+        "bill_date" => "2026-12-01",
+        "lines" => [
+          %{"line_key" => "l1", "description" => "OVH", "amount" => "100.00"},
+          %{
+            "line_key" => "l2",
+            "line_type" => "tax",
+            "description" => "TVA 20%",
+            "amount" => "20.00",
+            "tax_rate" => "20",
+            "taxable_amount" => "100.00",
+            "tax_amount" => "20.00"
+          }
+        ]
+      }
+
+      assert {:ok, %{document_id: ^expense_id, record_type: "expense"}} =
+               DocumentApproval.approve(
+                 context.tenant,
+                 task.id,
+                 :vendor_bill,
+                 payload,
+                 context.ui_actor,
+                 @ui_request
+               )
+
+      assert count_records(context.tenant.id, VendorBill) == 0
+      assert length(attachments(context.tenant.id, expense_id)) == 1
+      assert Status.for_upload(context.tenant, upload).record_type == "expense"
+
+      # UI retry is idempotent even without expense_account_id
+      assert {:ok, %{document_id: ^expense_id}} =
+               DocumentApproval.approve(
+                 context.tenant,
+                 task.id,
+                 :vendor_bill,
+                 payload,
+                 context.ui_actor,
+                 @ui_request
+               )
+
+      assert length(attachments(context.tenant.id, expense_id)) == 1
+    end
+
+    test "reconciled Expense with VAT and unset VAT deduction only attaches receipt", context do
+      # vat_settings intentionally left unset (nil)
+      txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+      posted = post_expense!(context, txn)
+      expense_id = posted.linked_document.id
+      mark_reconciled!(context.tenant.id, txn.id)
+
+      extracted =
+        invoice(%{
+          "total_amount" => 120.0,
+          "subtotal" => 100.0,
+          "tax_amount" => 20.0,
+          "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+        })
+
+      {_task, upload} = qonto_document_task!(context.tenant, extracted, txn)
+
+      assert {:ok, %{record_type: "expense", record_id: ^expense_id, merged: true}} =
+               api_approve(context, upload)
+
+      assert count_records(context.tenant.id, VendorBill) == 0
+      assert length(attachments(context.tenant.id, expense_id)) == 1
+
+      reconciled_txn =
+        Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false)
+
+      assert reconciled_txn.status == :reconciled
+    end
+  end
+
+  describe "Task 1: attachment to posted/reconciled BillPayment's unique VendorBill" do
+    test "attaches invoice to unique settled VendorBill and upgrades proof from receipt to invoice",
+         context do
+      vendor = create_vendor!(context, "OVH")
+      bill = create_and_post_bill!(context, vendor, "60.00", "receipt")
+      txn = create_bank_txn!(context, "-60.00", "EUR", "other")
+
+      {:ok, _payment} =
+        BankTransactionMutationService.apply_to_vendor_bill(
+          txn,
+          bill.id,
+          Decimal.new("60.00"),
+          context.tenant,
+          actor: context.ui_actor,
+          surface: :ui
+        )
+
+      # Date 20 days later so ExtractedBill.matches (7-day window) would not match on its own
+      {_task, upload} =
+        qonto_document_task!(
+          context.tenant,
+          invoice(%{"total_amount" => 60.0, "invoice_date" => "2026-12-21"}),
+          txn
+        )
+
+      assert {:ok, %{record_type: "vendor_bill", record_id: bill_id, merged: true}} =
+               api_approve(context, upload)
+
+      assert bill_id == bill.id
+      assert count_records(context.tenant.id, VendorBill) == 1
+      # Original receipt attachment + newly attached invoice
+      assert length(attachments(context.tenant.id, bill.id)) == 2
+
+      updated_bill = Procurement.get_canonical_vendor_bill!(bill.id, tenant: context.tenant.id)
+      assert updated_bill.metadata["proof"] == "invoice"
+      assert updated_bill.payment_status == :paid
+    end
+  end
+
+  describe "Task 1: fallback when Qonto transaction is ineligible" do
+    test "falls back to normal approval on amount mismatch, currency mismatch, excluded, transfer, or missing",
+         context do
+      # Amount mismatch
+      txn_amount = create_bank_txn!(context, "-99.00", "EUR", "expense")
+      _posted = post_expense!(context, txn_amount)
+
+      {_task, upload_amount} =
+        qonto_document_task!(context.tenant, invoice(%{"total_amount" => 24.0}), txn_amount)
+
+      assert {:ok, %{record_type: "vendor_bill", merged: false}} =
+               api_approve(context, upload_amount)
+
+      # Excluded transaction
+      txn_excl = create_bank_txn!(context, "-30.00", "EUR", "expense")
+
+      {:ok, txn_excl} =
+        Banking.exclude_bank_transaction(txn_excl, %{reason: "dup"},
+          tenant: context.tenant.id,
+          actor: context.ui_actor
+        )
+
+      {_task, upload_excl} =
+        qonto_document_task!(context.tenant, invoice(%{"total_amount" => 30.0}), txn_excl)
+
+      assert :none ==
+               Repo.with_tenant(context.tenant.id, fn ->
+                 QontoMatch.resolve(context.tenant.id, upload_excl, "30.00", "EUR")
+               end)
+
+      # Transfer transaction
+      txn_xfer = create_bank_txn!(context, "-40.00", "EUR", "transfer_out")
+
+      {_task, upload_xfer} =
+        qonto_document_task!(context.tenant, invoice(%{"total_amount" => 40.0}), txn_xfer)
+
+      assert :none ==
+               Repo.with_tenant(context.tenant.id, fn ->
+                 QontoMatch.resolve(context.tenant.id, upload_xfer, "40.00", "EUR")
+               end)
+
+      # Currency mismatch
+      txn_usd = create_bank_txn!(context, "-50.00", "USD", "expense")
+
+      {_task, upload_usd} =
+        qonto_document_task!(
+          context.tenant,
+          invoice(%{"total_amount" => 50.0, "currency" => "EUR"}),
+          txn_usd
+        )
+
+      assert :none ==
+               Repo.with_tenant(context.tenant.id, fn ->
+                 QontoMatch.resolve(context.tenant.id, upload_usd, "50.00", "EUR")
+               end)
+    end
+  end
+
+  describe "Task 2: automatic VAT switch on posted non-reconciled Expense" do
+    test "API approval with deductible VAT (full) unposts Expense, creates & posts VendorBill (44566), and pays it",
+         context do
+      set_vat(context.tenant.id, %{"deduction" => "full"})
+      txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+      posted = post_expense!(context, txn)
+      old_expense_id = posted.linked_document.id
+
+      extracted =
+        invoice(%{
+          "total_amount" => 120.0,
+          "subtotal" => 100.0,
+          "tax_amount" => 20.0,
+          "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+        })
+
+      {task, upload} = qonto_document_task!(context.tenant, extracted, txn)
+
+      assert {:ok, %{record_type: "vendor_bill", record_id: bill_id, merged: false}} =
+               api_approve(context, upload)
+
+      # Old expense was voided by unpost — no double charge
+      old_expense =
+        Finance.get_expense!(old_expense_id, tenant: context.tenant.id, authorize?: false)
+
+      assert old_expense.approval_status == :void
+
+      # 44566 account created automatically
+      assert %Account{code: "44566", slot: "tax_recoverable"} =
+               account_by_slot!(context.tenant, "tax_recoverable")
+
+      # VendorBill created, posted, paid, and has source attachment
+      bill = Procurement.get_canonical_vendor_bill!(bill_id, tenant: context.tenant.id)
+      assert bill.approval_status == :approved
+      assert bill.payment_status == :paid
+      assert Decimal.equal?(bill.subtotal, Decimal.new("100.00"))
+      assert Decimal.equal?(bill.tax_amount, Decimal.new("20.00"))
+      assert length(attachments(context.tenant.id, bill.id)) == 1
+
+      # BankTransaction is back to :posted as bill_payment
+      reposted =
+        Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false)
+
+      assert reposted.status == :posted
+      assert reposted.transaction_type == "bill_payment"
+
+      # Task resolved & idempotent retry works
+      assert Inbox.get_task!(task.id, tenant: context.tenant.id).status == :resolved
+
+      assert {:ok, %{record_type: "vendor_bill", record_id: ^bill_id, merged: false}} =
+               api_approve(context, upload, "vat-retry")
+
+      assert count_records(context.tenant.id, VendorBill) == 1
+      assert length(attachments(context.tenant.id, bill.id)) == 1
+    end
+
+    test "UI approval with deductible VAT (partial 60%) performs the VAT switch", context do
+      set_vat(context.tenant.id, %{"deduction" => "partial", "coefficient" => "60"})
+      txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+      posted = post_expense!(context, txn)
+      old_expense_id = posted.linked_document.id
+
+      extracted =
+        invoice(%{
+          "total_amount" => 120.0,
+          "subtotal" => 100.0,
+          "tax_amount" => 20.0,
+          "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+        })
+
+      {task, _upload} = qonto_document_task!(context.tenant, extracted, txn)
+
+      payload = %{
+        "vendor_name" => "OVH",
+        "currency" => "EUR",
+        "total_amount" => "120.00",
+        "subtotal" => "100.00",
+        "tax_amount" => "20.00",
+        "bill_date" => "2026-12-01",
+        "metadata" => %{"vat_allocation" => "shared"},
+        "lines" => [
+          %{
+            "line_key" => "l1",
+            "description" => "OVH",
+            "amount" => "100.00",
+            "account_id" => context.expense_account.id
+          },
+          %{
+            "line_key" => "l2",
+            "line_type" => "tax",
+            "description" => "TVA 20%",
+            "amount" => "20.00",
+            "tax_rate" => "20",
+            "taxable_amount" => "100.00",
+            "tax_amount" => "20.00"
+          }
+        ]
+      }
+
+      assert {:ok,
+              %{document_id: bill_id, record_type: "vendor_bill", qonto_action: :vat_switched}} =
+               DocumentApproval.approve(
+                 context.tenant,
+                 task.id,
+                 :vendor_bill,
+                 payload,
+                 context.ui_actor,
+                 @ui_request
+               )
+
+      assert Finance.get_expense!(old_expense_id, tenant: context.tenant.id, authorize?: false).approval_status ==
+               :void
+
+      bill = Procurement.get_canonical_vendor_bill!(bill_id, tenant: context.tenant.id)
+      assert bill.approval_status == :approved
+      assert bill.payment_status == :paid
+
+      assert Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false).status ==
+               :posted
+    end
+
+    test "refuses VAT switch cleanly without unposting when VAT deduction is unset or approval is required",
+         context do
+      # Case 1: VAT deduction unset
+      txn1 = create_bank_txn!(context, "-120.00", "EUR", "expense")
+      posted1 = post_expense!(context, txn1)
+
+      extracted =
+        invoice(%{
+          "total_amount" => 120.0,
+          "subtotal" => 100.0,
+          "tax_amount" => 20.0,
+          "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+        })
+
+      {task1, upload1} = qonto_document_task!(context.tenant, extracted, txn1)
+
+      assert {:error, :vat_deduction_unset} = api_approve(context, upload1)
+
+      assert Banking.get_bank_transaction!(txn1.id, tenant: context.tenant.id, authorize?: false).status ==
+               :posted
+
+      assert Finance.get_expense!(posted1.linked_document.id,
+               tenant: context.tenant.id,
+               authorize?: false
+             ).approval_status == :approved
+
+      assert count_records(context.tenant.id, VendorBill) == 0
+      assert Inbox.get_task!(task1.id, tenant: context.tenant.id).status == :open
+
+      # Case 2: require_approval blocks auto-posting without unposting
+      set_vat(context.tenant.id, %{"deduction" => "full"})
+      set_approval_settings(context.tenant.id, %{"vendor_bill" => true})
+
+      assert {:error, :vendor_bill_approval_required} = api_approve(context, upload1, "req-2")
+
+      assert Banking.get_bank_transaction!(txn1.id, tenant: context.tenant.id, authorize?: false).status ==
+               :posted
+
+      assert count_records(context.tenant.id, VendorBill) == 0
+    end
+  end
+
+  describe "Task 3: pending transaction matching and resync/rule protection" do
+    test "approving a Qonto document on a pending transaction links it as bill_payment, clears rule accounts, and survives Qonto resync and rule evaluation",
+         context do
+      {:ok, _rule} =
+        Banking.create_bank_transaction_rule(
+          %{
+            tenant_id: context.tenant.id,
+            name: "OVH expense rule",
+            rule_type: "merchant",
+            priority: 100,
+            enabled: true,
+            merchant_pattern: "OVH",
+            transaction_type: "expense",
+            expense_account_id: context.expense_account.id,
+            expense_account_code: context.expense_account.code
+          },
+          tenant: context.tenant.id,
+          actor: context.ui_actor
+        )
+
+      txn = create_bank_txn!(context, "-84.00", "EUR", "expense")
+      assert txn.expense_account_id == context.expense_account.id
+      assert txn.metadata["matched_rule"]["rule_name"] == "OVH expense rule"
+
+      {_task, upload} =
+        qonto_document_task!(context.tenant, invoice(%{"total_amount" => 84.0}), txn)
+
+      assert {:ok, %{record_type: "vendor_bill", record_id: bill_id, merged: false}} =
+               api_approve(context, upload)
+
+      bill = Procurement.get_canonical_vendor_bill!(bill_id, tenant: context.tenant.id)
+      assert bill.approval_status == :draft
+
+      matched_txn =
+        Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false)
+
+      assert matched_txn.status == :pending
+      assert matched_txn.transaction_type == "bill_payment"
+      assert matched_txn.vendor_id == bill.vendor_id
+      assert matched_txn.metadata["matched_vendor_bill_id"] == bill.id
+      assert is_nil(matched_txn.expense_account_id)
+      assert is_nil(matched_txn.expense_account_code)
+      assert is_nil(matched_txn.revenue_account_id)
+      assert is_nil(matched_txn.transfer_account_id)
+      assert is_nil(matched_txn.metadata["matched_rule"])
+
+      # RuleMatcher must treat it as already categorized and leave it alone
+      assert {:ok, :already_categorized, evaluated} =
+               RuleMatcher.evaluate_transaction(matched_txn, context.tenant)
+
+      assert evaluated.transaction_type == "bill_payment"
+      assert evaluated.metadata["matched_vendor_bill_id"] == bill.id
+
+      # Qonto resync (BankTransaction.ingest) must not overwrite bill_payment or matched_vendor_bill_id
+      {:ok, resynced} =
+        Banking.ingest_bank_transaction(
+          %{
+            tenant_id: context.tenant.id,
+            bank_account_id: context.bank_account.id,
+            canonical: %{
+              "source_system" => txn.source_system,
+              "source_id" => txn.source_id,
+              "amount" => Decimal.new("-84.00"),
+              "currency" => "EUR",
+              "posted_at" => ~U[2026-12-01 12:00:00Z],
+              "description" => "OVH SAS updated",
+              "merchant_name" => "OVH",
+              "transaction_type" => "expense",
+              "metadata" => %{"nativeMetadata" => %{"qonto" => %{"attachmentCount" => 1}}}
+            }
+          },
+          tenant: context.tenant.id,
+          authorize?: false
+        )
+
+      assert resynced.transaction_type == "bill_payment"
+      assert resynced.metadata["matched_vendor_bill_id"] == bill.id
+      assert get_in(resynced.metadata, ["nativeMetadata", "qonto", "attachmentCount"]) == 1
+      assert is_nil(resynced.expense_account_id)
+    end
+
+    test "UI approval as vendor_bill also matches pending Qonto transaction", context do
+      txn = create_bank_txn!(context, "-55.00", "EUR", "expense")
+
+      {task, _upload} =
+        qonto_document_task!(context.tenant, invoice(%{"total_amount" => 55.0}), txn)
+
+      payload = %{
+        "vendor_name" => "OVH",
+        "currency" => "EUR",
+        "total_amount" => "55.00",
+        "bill_date" => "2026-12-01",
+        "lines" => [
+          %{
+            "line_key" => "l1",
+            "description" => "OVH",
+            "amount" => "55.00",
+            "account_id" => context.expense_account.id
+          }
+        ]
+      }
+
+      assert {:ok, %{document_id: bill_id, qonto_action: :linked_pending}} =
+               DocumentApproval.approve(
+                 context.tenant,
+                 task.id,
+                 :vendor_bill,
+                 payload,
+                 context.ui_actor,
+                 @ui_request
+               )
+
+      matched_txn =
+        Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false)
+
+      assert matched_txn.transaction_type == "bill_payment"
+      assert matched_txn.metadata["matched_vendor_bill_id"] == bill_id
+    end
+
+    test "Qonto resync after post -> unpost preserves both matched_vendor_bill_id and bank_unpost_attempt_id",
+         context do
+      txn = create_bank_txn!(context, "-70.00", "EUR", "expense")
+
+      {_task, upload} =
+        qonto_document_task!(context.tenant, invoice(%{"total_amount" => 70.0}), txn)
+
+      assert {:ok, %{record_type: "vendor_bill", record_id: bill_id}} =
+               api_approve(context, upload)
+
+      matched_txn =
+        Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false)
+
+      assert {:ok, %{bank_transaction: posted_txn}} =
+               BankTransactionMutationService.post(matched_txn, context.tenant,
+                 actor: context.ui_actor,
+                 surface: :ui
+               )
+
+      assert {:ok, %{bank_transaction: unposted_txn}} =
+               BankTransactionMutationService.unpost(posted_txn, context.tenant,
+                 actor: context.ui_actor,
+                 surface: :ui
+               )
+
+      unpost_attempt_id = unposted_txn.metadata["bank_unpost_attempt_id"]
+      unpost_digest = unposted_txn.metadata["bank_unpost_authority_digest"]
+      assert is_binary(unpost_attempt_id)
+      assert is_binary(unpost_digest)
+
+      {:ok, resynced} =
+        Banking.ingest_bank_transaction(
+          %{
+            tenant_id: context.tenant.id,
+            bank_account_id: context.bank_account.id,
+            canonical: %{
+              "source_system" => txn.source_system,
+              "source_id" => txn.source_id,
+              "amount" => Decimal.new("-70.00"),
+              "currency" => "EUR",
+              "posted_at" => ~U[2026-12-01 12:00:00Z],
+              "description" => txn.description,
+              "merchant_name" => txn.merchant_name,
+              "transaction_type" => "expense",
+              "metadata" => %{}
+            }
+          },
+          tenant: context.tenant.id,
+          authorize?: false
+        )
+
+      assert resynced.transaction_type == "bill_payment"
+      assert resynced.metadata["matched_vendor_bill_id"] == bill_id
+      assert resynced.metadata["bank_unpost_attempt_id"] == unpost_attempt_id
+      assert resynced.metadata["bank_unpost_authority_digest"] == unpost_digest
+    end
+
+    test "reconciled single-bill BillPayment attaches invoice and upgrades proof; multi-bill BillPayment falls back",
+         context do
+      vendor = create_vendor!(context, "OVH")
+      bill = create_and_post_bill!(context, vendor, "60.00", "receipt")
+      txn = create_bank_txn!(context, "-60.00", "EUR", "bill_payment")
+
+      {:ok, %{bank_transaction: posted_txn, linked_document: %BillPayment{id: bp_id}}} =
+        BankTransactionMutationService.apply_to_vendor_bill(
+          txn,
+          bill.id,
+          Decimal.new("60.00"),
+          context.tenant,
+          actor: context.ui_actor,
+          surface: :ui
+        )
+
+      mark_reconciled!(context.tenant.id, posted_txn.id)
+
+      {_task, upload} =
+        qonto_document_task!(context.tenant, invoice(%{"total_amount" => 60.0}), posted_txn)
+
+      bill_id = bill.id
+
+      assert {:ok, %{record_type: "vendor_bill", record_id: ^bill_id, merged: true}} =
+               api_approve(context, upload, "reconciled-bp")
+
+      assert count_records(context.tenant.id, VendorBill) == 1
+
+      assert Procurement.get_canonical_vendor_bill!(bill.id, tenant: context.tenant.id).metadata[
+               "proof"
+             ] == "invoice"
+
+      # Multi-bill BillPayment: add a second active :settles edge on the same BillPayment
+      bill2 = create_and_post_bill!(context, vendor, "60.00", "invoice")
+
+      Repo.with_tenant(context.tenant.id, fn ->
+        DocumentEdge
+        |> Ash.Changeset.for_create(:create, %{
+          tenant_id: context.tenant.id,
+          source_document_type: "bill_payment",
+          source_document_id: bp_id,
+          target_document_type: "vendor_bill",
+          target_document_id: bill2.id,
+          edge_type: :settles,
+          metadata: %{"application_status" => "active"}
+        })
+        |> Ash.create!(authorize?: false, tenant: context.tenant.id)
+      end)
+
+      {_task_multi, upload_multi} =
+        qonto_document_task!(
+          context.tenant,
+          invoice(%{"total_amount" => 60.0, "invoice_number" => "F-MULTI-1"}),
+          posted_txn
+        )
+
+      assert :none ==
+               Repo.with_tenant(context.tenant.id, fn ->
+                 QontoMatch.resolve(context.tenant.id, upload_multi, Decimal.new("60.00"), "EUR")
+               end)
+    end
+  end
+
+  # Helpers
+
+  defp set_approval_settings(tenant_id, settings) do
+    Repo.query!("UPDATE tenants SET approval_settings = $1 WHERE id = $2", [
+      settings,
+      Ecto.UUID.dump!(tenant_id)
+    ])
+  end
+
+  defp api_actor(client) do
+    Actor.for_api_client(client.tenant,
+      scopes: client.scopes,
+      api_client_id: client.id,
+      api_client_name: client.name
+    )
+  end
+
+  defp api_request(client, suffix) do
+    %{
+      request_id: "qonto-api-req-#{suffix}",
+      session_digest: :crypto.hash(:sha256, client.id) |> Base.encode16(case: :lower)
+    }
+  end
+
+  defp api_approve(context, upload, suffix \\ "1") do
+    Approval.approve(
+      context.tenant,
+      upload,
+      api_actor(context.client),
+      api_request(context.client, suffix)
+    )
+  end
+
+  defp invoice(overrides) do
+    Map.merge(
+      %{
+        "document_type" => "invoice",
+        "vendor_name" => "OVH",
+        "customer_name" => "Conciergerie Dev",
+        "invoice_number" => "F-2026-#{System.unique_integer([:positive])}",
+        "invoice_date" => "2026-12-01",
+        "due_date" => "2026-12-31",
+        "currency" => "EUR",
+        "total_amount" => 24.0
+      },
+      overrides
+    )
+  end
+
+  defp qonto_document_task!(tenant, extracted, txn) do
+    {task, upload} = document_task!(tenant, extracted)
+
+    meta =
+      Map.put(upload.meta || %{}, "qonto", %{
+        "attachment_ids" => ["qonto-att-#{System.unique_integer([:positive])}"],
+        "bank_transaction_id" => txn.id,
+        "settled_on" => "2026-12-01",
+        "linked_at" => "2026-12-01T10:00:00Z"
+      })
+
+    Repo.with_tenant(tenant.id, fn ->
+      Upload
+      |> where([u], u.tenant_id == ^tenant.id and u.id == ^upload.id)
+      |> Repo.update_all(set: [meta: meta])
+    end)
+
+    updated_upload = %{upload | meta: meta}
+    {task, updated_upload}
+  end
+
+  defp create_bank_txn!(context, amount, currency, type) do
+    {:ok, txn} =
+      Banking.ingest_bank_transaction(
+        %{
+          tenant_id: context.tenant.id,
+          bank_account_id: context.bank_account.id,
+          canonical: %{
+            "source_system" => "qonto",
+            "source_id" => "qonto-txn-#{System.unique_integer([:positive])}",
+            "amount" => Decimal.new(amount),
+            "currency" => currency,
+            "posted_at" => ~U[2026-12-01 12:00:00Z],
+            "description" => "OVH SAS",
+            "merchant_name" => "OVH",
+            "transaction_type" => type
+          }
+        },
+        tenant: context.tenant.id,
+        authorize?: false
+      )
+
+    txn
+  end
+
+  defp post_expense!(context, txn) do
+    {:ok, result} =
+      BankTransactionMutationService.categorize_and_post(
+        txn,
+        %{
+          "transaction_type" => "expense",
+          "expense_account_id" => context.expense_account.id
+        },
+        context.tenant,
+        actor: context.ui_actor,
+        surface: :ui
+      )
+
+    result
+  end
+
+  defp mark_reconciled!(tenant_id, txn_id) do
+    Repo.with_tenant(tenant_id, fn ->
+      Repo.query!(
+        "SELECT set_config('app.bank_transaction_mutation_projection', $1, true)",
+        [txn_id]
+      )
+
+      Repo.query!(
+        "UPDATE finance_bank_transactions SET status = 'reconciled', reconciled_at = NOW() WHERE id = $1",
+        [Ecto.UUID.dump!(txn_id)]
+      )
+
+      Repo.query!("SELECT set_config('app.bank_transaction_mutation_projection', '', true)", [])
+    end)
+  end
+
+  defp create_vendor!(context, name) do
+    {:ok, vendor} =
+      Ledger.create_canonical_vendor(
+        %{
+          tenant_id: context.tenant.id,
+          canonical: %{
+            "source_system" => "test",
+            "source_id" => "vendor-#{System.unique_integer([:positive])}",
+            "name" => name
+          }
+        },
+        tenant: context.tenant.id,
+        actor: context.ui_actor
+      )
+
+    vendor
+  end
+
+  defp create_and_post_bill!(context, vendor, total, proof) do
+    extracted =
+      if proof == "receipt" do
+        %{
+          "document_type" => "receipt",
+          "merchant_name" => vendor.name,
+          "receipt_date" => "2026-12-01",
+          "currency" => "EUR",
+          "receipt_total" => total
+        }
+      else
+        invoice(%{"total_amount" => total, "vendor_name" => vendor.name})
+      end
+
+    {task, _upload} = document_task!(context.tenant, extracted)
+
+    {:ok, %{document_id: bill_id}} =
+      DocumentApproval.approve(
+        context.tenant,
+        task.id,
+        :vendor_bill,
+        %{
+          "vendor_id" => vendor.id,
+          "vendor_name" => vendor.name,
+          "currency" => "EUR",
+          "total_amount" => total,
+          "bill_date" => "2026-12-01",
+          "metadata" => %{"proof" => proof},
+          "lines" => [
+            %{
+              "line_key" => "line-1",
+              "description" => "OVH",
+              "amount" => total,
+              "account_id" => context.expense_account.id
+            }
+          ]
+        },
+        context.ui_actor,
+        %{
+          request_id: "bill-setup-#{System.unique_integer([:positive])}",
+          session_digest: String.duplicate("c", 64)
+        }
+      )
+
+    bill = Procurement.get_canonical_vendor_bill!(bill_id, tenant: context.tenant.id)
+
+    {:ok, approved} =
+      VendorBillWorkflow.process(
+        context.tenant,
+        bill,
+        actor: context.ui_actor,
+        actor_provenance: [
+          surface: :ui,
+          action: :post,
+          target_document_id: bill.id,
+          idempotency_key: "setup-post-#{bill.id}",
+          idempotency_scope: "vendor_bill:ui:lifecycle",
+          executor_id: "test/setup"
+        ],
+        quarantine?: false,
+        reactor_async?: false,
+        workflow_tracking?: false
+      )
+
+    approved
+  end
+
+  defp set_vat(tenant_id, settings) do
+    Repo.query!("UPDATE tenants SET vat_settings = $1 WHERE id = $2", [
+      settings,
+      Ecto.UUID.dump!(tenant_id)
+    ])
+  end
+
+  defp account_by_slot!(tenant, slot) do
+    Account
+    |> Ash.Query.for_read(:by_slot, %{slot: slot})
+    |> Ash.read_one!(tenant: tenant.id)
+  end
+
+  defp attachments(tenant_id, record_id) do
+    TenantRecords.all(
+      tenant_id,
+      from(row in Attachment, where: row.tenant_id == ^tenant_id and row.record_id == ^record_id)
+    )
+  end
+
+  defp count_records(tenant_id, resource) do
+    TenantRecords.all(tenant_id, from(row in resource, where: row.tenant_id == ^tenant_id))
+    |> length()
+  end
+end

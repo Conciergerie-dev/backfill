@@ -1,0 +1,368 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule Backfill.Finance.VendorBillAutoPost do
+  @moduledoc """
+  Fork: single owner for checking posting prerequisites and automatically posting a draft or
+  pending-approval `VendorBill` before applying a bank `BillPayment`.
+  """
+
+  import Ecto.Query
+
+  alias Backfill.ApprovalSettings
+  alias Backfill.Domains.Procurement
+  alias Backfill.Inbound.Finance.VendorBillWorkflow
+  alias Backfill.Inbox.DocumentApproval.QontoMatch
+  alias Backfill.Money.Currency
+  alias Backfill.Platform.ConnectionDefaults
+  alias Backfill.Policies.Config
+  alias Backfill.Repo
+  alias Backfill.Resources.{CanonicalVersion, Tenant}
+  alias Backfill.Resources.Finance.{BankAccount, BankTransaction, VendorBill}
+  alias Backfill.Vat.{Accounts, Deduction}
+
+  @doc "Validates all posting prerequisites before creating and auto-posting a new VendorBill."
+  @spec preflight_for_new_bill(map(), [map()], term(), String.t() | nil) :: :ok | {:error, term()}
+  def preflight_for_new_bill(tenant, lines, tax_amount, currency) do
+    tenant = fresh_tenant(tenant)
+
+    with :ok <- check_approval_mode(tenant),
+         :ok <- check_functional_currency(tenant, currency),
+         {:ok, required_slots} <- required_slots(tenant, lines, tax_amount) do
+      check_slots(tenant.id, required_slots)
+    end
+  end
+
+  @doc "Validates that an existing VendorBill can be settled (and auto-posted if still draft)."
+  @spec preflight_existing_bill(map(), VendorBill.t(), String.t() | nil, Decimal.t(), keyword()) ::
+          :ok | {:error, term()}
+  def preflight_existing_bill(
+        tenant,
+        %VendorBill{} = bill,
+        txn_currency,
+        txn_abs_amount,
+        opts \\ []
+      ) do
+    tenant = fresh_tenant(tenant)
+
+    with :ok <- check_bill_payable_status(bill),
+         :ok <- check_bill_currency(tenant, bill, txn_currency),
+         :ok <- check_bill_remaining(bill, txn_abs_amount) do
+      preflight_unposted_bill(tenant, bill, opts)
+    end
+  end
+
+  @doc """
+  Validates bank transaction, bank account, API connection, and bill readiness before
+  auto-posting a linked draft/pending-approval VendorBill for settlement.
+  """
+  @spec preflight_bank_settlement(
+          map(),
+          VendorBill.t(),
+          BankTransaction.t(),
+          Decimal.t(),
+          keyword()
+        ) :: :ok | {:error, term()}
+  def preflight_bank_settlement(
+        tenant,
+        %VendorBill{} = bill,
+        %BankTransaction{} = transaction,
+        txn_abs_amount,
+        opts \\ []
+      ) do
+    with :ok <- check_transaction_pending(transaction),
+         :ok <- check_bank_account_ready(tenant.id, transaction),
+         {:ok, _conn_id} <- ConnectionDefaults.api_connection_id(tenant) do
+      preflight_existing_bill(tenant, bill, transaction.currency, txn_abs_amount, opts)
+    end
+  end
+
+  defp preflight_unposted_bill(tenant, %VendorBill{approval_status: status} = bill, opts)
+       when status in [:draft, :pending_approval] do
+    lines = latest_lines(tenant.id, bill.id)
+
+    with :ok <- check_approval_mode(tenant) do
+      Accounts.ensure_for_purchase(tenant, Keyword.get(opts, :actor), lines)
+
+      with {:ok, required_slots} <- required_slots(tenant, lines, bill.tax_amount) do
+        check_slots(tenant.id, required_slots)
+      end
+    end
+  end
+
+  defp preflight_unposted_bill(_tenant, _bill, _opts), do: :ok
+
+  @doc """
+  Ensures `bill_or_id` is in `:approved` status before settlement.
+
+  If the bill is `:draft` or `:pending_approval`, creates account `44566` if needed, runs
+  all readiness checks before mutating anything, and posts it through `VendorBillWorkflow`.
+  """
+  @spec ensure_posted(VendorBill.t() | Ecto.UUID.t(), map(), keyword()) ::
+          {:ok, VendorBill.t()} | {:error, term()}
+  def ensure_posted(bill_or_id, tenant, opts) when is_list(opts) do
+    actor = Keyword.get(opts, :actor)
+    surface = Keyword.get(opts, :surface, :ui)
+    tenant = fresh_tenant(tenant)
+
+    with {:ok, %VendorBill{} = bill} <- load_bill(bill_or_id, tenant.id),
+         :ok <- check_bill_payable_status(bill) do
+      case bill.approval_status do
+        :approved ->
+          {:ok, bill}
+
+        status when status in [:draft, :pending_approval] ->
+          auto_post_bill(bill, status, tenant, actor, surface, opts)
+      end
+    end
+  end
+
+  @doc "Human-readable error message for UI flashes and API responses."
+  @spec error_message(term()) :: String.t()
+  def error_message(:vat_deduction_unset),
+    do: "Choose whether this company deducts VAT in Settings > Accounting before posting."
+
+  def error_message(:vendor_bill_approval_required),
+    do: "Cannot auto-post this supplier bill because bills require approval first."
+
+  def error_message(:vendor_bill_void),
+    do: "Cannot post payment: the linked supplier bill is void."
+
+  def error_message(:vendor_bill_rejected),
+    do: "Cannot post payment: the linked supplier bill was rejected."
+
+  def error_message(:vendor_bill_already_paid),
+    do: "Cannot post payment: the linked supplier bill is already paid."
+
+  def error_message(:bank_transaction_selected_target_missing),
+    do: "Cannot post payment: the linked supplier bill could not be found."
+
+  def error_message(:bill_payment_allocation_exceeds_vendor_bill_balance),
+    do: "Cannot post payment: transaction amount exceeds the bill's remaining balance."
+
+  def error_message(:bill_payment_allocation_valuation_unsupported),
+    do: "Cannot post payment: foreign-currency bill settlement is not supported automatically."
+
+  def error_message(:bank_transaction_selected_target_currency_mismatch),
+    do: "Cannot post payment: bank transaction currency does not match the linked supplier bill."
+
+  def error_message(:bank_account_gl_account_id_required),
+    do: "Cannot post payment: the bank account has no linked GL account."
+
+  def error_message(:bank_transaction_bank_account_inactive),
+    do: "Cannot post payment: the bank account is inactive."
+
+  def error_message(:bank_transaction_bank_account_currency_mismatch),
+    do: "Cannot post payment: transaction currency does not match the bank account currency."
+
+  def error_message(:api_connection_required),
+    do: "Cannot post payment: workspace API connection is not configured."
+
+  def error_message(:duplicate_matched_vendor_bill),
+    do: "Cannot post batch: multiple selected transactions target the same supplier bill."
+
+  def error_message(:bank_transaction_not_pending),
+    do: "Cannot post payment: the bank transaction is no longer pending."
+
+  def error_message({:missing_posting_slots, slots}) do
+    slot_names = Enum.map_join(slots, ", ", &"'#{&1}'")
+
+    "Cannot post: missing account for #{slot_names}. Assign accounts in Settings > Accounting."
+  end
+
+  def error_message({:vendor_bill_post_command_terminal, _status, reason}),
+    do: error_message(reason)
+
+  def error_message(reason), do: "Posting failed: #{inspect(reason)}"
+
+  defp auto_post_bill(bill, status, tenant, actor, surface, opts) do
+    lines = latest_lines(tenant.id, bill.id)
+
+    with :ok <- check_approval_mode(tenant) do
+      # Create 44566 outside any transaction before running slot readiness checks.
+      Accounts.ensure_for_purchase(tenant, actor, lines)
+      process_auto_post_bill(bill, status, tenant, lines, actor, surface, opts)
+    end
+  end
+
+  defp process_auto_post_bill(bill, status, tenant, lines, actor, surface, opts) do
+    with {:ok, required} <- required_slots(tenant, lines, bill.tax_amount),
+         :ok <- check_slots(tenant.id, required) do
+      action = if status == :draft, do: :post, else: :approve
+      command_key = Keyword.get(opts, :idempotency_key, "auto-post:#{bill.id}:#{action}")
+
+      executor_id =
+        Keyword.get(opts, :executor_id, "Backfill.Finance.VendorBillAutoPost/#{action}")
+
+      VendorBillWorkflow.process(
+        tenant,
+        bill,
+        actor: actor,
+        actor_provenance: [
+          surface: surface,
+          action: action,
+          target_document_id: bill.id,
+          idempotency_key: command_key,
+          idempotency_scope: "vendor_bill:#{surface}:auto_post",
+          executor_id: executor_id
+        ],
+        quarantine?: false,
+        reactor_async?: false,
+        workflow_tracking?: false
+      )
+    end
+  end
+
+  defp load_bill(%VendorBill{} = bill, tenant_id) do
+    load_bill(bill.id, tenant_id)
+  end
+
+  defp load_bill(bill_id, tenant_id) when is_binary(bill_id) do
+    case Procurement.get_canonical_vendor_bill(bill_id,
+           tenant: tenant_id,
+           authorize?: false,
+           not_found_error?: false
+         ) do
+      {:ok, %VendorBill{} = bill} -> {:ok, bill}
+      {:ok, nil} -> {:error, :bank_transaction_selected_target_missing}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp load_bill(_other, _tenant_id), do: {:error, :bank_transaction_selected_target_missing}
+
+  defp check_bill_payable_status(%VendorBill{approval_status: :void}),
+    do: {:error, :vendor_bill_void}
+
+  defp check_bill_payable_status(%VendorBill{approval_status: :rejected}),
+    do: {:error, :vendor_bill_rejected}
+
+  defp check_bill_payable_status(%VendorBill{payment_status: :paid}),
+    do: {:error, :vendor_bill_already_paid}
+
+  defp check_bill_payable_status(%VendorBill{amount_remaining: %Decimal{} = remaining}) do
+    if Decimal.compare(remaining, 0) == :gt,
+      do: :ok,
+      else: {:error, :vendor_bill_already_paid}
+  end
+
+  defp check_bill_payable_status(%VendorBill{}), do: :ok
+
+  defp check_bill_currency(tenant, bill, txn_currency) do
+    with {:ok, bill_cur} <- Currency.normalize_code(bill.currency),
+         {:ok, txn_cur} <- Currency.normalize_code(txn_currency),
+         true <- bill_cur == txn_cur do
+      check_functional_currency(tenant, txn_currency)
+    else
+      _mismatch -> {:error, :bank_transaction_selected_target_currency_mismatch}
+    end
+  end
+
+  defp check_functional_currency(tenant, currency) do
+    with {:ok, cur} <- Currency.normalize_code(currency),
+         {:ok, func} <- Currency.normalize_code(tenant.functional_currency),
+         true <- cur == func do
+      :ok
+    else
+      _mismatch -> {:error, :bill_payment_allocation_valuation_unsupported}
+    end
+  end
+
+  defp check_bill_remaining(bill, txn_abs_amount) do
+    remaining = bill.amount_remaining || bill.total_amount
+
+    if is_struct(remaining, Decimal) and Decimal.compare(txn_abs_amount, remaining) in [:lt, :eq],
+      do: :ok,
+      else: {:error, :bill_payment_allocation_exceeds_vendor_bill_balance}
+  end
+
+  defp check_approval_mode(tenant) do
+    if ApprovalSettings.requires_approval?(tenant, "finance.vendor_bill"),
+      do: {:error, :vendor_bill_approval_required},
+      else: :ok
+  end
+
+  defp check_transaction_pending(%BankTransaction{status: :pending}), do: :ok
+  defp check_transaction_pending(_txn), do: {:error, :bank_transaction_not_pending}
+
+  defp check_bank_account_ready(tenant_id, %BankTransaction{} = txn) do
+    case Ash.get(BankAccount, txn.bank_account_id,
+           tenant: tenant_id,
+           authorize?: false,
+           not_found_error?: false
+         ) do
+      {:ok, %BankAccount{tenant_id: ^tenant_id, gl_account_id: gl_id} = account}
+      when is_binary(gl_id) ->
+        verify_bank_account_status_and_currency(account, txn.currency)
+
+      {:ok, _account} ->
+        {:error, :bank_account_gl_account_id_required}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  defp verify_bank_account_status_and_currency(%BankAccount{status: status}, _txn_currency)
+       when status != :active,
+       do: {:error, :bank_transaction_bank_account_inactive}
+
+  defp verify_bank_account_status_and_currency(%BankAccount{currency: acc_cur}, txn_cur) do
+    with {:ok, a} <- Currency.normalize_code(acc_cur),
+         {:ok, t} <- Currency.normalize_code(txn_cur),
+         true <- a == t do
+      :ok
+    else
+      _mismatch -> {:error, :bank_transaction_bank_account_currency_mismatch}
+    end
+  end
+
+  defp required_slots(tenant, lines, tax_amount) do
+    # BillPayment settlement requires "cash" alongside the bill's own "expense" and "ap" slots.
+    base = ["expense", "ap", "cash"]
+
+    if QontoMatch.carries_vat?(lines, tax_amount) do
+      case Deduction.setting(tenant.vat_settings) do
+        :unset -> {:error, :vat_deduction_unset}
+        :none -> {:ok, base}
+        _deductible -> {:ok, base ++ ["tax_recoverable"]}
+      end
+    else
+      {:ok, base}
+    end
+  end
+
+  defp check_slots(tenant_id, required) do
+    account_map = Config.account_map_for_tenant(tenant_id)
+
+    missing =
+      Enum.filter(required, fn slot ->
+        case Map.get(account_map, slot) do
+          %{id: id} when is_binary(id) -> false
+          _missing -> true
+        end
+      end)
+
+    if missing == [], do: :ok, else: {:error, {:missing_posting_slots, missing}}
+  end
+
+  defp latest_lines(tenant_id, document_id) do
+    query =
+      from(row in CanonicalVersion,
+        where:
+          row.tenant_id == ^tenant_id and row.document_id == ^document_id and row.latest == true,
+        select: row.payload
+      )
+
+    case Repo.with_tenant(tenant_id, fn -> Repo.all(query) end) do
+      [payload | _] -> Map.get(payload || %{}, "lines", [])
+      [] -> []
+    end
+  end
+
+  defp fresh_tenant(tenant) do
+    case Repo.with_tenant(tenant.id, fn -> Repo.get(Tenant, tenant.id) end) do
+      %Tenant{} = fresh -> fresh
+      nil -> tenant
+    end
+  end
+end

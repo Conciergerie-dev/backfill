@@ -1,0 +1,409 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+defmodule BackfillWeb.InboxLiveQontoTest do
+  use BackfillWeb.ConnCase, async: false
+
+  import Backfill.DocumentReviewFixtures
+  import Ecto.Query
+  import Phoenix.LiveViewTest
+
+  alias Backfill.Accounts.Authentication
+  alias Backfill.Actor
+  alias Backfill.Domains.{Banking, Finance}
+  alias Backfill.Finance.BankTransactionMutationService
+  alias Backfill.Platform.ConnectionDefaults
+  alias Backfill.Repo
+  alias Backfill.Resources.{Attachment, Upload}
+  alias Backfill.Resources.Finance.{Account, VendorBill}
+  alias Backfill.TenantsFixtures
+  alias Backfill.Test.TenantRecords
+
+  setup [:register_and_log_in_user]
+
+  setup %{tenant: tenant, user: user, tenant_user: tenant_user} do
+    Repo.query!("UPDATE tenants SET functional_currency = 'EUR' WHERE id = $1", [
+      Ecto.UUID.dump!(tenant.id)
+    ])
+
+    tenant = %{tenant | functional_currency: "EUR"}
+    TenantsFixtures.create_default_chart(tenant.id)
+    _conn = ConnectionDefaults.ensure_api_connection_id!(tenant)
+    actor = Actor.new(user, tenant, tenant_user)
+    token = Authentication.generate_session_token(user)
+
+    conn =
+      build_conn()
+      |> Plug.Test.init_test_session(%{
+        "user_token" => token,
+        "current_tenant_id" => tenant.id
+      })
+
+    bank_gl = account_by_slot!(tenant, "cash")
+    expense_account = account_by_slot!(tenant, "expense")
+
+    {:ok, bank_account} =
+      Banking.ingest_bank_account(
+        %{
+          tenant_id: tenant.id,
+          canonical: %{
+            "source_system" => "qonto",
+            "source_id" => "qonto-inbox-acc",
+            "institution_name" => "Qonto",
+            "name" => "Compte Qonto",
+            "account_type" => "checking",
+            "currency" => "EUR",
+            "gl_account_id" => bank_gl.id
+          }
+        },
+        tenant: tenant.id,
+        authorize?: false
+      )
+
+    %{
+      conn: conn,
+      tenant: tenant,
+      actor: actor,
+      bank_account: bank_account,
+      expense_account: expense_account
+    }
+  end
+
+  test "Qonto receipt linked to a pending transaction defaults to Supplier bill, shows Qonto banner, and links transaction on submit",
+       context do
+    txn = create_bank_txn!(context, "-35.00", "EUR", "expense")
+
+    extracted = %{
+      "document_type" => "receipt",
+      "merchant_name" => "Boulangerie",
+      "receipt_date" => "2026-12-01",
+      "currency" => "EUR",
+      "receipt_total" => 35.0,
+      "payment_method" => "card"
+    }
+
+    {task, _upload} = qonto_document_task!(context.tenant, extracted, txn)
+
+    {:ok, view, html} = live(context.conn, ~p"/inbox?id=#{task.id}")
+
+    # Pre-selected as Supplier bill instead of Expense
+    assert html =~ ~r/id="doc-review-receipt-as-vendor-bill"[^>]*checked/
+    assert html =~ "id=\"doc-review-qonto-banner\""
+    assert html =~ "OVH SAS"
+    assert html =~ "Create Bill &amp; Match Payment"
+
+    submit_html =
+      view
+      |> form("#doc-review-form", %{
+        "merchant_name" => "Boulangerie",
+        "receipt_date" => "2026-12-01",
+        "receipt_total" => "35.00",
+        "expense_account_id" => context.expense_account.id
+      })
+      |> render_submit()
+
+    assert submit_html =~ "Bill created and matched to pending bank transaction"
+
+    matched_txn =
+      Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false)
+
+    assert matched_txn.transaction_type == "bill_payment"
+    assert is_binary(matched_txn.metadata["matched_vendor_bill_id"])
+  end
+
+  test "Qonto invoice on posted Expense without VAT shows Attach to Expense banner/button and succeeds without expense account",
+       context do
+    txn = create_bank_txn!(context, "-48.00", "EUR", "expense")
+    posted = post_expense!(context, txn)
+    expense_id = posted.linked_document.id
+
+    extracted = %{
+      "document_type" => "invoice",
+      "vendor_name" => "OVH",
+      "customer_name" => context.tenant.name,
+      "invoice_number" => "F-2026-88",
+      "invoice_date" => "2026-12-01",
+      "currency" => "EUR",
+      "total_amount" => 48.0
+    }
+
+    {task, _upload} = qonto_document_task!(context.tenant, extracted, txn)
+
+    # Deactivate all expense accounts to prove none is required for attachment-only
+    Repo.with_tenant(context.tenant.id, fn ->
+      Repo.query!(
+        "UPDATE finance_accounts SET active = false WHERE tenant_id = $1 AND type = 'expense'",
+        [Ecto.UUID.dump!(context.tenant.id)]
+      )
+    end)
+
+    {:ok, view, html} = live(context.conn, ~p"/inbox?id=#{task.id}")
+
+    assert html =~ "id=\"doc-review-qonto-banner\""
+    assert html =~ "Attach to Expense"
+    refute html =~ "doc-review-expense-account"
+
+    submit_html =
+      view
+      |> form("#doc-review-form", %{
+        "vendor_name" => "OVH",
+        "invoice_date" => "2026-12-01",
+        "total_amount" => "48.00"
+      })
+      |> render_submit()
+
+    assert submit_html =~ "Document attached to existing expense"
+
+    assert count_records(context.tenant.id, VendorBill) == 0
+    assert length(attachments(context.tenant.id, expense_id)) == 1
+
+    assert is_binary(
+             Finance.get_expense!(expense_id, tenant: context.tenant.id, authorize?: false).receipt_storage_path
+           )
+  end
+
+  test "Qonto invoice with deductible VAT on posted Expense shows VAT switch banner/button and performs switch",
+       context do
+    Repo.query!("UPDATE tenants SET vat_settings = $1 WHERE id = $2", [
+      %{"deduction" => "full"},
+      Ecto.UUID.dump!(context.tenant.id)
+    ])
+
+    txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+    posted = post_expense!(context, txn)
+    old_expense_id = posted.linked_document.id
+
+    extracted = %{
+      "document_type" => "invoice",
+      "vendor_name" => "OVH",
+      "customer_name" => context.tenant.name,
+      "invoice_number" => "F-2026-99",
+      "invoice_date" => "2026-12-01",
+      "currency" => "EUR",
+      "total_amount" => 120.0,
+      "subtotal" => 100.0,
+      "tax_amount" => 20.0,
+      "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+    }
+
+    {task, _upload} = qonto_document_task!(context.tenant, extracted, txn)
+
+    {:ok, view, html} = live(context.conn, ~p"/inbox?id=#{task.id}")
+
+    assert html =~ "id=\"doc-review-qonto-banner\""
+    assert html =~ "44566"
+    assert html =~ "Replace Expense with Bill"
+
+    submit_html =
+      view
+      |> form("#doc-review-form", %{
+        "vendor_name" => "OVH",
+        "invoice_date" => "2026-12-01",
+        "total_amount" => "120.00",
+        "subtotal" => "100.00",
+        "tax_amount" => "20.00",
+        "expense_account_id" => context.expense_account.id
+      })
+      |> render_submit()
+
+    assert submit_html =~ "Expense replaced with supplier bill and VAT"
+
+    assert Finance.get_expense!(old_expense_id, tenant: context.tenant.id, authorize?: false).approval_status ==
+             :void
+
+    [bill] =
+      TenantRecords.all(
+        context.tenant.id,
+        from(b in VendorBill, where: b.tenant_id == ^context.tenant.id)
+      )
+
+    assert bill.approval_status == :approved
+    assert bill.payment_status == :paid
+  end
+
+  test "Qonto document with amount mismatch hides Qonto banner and keeps normal behavior",
+       context do
+    txn = create_bank_txn!(context, "-99.00", "EUR", "expense")
+
+    extracted = %{
+      "document_type" => "receipt",
+      "merchant_name" => "Boulangerie",
+      "receipt_date" => "2026-12-01",
+      "currency" => "EUR",
+      "receipt_total" => 35.0
+    }
+
+    {task, _upload} = qonto_document_task!(context.tenant, extracted, txn)
+
+    {:ok, _view, html} = live(context.conn, ~p"/inbox?id=#{task.id}")
+
+    refute html =~ "id=\"doc-review-qonto-banner\""
+    assert html =~ ~r/id="doc-review-receipt-as-expense"[^>]*checked/
+  end
+
+  test "Qonto receipt on reconciled Expense with VAT and unset deduction attaches without blocking",
+       context do
+    txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+
+    %{bank_transaction: posted_txn, linked_document: %{id: expense_id}} =
+      post_expense!(context, txn)
+
+    Repo.transaction(fn ->
+      Repo.query!("SELECT set_config('app.bank_transaction_mutation_projection', $1, true)", [
+        posted_txn.id
+      ])
+
+      Repo.query!(
+        "UPDATE finance_bank_transactions SET status = 'reconciled', reconciled_at = NOW() WHERE id = $1",
+        [Ecto.UUID.dump!(posted_txn.id)]
+      )
+    end)
+
+    extracted = %{
+      "document_type" => "receipt",
+      "merchant_name" => "OVH",
+      "receipt_date" => "2026-12-01",
+      "currency" => "EUR",
+      "receipt_total" => 120.0,
+      "subtotal" => 100.0,
+      "tax_amount" => 20.0,
+      "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+    }
+
+    {task, _upload} = qonto_document_task!(context.tenant, extracted, posted_txn)
+
+    {:ok, view, html} = live(context.conn, ~p"/inbox?id=#{task.id}")
+
+    assert html =~ "id=\"doc-review-qonto-banner\""
+    assert html =~ "Attach to Expense"
+    refute html =~ "id=\"doc-review-expense-account\""
+
+    view |> element("#doc-review-form") |> render_submit()
+
+    assert count_records(context.tenant.id, VendorBill) == 0
+    assert length(attachments(context.tenant.id, expense_id)) == 1
+  end
+
+  test "Qonto receipt on posted Expense with deductible VAT defaults to Supplier bill and switches",
+       context do
+    Repo.query!("UPDATE tenants SET vat_settings = $1 WHERE id = $2", [
+      %{"deduction" => "full"},
+      Ecto.UUID.dump!(context.tenant.id)
+    ])
+
+    txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+    %{bank_transaction: posted_txn} = post_expense!(context, txn)
+
+    extracted = %{
+      "document_type" => "receipt",
+      "merchant_name" => "OVH",
+      "receipt_date" => "2026-12-01",
+      "currency" => "EUR",
+      "receipt_total" => 120.0,
+      "subtotal" => 100.0,
+      "tax_amount" => 20.0,
+      "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+    }
+
+    {task, _upload} = qonto_document_task!(context.tenant, extracted, posted_txn)
+
+    {:ok, view, html} = live(context.conn, ~p"/inbox?id=#{task.id}")
+
+    assert html =~ "id=\"doc-review-qonto-banner\""
+    assert html =~ ~r/id="doc-review-receipt-as-vendor-bill"[^>]*checked/
+    assert html =~ "Replace Expense with Bill (VAT)"
+    assert html =~ "id=\"doc-review-expense-account\""
+
+    view
+    |> form("#doc-review-form", %{"expense_account_id" => context.expense_account.id})
+    |> render_submit()
+
+    [bill] =
+      TenantRecords.all(
+        context.tenant.id,
+        from(b in VendorBill, where: b.tenant_id == ^context.tenant.id)
+      )
+
+    assert bill.approval_status == :approved
+    assert bill.payment_status == :paid
+  end
+
+  # Helpers
+
+  defp create_bank_txn!(context, amount, currency, type) do
+    {:ok, txn} =
+      Banking.ingest_bank_transaction(
+        %{
+          tenant_id: context.tenant.id,
+          bank_account_id: context.bank_account.id,
+          canonical: %{
+            "source_system" => "qonto",
+            "source_id" => "qonto-inbox-txn-#{System.unique_integer([:positive])}",
+            "amount" => Decimal.new(amount),
+            "currency" => currency,
+            "posted_at" => ~U[2026-12-01 12:00:00Z],
+            "description" => "OVH SAS",
+            "merchant_name" => "OVH",
+            "transaction_type" => type
+          }
+        },
+        tenant: context.tenant.id,
+        authorize?: false
+      )
+
+    txn
+  end
+
+  defp post_expense!(context, txn) do
+    {:ok, result} =
+      BankTransactionMutationService.categorize_and_post(
+        txn,
+        %{
+          "transaction_type" => "expense",
+          "expense_account_id" => context.expense_account.id
+        },
+        context.tenant,
+        actor: context.actor,
+        surface: :ui
+      )
+
+    result
+  end
+
+  defp qonto_document_task!(tenant, extracted, txn) do
+    {task, upload} = document_task!(tenant, extracted)
+
+    meta =
+      Map.put(upload.meta || %{}, "qonto", %{
+        "attachment_ids" => ["qonto-att-#{System.unique_integer([:positive])}"],
+        "bank_transaction_id" => txn.id,
+        "settled_on" => "2026-12-01",
+        "linked_at" => "2026-12-01T10:00:00Z"
+      })
+
+    Repo.with_tenant(tenant.id, fn ->
+      Upload
+      |> where([u], u.tenant_id == ^tenant.id and u.id == ^upload.id)
+      |> Repo.update_all(set: [meta: meta])
+    end)
+
+    {task, %{upload | meta: meta}}
+  end
+
+  defp account_by_slot!(tenant, slot) do
+    Account
+    |> Ash.Query.for_read(:by_slot, %{slot: slot})
+    |> Ash.read_one!(tenant: tenant.id)
+  end
+
+  defp attachments(tenant_id, record_id) do
+    TenantRecords.all(
+      tenant_id,
+      from(row in Attachment, where: row.tenant_id == ^tenant_id and row.record_id == ^record_id)
+    )
+  end
+
+  defp count_records(tenant_id, resource) do
+    TenantRecords.all(tenant_id, from(row in resource, where: row.tenant_id == ^tenant_id))
+    |> length()
+  end
+end

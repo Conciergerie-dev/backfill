@@ -4,7 +4,9 @@ defmodule Backfill.Test.QontoStubConnector do
   @moduledoc false
   @behaviour Backfill.Connectors.Contract
 
-  alias Backfill.Connectors.{Descriptor, Error, Stream}
+  alias Backfill.Connectors.{Context, Descriptor, Error, Stream}
+
+  @origin "https://thirdparty.qonto.com"
 
   @impl true
   def descriptor do
@@ -15,6 +17,9 @@ defmodule Backfill.Test.QontoStubConnector do
       package: "qonto_stub",
       version: "0.1.0",
       host_requirement: "~> 0.1",
+      auth: :api_token,
+      auth_header: :raw,
+      secret_names: ["api_token"],
       currency_capabilities: %{
         "currencies" => %{"mode" => "pass_through"},
         "amountUnit" => "major",
@@ -23,7 +28,7 @@ defmodule Backfill.Test.QontoStubConnector do
         "fxRates" => "not_available",
         "countryRestrictions" => %{"mode" => "provider"}
       },
-      http_origins: ["https://thirdparty.qonto.com"],
+      http_origins: [@origin],
       canonical_types: ~w(bank_account bank_transaction),
       capabilities: [:poll],
       settings_schema: %{
@@ -52,9 +57,28 @@ defmodule Backfill.Test.QontoStubConnector do
   def normalize(_record, _settings, _context),
     do: {:error, %Error{kind: :unsupported, message: "stub"}}
 
-  def attachments(_context, source_id) do
-    Agent.get_and_update(__MODULE__, fn %{calls: calls, responder: responder} = state ->
-      {responder.(source_id), %{state | calls: calls ++ [source_id]}}
-    end)
+  def attachments(context, source_id) do
+    url = "#{@origin}/v2/transactions/#{source_id}/attachments"
+
+    case Context.request(context, %{url: url, params: %{}}) do
+      {:ok, %{status: status, body: %{"attachments" => items}}}
+      when status in 200..299 and is_list(items) ->
+        {:ok, Enum.map(items, &parse_attachment/1)}
+
+      {:error, %Error{} = error} ->
+        {:error, error}
+
+      _other ->
+        {:error, %Error{kind: :invalid_payload, message: "Invalid attachment list"}}
+    end
+  end
+
+  defp parse_attachment(item) do
+    %{
+      id: item["id"],
+      file_name: item["file_name"],
+      content_type: item["file_content_type"],
+      url: item["url"]
+    }
   end
 end

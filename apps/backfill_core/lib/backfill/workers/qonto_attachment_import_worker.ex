@@ -30,6 +30,8 @@ defmodule Backfill.Workers.QontoAttachmentImportWorker do
   require Logger
 
   @batch 25
+  # Stay under ConnectorRateLimitBudget (10 req/s per connection) and Qonto's 15 req/s limit.
+  @min_request_interval_ms 125
 
   @impl Oban.Worker
   def perform(%Oban.Job{args: %{"all_tenants" => true, "mode" => "recheck"}}) do
@@ -85,8 +87,7 @@ defmodule Backfill.Workers.QontoAttachmentImportWorker do
     pending = QontoAttachments.pending(tenant.id, @batch)
 
     case import_batch(tenant, connection, pending) do
-      {:ok, %{created: created, linked: linked}}
-      when created + linked > 0 and length(pending) == @batch ->
+      {:ok, imported} when imported > 0 and length(pending) == @batch ->
         %{tenant_id: tenant.id}
         |> new(schedule_in: 60, meta: %{tenant_id: tenant.id})
         |> Oban.insert()
@@ -104,7 +105,7 @@ defmodule Backfill.Workers.QontoAttachmentImportWorker do
     batch = QontoAttachments.missing_attachments(tenant.id, @batch, after: cursor)
 
     case import_batch(tenant, connection, batch) do
-      {:ok, _counts} when length(batch) == @batch ->
+      {:ok, _imported} when length(batch) == @batch ->
         last = List.last(batch)
 
         %{
@@ -123,19 +124,17 @@ defmodule Backfill.Workers.QontoAttachmentImportWorker do
   end
 
   defp import_batch(tenant, connection, transactions) do
-    list = fn txn -> Imports.attachments(tenant.id, connection.id, txn.source_id) end
+    list = fn txn ->
+      Imports.attachments(tenant.id, connection.id, txn.source_id, http: http_opts())
+    end
 
-    Enum.reduce_while(transactions, {:ok, %{created: 0, linked: 0, skipped: 0}}, fn txn,
-                                                                                    {:ok, acc} ->
+    transactions
+    |> Enum.reduce_while({:ok, 0, nil}, fn txn, {:ok, imported, next_at} ->
+      wait_until(next_at)
+
       case QontoAttachments.import(tenant, txn, list, &QontoAttachments.download/1) do
         {:ok, counts} ->
-          {:cont,
-           {:ok,
-            %{
-              created: acc.created + counts.created,
-              linked: acc.linked + counts.linked,
-              skipped: acc.skipped + Map.get(counts, :skipped, 0)
-            }}}
+          {:cont, {:ok, imported + counts.created + counts.linked, next_request_at()}}
 
         {:error, reason} ->
           Logger.warning("Qonto attachments: import stopped (#{code(reason)})",
@@ -146,7 +145,20 @@ defmodule Backfill.Workers.QontoAttachmentImportWorker do
           {:halt, :stopped}
       end
     end)
+    |> case do
+      {:ok, imported, _next_at} -> {:ok, imported}
+      :stopped -> :stopped
+    end
   end
+
+  defp wait_until(nil), do: :ok
+
+  defp wait_until(target_ms) do
+    wait_ms = target_ms - System.monotonic_time(:millisecond)
+    if wait_ms > 0, do: Process.sleep(wait_ms), else: :ok
+  end
+
+  defp next_request_at, do: System.monotonic_time(:millisecond) + @min_request_interval_ms
 
   defp parse_cursor(nil), do: {:ok, nil}
 
@@ -169,6 +181,12 @@ defmodule Backfill.Workers.QontoAttachmentImportWorker do
       |> limit(1)
       |> Repo.one()
     end)
+  end
+
+  defp http_opts do
+    :backfill_core
+    |> Application.get_env(__MODULE__, [])
+    |> Keyword.get(:http, [])
   end
 
   defp code(%Backfill.Connectors.Error{kind: kind}), do: kind

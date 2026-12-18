@@ -7,13 +7,14 @@ defmodule Backfill.Workers.QontoAttachmentImportWorkerTest do
   import Ecto.Query
   import ExUnit.CaptureLog
 
-  alias Backfill.Connectors.{Error, Registry}
+  alias Backfill.Connectors.Registry
   alias Backfill.Documents.{Deposit, QontoAttachments}
   alias Backfill.Domains.Platform
+  alias Backfill.Platform.TenantHttpBudget
   alias Backfill.Repo
   alias Backfill.Resources.Finance.{BankAccount, BankTransaction}
-  alias Backfill.TenantsFixtures
-  alias Backfill.Test.QontoStubConnector, as: StubQontoConnector
+  alias Backfill.{Secrets, TenantsFixtures}
+  alias Backfill.Test.QontoStubConnector
   alias Backfill.Workers.QontoAttachmentImportWorker
 
   @pdf "%PDF-1.4\nJustificatif tardif\n"
@@ -22,9 +23,12 @@ defmodule Backfill.Workers.QontoAttachmentImportWorkerTest do
     original_registry = Application.get_env(:backfill_core, Registry, [])
     original_mistral = Application.get_env(:backfill, Backfill.MistralClient)
     original_qonto_attachments = Application.get_env(:backfill_core, QontoAttachments)
+    original_worker = Application.get_env(:backfill_core, QontoAttachmentImportWorker)
+
+    TenantHttpBudget.reset()
 
     Application.put_env(:backfill_core, Registry, [
-      {StubQontoConnector,
+      {QontoStubConnector,
        package_digest: String.duplicate("b", 64), source_revision: "qonto-stub"}
     ])
 
@@ -39,25 +43,24 @@ defmodule Backfill.Workers.QontoAttachmentImportWorkerTest do
     end)
 
     start_supervised!(%{
-      id: StubQontoConnector,
+      id: __MODULE__.TransportState,
       start:
         {Agent, :start_link,
          [
-           fn -> %{calls: [], responder: fn _source_id -> {:ok, []} end} end,
-           [name: StubQontoConnector]
+           fn -> %{calls: [], responder: fn _source_id -> ok_attachments([]) end} end,
+           [name: __MODULE__.TransportState]
          ]}
     })
 
+    Application.put_env(:backfill_core, QontoAttachmentImportWorker,
+      http: [transport: &qonto_transport/1]
+    )
+
     on_exit(fn ->
       Application.put_env(:backfill_core, Registry, original_registry)
-
-      if original_mistral,
-        do: Application.put_env(:backfill, Backfill.MistralClient, original_mistral),
-        else: Application.delete_env(:backfill, Backfill.MistralClient)
-
-      if original_qonto_attachments,
-        do: Application.put_env(:backfill_core, QontoAttachments, original_qonto_attachments),
-        else: Application.delete_env(:backfill_core, QontoAttachments)
+      restore(:backfill, Backfill.MistralClient, original_mistral)
+      restore(:backfill_core, QontoAttachments, original_qonto_attachments)
+      restore(:backfill_core, QontoAttachmentImportWorker, original_worker)
     end)
 
     :ok
@@ -93,7 +96,7 @@ defmodule Backfill.Workers.QontoAttachmentImportWorkerTest do
     )
   end
 
-  test "recheck paginates in batches of 25 spaced 60s apart, imports late attachments without mutating posted rows, and stops cleanly" do
+  test "recheck paginates in batches of 25 spaced 60s apart through real HTTP budget, imports late attachments without mutating posted rows, and stops cleanly" do
     {tenant, account} = qonto_tenant!()
     base = DateTime.add(DateTime.utc_now(), -10, :day)
 
@@ -116,9 +119,9 @@ defmodule Backfill.Workers.QontoAttachmentImportWorkerTest do
     batch1_last = Enum.at(txns, 24)
 
     set_responder(fn
-      "tx-3" -> {:ok, [attachment("att-late-3")]}
-      "tx-26" -> {:ok, [attachment("att-late-26")]}
-      _other -> {:ok, []}
+      "tx-3" -> ok_attachments([qonto_attachment("att-late-3")])
+      "tx-26" -> ok_attachments([qonto_attachment("att-late-26")])
+      _other -> ok_attachments([])
     end)
 
     assert :ok =
@@ -207,16 +210,20 @@ defmodule Backfill.Workers.QontoAttachmentImportWorkerTest do
     end
 
     set_responder(fn
-      "tx-err-4" -> {:error, %Error{kind: :throttled, message: "429 Too Many Requests"}}
-      _other -> {:ok, []}
+      "tx-err-4" -> {:ok, %{status: 429, headers: %{}, body: ""}}
+      _other -> ok_attachments([])
     end)
 
-    assert :ok =
-             perform_job(QontoAttachmentImportWorker, %{
-               "tenant_id" => tenant.id,
-               "mode" => "recheck"
-             })
+    log =
+      capture_log(fn ->
+        assert :ok =
+                 perform_job(QontoAttachmentImportWorker, %{
+                   "tenant_id" => tenant.id,
+                   "mode" => "recheck"
+                 })
+      end)
 
+    assert log =~ "throttled"
     assert recorded_calls() == ["tx-err-1", "tx-err-2", "tx-err-3", "tx-err-4"]
 
     refute_enqueued(
@@ -249,16 +256,18 @@ defmodule Backfill.Workers.QontoAttachmentImportWorkerTest do
 
     set_responder(fn
       "tx-skip-2" ->
-        {:ok, [attachment("att-too-large")]}
+        ok_attachments([qonto_attachment("att-too-large")])
 
       "tx-skip-3" ->
-        {:ok, [%{attachment("att-bad-host") | url: "https://evil.example/att-bad-host"}]}
+        ok_attachments([
+          Map.put(qonto_attachment("att-bad-host"), "url", "https://evil.example/att-bad-host")
+        ])
 
       "tx-skip-4" ->
-        {:ok, [attachment("att-valid-4")]}
+        ok_attachments([qonto_attachment("att-valid-4")])
 
       _other ->
-        {:ok, []}
+        ok_attachments([])
     end)
 
     log =
@@ -305,7 +314,9 @@ defmodule Backfill.Workers.QontoAttachmentImportWorkerTest do
     end
 
     set_responder(fn source_id ->
-      {:ok, [%{attachment("att-#{source_id}") | url: "https://evil.example/#{source_id}"}]}
+      ok_attachments([
+        Map.put(qonto_attachment("att-#{source_id}"), "url", "https://evil.example/#{source_id}")
+      ])
     end)
 
     capture_log(fn ->
@@ -329,16 +340,27 @@ defmodule Backfill.Workers.QontoAttachmentImportWorkerTest do
 
   defp qonto_tenant! do
     tenant = TenantsFixtures.tenant_fixture()
+    secret_ref = Ecto.UUID.generate()
 
     Platform.create_connection!(
       %{
         connector: "qonto",
         connection_id: "qonto-#{System.unique_integer([:positive])}",
-        label: "Qonto"
+        label: "Qonto",
+        secret_ref: secret_ref
       },
       tenant: tenant.id,
       authorize?: false
     )
+
+    {:ok, _secret} =
+      Secrets.create_secret(%{
+        tenant_id: tenant.id,
+        connector: "qonto",
+        ref: secret_ref,
+        name: "api_token",
+        encrypted_value: "org-slug:secret-key"
+      })
 
     account =
       Ash.create!(
@@ -396,20 +418,39 @@ defmodule Backfill.Workers.QontoAttachmentImportWorkerTest do
     end
   end
 
-  defp attachment(id) do
+  defp qonto_transport(options) do
+    url = Keyword.fetch!(options, :url)
+
+    [source_id] =
+      Regex.run(~r|/v2/transactions/([^/]+)/attachments$|, url, capture: :all_but_first)
+
+    Agent.get_and_update(__MODULE__.TransportState, fn %{calls: calls, responder: responder} =
+                                                         state ->
+      {responder.(source_id), %{state | calls: calls ++ [source_id]}}
+    end)
+  end
+
+  defp ok_attachments(items) do
+    {:ok, %{status: 200, headers: %{}, body: Jason.encode!(%{"attachments" => items})}}
+  end
+
+  defp qonto_attachment(id) do
     %{
-      id: id,
-      file_name: "facture-#{id}.pdf",
-      content_type: "application/pdf",
-      url: "https://qonto.s3.eu-west-3.amazonaws.com/#{id}"
+      "id" => id,
+      "file_name" => "facture-#{id}.pdf",
+      "file_content_type" => "application/pdf",
+      "url" => "https://qonto.s3.eu-west-3.amazonaws.com/#{id}"
     }
   end
 
   defp set_responder(fun) do
-    Agent.update(StubQontoConnector, fn state -> %{state | responder: fun} end)
+    Agent.update(__MODULE__.TransportState, fn state -> %{state | responder: fun} end)
   end
 
   defp recorded_calls do
-    Agent.get(StubQontoConnector, & &1.calls)
+    Agent.get(__MODULE__.TransportState, & &1.calls)
   end
+
+  defp restore(app, key, nil), do: Application.delete_env(app, key)
+  defp restore(app, key, value), do: Application.put_env(app, key, value)
 end

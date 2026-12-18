@@ -160,6 +160,10 @@ defmodule BackfillQonto.Connector do
   def fetch_page(_context, _stream, _prepared, _checkpoint),
     do: invalid(:unsupported, "Unknown Qonto import stream.")
 
+  @doc "Attachments of one transaction (`id` imported as `source_id`), see `BackfillQonto.Attachments`."
+  def attachments(context, transaction_id),
+    do: BackfillQonto.Attachments.list(context, transaction_id)
+
   @impl true
   def normalize(record, settings, context), do: Normalization.normalize(record, settings, context)
 

@@ -1440,6 +1440,7 @@ export interface Components {
       document_date?: string;
       effective_date?: string;
       entry_date: string;
+      entry_number?: string;
       functional_currency?: string;
       lines: Array<{
         account_code?: string;
@@ -4045,6 +4046,17 @@ export interface OperationMap {
     };
   };
 
+  getDocumentContent: {
+    method: "GET";
+    path: "/v1/documents/{id}/content";
+    pathParams: {
+      id: string;
+    };
+    query: Record<string, never>;
+    body: never;
+    response: unknown;
+  };
+
   getExpense: {
     method: "GET";
     path: "/v1/expenses/{id}";
@@ -4599,6 +4611,8 @@ export interface OperationMap {
     pathParams: Record<string, never>;
     query: {
       external_reference?: string;
+      source?: string;
+      since?: string;
     };
     body: never;
     response: {
@@ -5673,6 +5687,7 @@ export const operations = {
   getDataset: { method: "GET", path: "/v1/datasets/{id}" },
   getDeposit: { method: "GET", path: "/v1/deposits/{id}" },
   getDocument: { method: "GET", path: "/v1/documents/{id}" },
+  getDocumentContent: { method: "GET", path: "/v1/documents/{id}/content" },
   getExpense: { method: "GET", path: "/v1/expenses/{id}" },
   getIncomeStatement: { method: "GET", path: "/v1/reports/income_statement" },
   getInvoice: { method: "GET", path: "/v1/invoices/{id}" },

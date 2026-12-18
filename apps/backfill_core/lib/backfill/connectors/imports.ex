@@ -95,6 +95,26 @@ defmodule Backfill.Connectors.Imports do
     end
   end
 
+  @doc """
+  The attachments of one imported transaction, for a connector that exposes
+  `attachments/2` (Qonto). Same authentication, origins and deadline as an import page.
+  """
+  def attachments(tenant_id, connection_id, source_id, opts \\ []) do
+    with {:ok, connection, registration} <- load(tenant_id, connection_id, opts),
+         {:module, module} <- Code.ensure_loaded(registration.module),
+         true <- function_exported?(module, :attachments, 2) do
+      context = context(connection, Ecto.UUID.generate(), registration, opts)
+      context |> invoke(fn -> module.attachments(context, source_id) end) |> attachment_list()
+    else
+      {:error, _reason} = failure -> failure
+      _unsupported -> {:error, error(:unsupported)}
+    end
+  end
+
+  defp attachment_list({:ok, attachments}) when is_list(attachments), do: {:ok, attachments}
+  defp attachment_list({:error, %Error{} = reason}), do: {:error, reason}
+  defp attachment_list(_invalid), do: {:error, error(:invalid_payload)}
+
   def discover_options(tenant_id, connection_id, setting, query, opts \\ []) do
     with {:ok, connection, registration} <- load(tenant_id, connection_id, opts),
          true <- :discover_options in registration.descriptor.capabilities,

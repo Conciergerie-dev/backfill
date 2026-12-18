@@ -16,13 +16,15 @@ defmodule BackfillWeb.Api.Documents.Controller do
 
   plug(
     BackfillWeb.Plugs.RequireScope,
-    [scopes: ["documents:write", "finance:read"]] when action in [:show, :index]
+    [scopes: ["documents:write", "finance:read"]] when action in [:show, :index, :content]
   )
 
   plug(BackfillWeb.Plugs.Idempotency)
 
-  alias Backfill.Documents.{Approval, Deposit, Status}
+  alias Backfill.Documents.{Approval, Deposit, QontoAttachments, Status}
+  alias Backfill.Storage
   alias BackfillWeb.Api.ResponseHelpers
+  alias BackfillWeb.DownloadHeaders
 
   @content_types ~w(application/pdf image/jpeg image/png image/webp)
   @hints ~w(invoice receipt quote)
@@ -88,7 +90,27 @@ defmodule BackfillWeb.Api.Documents.Controller do
     render_found(conn, tenant, Deposit.get(tenant, id))
   end
 
-  @doc "GET /v1/documents?external_reference=<ref>"
+  @doc """
+  GET /v1/documents?source=qonto&since=<YYYY-MM-DD> lists the Qonto attachments of operations
+  since that day; GET /v1/documents?external_reference=<ref> reads one deposited document.
+  """
+  def index(conn, %{"source" => "qonto", "since" => since}) when is_binary(since) do
+    case Date.from_iso8601(since) do
+      {:ok, date} ->
+        tenant = conn.assigns.current_tenant
+
+        data =
+          for upload <- QontoAttachments.since(tenant.id, date) do
+            upload |> found_body(tenant) |> Map.put("qonto", upload.meta["qonto"])
+          end
+
+        conn |> put_status(:ok) |> json(%{"object" => "list", "data" => data})
+
+      {:error, _reason} ->
+        {:error, {:invalid_payload, %{"since" => ["must be an ISO date"]}}}
+    end
+  end
+
   def index(conn, %{"external_reference" => reference}) when is_binary(reference) do
     tenant = conn.assigns.current_tenant
     render_found(conn, tenant, Deposit.get_by_external_reference(tenant, reference))
@@ -96,6 +118,24 @@ defmodule BackfillWeb.Api.Documents.Controller do
 
   def index(_conn, _params),
     do: {:error, {:invalid_payload, %{"external_reference" => ["is required"]}}}
+
+  @doc "GET /v1/documents/:id/content: the file of a Qonto attachment"
+  def content(conn, %{"id" => id}) do
+    tenant = conn.assigns.current_tenant
+
+    with %{storage_path: path} = upload when is_binary(path) <-
+           QontoAttachments.get(tenant.id, id),
+         {:ok, body} <- Storage.get_upload(path) do
+      # Same headers as attachment downloads: never rendered inline by a browser.
+      conn
+      |> put_resp_content_type(DownloadHeaders.content_type(upload.content_type), nil)
+      |> put_resp_header("x-content-type-options", "nosniff")
+      |> put_resp_header("content-disposition", "attachment")
+      |> send_resp(200, body)
+    else
+      _missing -> error(conn, :not_found, "not_found", "Document not found")
+    end
+  end
 
   @doc "POST /v1/documents/:id/approve"
   def approve(conn, %{"id" => id}) do

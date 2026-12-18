@@ -665,12 +665,16 @@ defmodule Backfill.OpenAPI.RouteRegistry do
         "get" =>
           secured_operation(
             "Documents",
-            "Find a deposited document by reference",
+            "Find a deposited document by reference, or list Qonto attachments",
             "listDocuments",
             parameters: [
-              query_parameter("external_reference", "string", "Reference given at deposit")
+              query_parameter("external_reference", "string", "Reference given at deposit"),
+              query_parameter("source", "string", "`qonto`: list the Qonto attachments"),
+              query_parameter("since", "string", "With `source=qonto`: first operation day")
             ],
-            success_description: "Deposited document",
+            success_description:
+              "Deposited document; with `source=qonto`, a list (`data`) of documents, " <>
+                "each with its `qonto` link (attachment ids, bank transaction, operation day)",
             success_schema: document_status_response_schema(),
             required_scopes: ["documents:write", "finance:read"],
             scope_mode: "any"
@@ -690,6 +694,20 @@ defmodule Backfill.OpenAPI.RouteRegistry do
             parameters: [path_param("id", "Document ID")],
             success_description: "Deposited document",
             success_schema: document_status_response_schema(),
+            required_scopes: ["documents:write", "finance:read"],
+            scope_mode: "any"
+          )
+      },
+      "/v1/documents/{id}/content" => %{
+        "get" =>
+          secured_operation("Documents", "Download a Qonto attachment", "getDocumentContent",
+            parameters: [path_param("id", "Document ID")],
+            success_description: "Attachment bytes",
+            success_content: %{
+              "application/octet-stream" => %{
+                "schema" => %{"type" => "string", "format" => "binary"}
+              }
+            },
             required_scopes: ["documents:write", "finance:read"],
             scope_mode: "any"
           )

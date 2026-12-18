@@ -111,6 +111,83 @@ defmodule BackfillWeb.Api.Documents.ControllerTest do
     assert TenantRecords.count(client.tenant.id, Upload) == 0
   end
 
+  describe "Qonto attachments" do
+    defp qonto!(client, ref, settled_on) do
+      %{"id" => id} =
+        build_conn()
+        |> bearer_auth(client)
+        |> post("/v1/documents", body(%{"external_reference" => ref}))
+        |> json_response(201)
+
+      tenant_id = client.tenant.id
+
+      Backfill.Repo.with_tenant(tenant_id, fn ->
+        import Ecto.Query
+        upload = Backfill.Repo.one!(from(u in Upload, where: u.id == ^id))
+
+        meta =
+          Map.put(upload.meta, "qonto", %{
+            "attachment_ids" => [ref],
+            "bank_transaction_id" => Ecto.UUID.generate(),
+            "settled_on" => settled_on
+          })
+
+        from(u in Upload, where: u.id == ^id) |> Backfill.Repo.update_all(set: [meta: meta])
+      end)
+
+      id
+    end
+
+    test "lists the attachments of operations since a day, with their status", %{client: client} do
+      _old = qonto!(client, "qonto:att-old", "2026-11-30")
+      new = qonto!(client, "qonto:att-new", "2026-12-10")
+
+      listed =
+        build_conn()
+        |> bearer_auth(client)
+        |> get("/v1/documents", %{"source" => "qonto", "since" => "2026-12-01"})
+        |> json_response(200)
+
+      assert [%{"id" => ^new, "status" => "processing", "qonto" => qonto}] = listed["data"]
+      assert qonto["settled_on"] == "2026-12-10"
+      assert Map.has_key?(hd(listed["data"]), "record_type")
+    end
+
+    test "an invalid day is refused", %{client: client} do
+      assert build_conn()
+             |> bearer_auth(client)
+             |> get("/v1/documents", %{"source" => "qonto", "since" => "hier"})
+             |> json_response(422)
+    end
+
+    test "serves the file of a Qonto attachment, never another company's", %{client: client} do
+      id = qonto!(client, "qonto:att-file", "2026-12-10")
+
+      conn = build_conn() |> bearer_auth(client) |> get("/v1/documents/#{id}/content")
+      assert response(conn, 200) == "%PDF-1.4\nFacture\n"
+      assert ["application/pdf" <> _] = get_resp_header(conn, "content-type")
+      assert get_resp_header(conn, "content-disposition") == ["attachment"]
+      assert get_resp_header(conn, "x-content-type-options") == ["nosniff"]
+
+      other = api_client_fixture(%{scopes: ["documents:write"]})
+
+      assert build_conn()
+             |> bearer_auth(other)
+             |> get("/v1/documents/#{id}/content")
+             |> json_response(404)
+    end
+
+    test "a document that is not a Qonto attachment has no content route", %{client: client} do
+      %{"id" => id} =
+        build_conn() |> bearer_auth(client) |> post("/v1/documents", body()) |> json_response(201)
+
+      assert build_conn()
+             |> bearer_auth(client)
+             |> get("/v1/documents/#{id}/content")
+             |> json_response(404)
+    end
+  end
+
   describe "GET /v1/documents" do
     test "reads a document by id and by external reference", %{conn: conn, client: client} do
       %{"id" => id} =

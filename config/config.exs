@@ -366,6 +366,8 @@ config :backfill_core, Oban,
        # Re-evaluate pending bank transactions after the daily bank-feed sync
        {"15 6 * * *", Backfill.Workers.BankTransactionRuleEvaluationWorker,
         args: %{evaluate_all_tenants: true}},
+       # Bring Qonto transaction attachments into the inbox (fork, see FORK.md)
+       {"40 */6 * * *", Backfill.Workers.QontoAttachmentImportWorker, args: %{all_tenants: true}},
        # Check tenant-local digest windows hourly
        {"30 * * * *", Backfill.Workers.DigestScheduler}
      ]}

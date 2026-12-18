@@ -74,7 +74,7 @@ defmodule Backfill.Workers.TenantDeletionCleanupWorker do
     pending =
       Enum.reject(locations, fn %{"root" => root, "identity" => identity} ->
         with :ok <- Storage.verify_directory_identity(root, identity),
-             :ok <- Storage.delete_tenant_directory(root, [manifest.tenant_id]) do
+             :ok <- delete_tenant_directory(root, manifest.tenant_id) do
           true
         else
           _ -> false
@@ -94,5 +94,13 @@ defmodule Backfill.Workers.TenantDeletionCleanupWorker do
 
       {:error, :export_cleanup_unavailable}
     end
+  end
+
+  # A root that does not exist holds nothing to erase. Resolving it would still walk its
+  # ancestors, and a symlinked one (`/tmp` on macOS) is refused: the cleanup never finished.
+  defp delete_tenant_directory(root, tenant_id) do
+    if Storage.directory_identity(root) == %{"state" => "absent_empty"},
+      do: :ok,
+      else: Storage.delete_tenant_directory(root, [tenant_id])
   end
 end

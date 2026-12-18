@@ -124,11 +124,15 @@ defmodule Backfill.Workers.QontoAttachmentImportWorkerTest do
       _other -> ok_attachments([])
     end)
 
+    before_perform = DateTime.utc_now()
+
     assert :ok =
              perform_job(QontoAttachmentImportWorker, %{
                "tenant_id" => tenant.id,
                "mode" => "recheck"
              })
+
+    after_perform = DateTime.utc_now()
 
     assert length(recorded_calls()) == 25
     assert Deposit.get_by_external_reference(tenant, "qonto:att-late-3") != nil
@@ -147,8 +151,10 @@ defmodule Backfill.Workers.QontoAttachmentImportWorkerTest do
              }
            }
 
-    diff_seconds = DateTime.diff(next_job.scheduled_at, next_job.inserted_at, :second)
-    assert diff_seconds in 55..65
+    # Compare against wall-clock bounds around perform_job rather than inserted_at
+    # (Postgres now() stays pinned to the Ecto sandbox transaction start).
+    assert DateTime.diff(next_job.scheduled_at, before_perform, :second) >= 59
+    assert DateTime.diff(next_job.scheduled_at, after_perform, :second) <= 61
 
     # Execute second batch with exact enqueued args
     assert :ok = perform_job(QontoAttachmentImportWorker, next_job.args)

@@ -8,9 +8,10 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
 
   import Ecto.Query
 
+  alias Backfill.Domains.Banking
   alias Backfill.Repo
   alias Backfill.Resources.{CanonicalVersion, DocumentEdge}
-  alias Backfill.Resources.Finance.{BankTransaction, BillPayment, Expense, VendorBill}
+  alias Backfill.Resources.Finance.{BankTransaction, BillPayment, Expense, Vendor, VendorBill}
   alias Backfill.Vat.Deduction
 
   @pending_outflow_types [
@@ -362,6 +363,73 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
     case Decimal.cast(amount) do
       {:ok, decimal} -> not Decimal.equal?(decimal, 0)
       :error -> false
+    end
+  end
+
+  @doc """
+  Links a pending Qonto outflow transaction to a created/merged draft `VendorBill` as a
+  `bill_payment` while clearing any prior rule-assigned accounts.
+  """
+  @spec link_pending_bank_transaction(Ecto.UUID.t(), BankTransaction.t(), Ecto.UUID.t(), term()) ::
+          :ok | {:error, term()}
+  def link_pending_bank_transaction(tenant_id, txn, bill_id, actor) do
+    case VendorBill |> where([b], b.tenant_id == ^tenant_id and b.id == ^bill_id) |> Repo.one() do
+      nil ->
+        {:error, :document_approval_target_changed}
+
+      %VendorBill{approval_status: status} when status in [:void, :rejected] ->
+        :ok
+
+      %VendorBill{payment_status: :paid} ->
+        :ok
+
+      %VendorBill{} = bill ->
+        persist_pending_bill_link(tenant_id, txn, bill, actor)
+    end
+  end
+
+  defp persist_pending_bill_link(tenant_id, txn, bill, actor) do
+    vendor_uuid = resolve_vendor_uuid(tenant_id, bill.vendor_id)
+
+    metadata =
+      (txn.metadata || %{})
+      |> Map.delete("matched_rule")
+      |> Map.put("matched_vendor_bill_id", bill.id)
+
+    case Banking.categorize_bank_transaction(
+           txn,
+           %{
+             transaction_type: "bill_payment",
+             vendor_id: vendor_uuid,
+             expense_account_id: nil,
+             expense_account_code: nil,
+             revenue_account_id: nil,
+             revenue_account_code: nil,
+             transfer_account_id: nil,
+             transfer_account_code: nil,
+             metadata: metadata
+           },
+           tenant: tenant_id,
+           actor: actor
+         ) do
+      {:ok, _updated} -> :ok
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp resolve_vendor_uuid(_tenant_id, nil), do: nil
+
+  defp resolve_vendor_uuid(tenant_id, vendor_ref) when is_binary(vendor_ref) do
+    case Ecto.UUID.cast(vendor_ref) do
+      {:ok, uuid} ->
+        uuid
+
+      :error ->
+        Vendor
+        |> where([v], v.tenant_id == ^tenant_id and v.source_id == ^vendor_ref)
+        |> select([v], v.id)
+        |> limit(1)
+        |> Repo.one()
     end
   end
 

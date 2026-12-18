@@ -17,7 +17,7 @@ defmodule Backfill.Inbox.DocumentApproval do
   alias Backfill.Actor
   alias Backfill.ApiClients.ApiClient
   alias Backfill.DocumentExtractionEvidence
-  alias Backfill.Domains.{Banking, Document, Finance, Inbox, Ledger, Procurement}
+  alias Backfill.Domains.{Document, Finance, Inbox, Ledger, Procurement}
   alias Backfill.Finance.{BankTransactionMutationService, VendorBillAutoPost}
   alias Backfill.Inbox.DocumentApproval.{Evidence, ExtractedBill, QontoMatch}
   alias Backfill.Permissions
@@ -480,7 +480,13 @@ defmodule Backfill.Inbox.DocumentApproval do
                ctx.verified,
                ctx.actor
              ),
-           :ok <- link_pending_bank_transaction(ctx.tenant.id, txn, result.document_id, ctx.actor) do
+           :ok <-
+             QontoMatch.link_pending_bank_transaction(
+               ctx.tenant.id,
+               txn,
+               result.document_id,
+               ctx.actor
+             ) do
         {:ok, Map.put(result, :qonto_action, :linked_pending)}
       end
 
@@ -610,67 +616,6 @@ defmodule Backfill.Inbox.DocumentApproval do
   defp maybe_upgrade_bill_proof(_tenant, bill, _proof, _actor, _command_key, _provenance),
     do: {:ok, %{document_id: bill.id, merged: true}}
 
-  defp link_pending_bank_transaction(tenant_id, txn, bill_id, actor) do
-    case VendorBill |> where([b], b.tenant_id == ^tenant_id and b.id == ^bill_id) |> Repo.one() do
-      nil ->
-        {:error, :document_approval_target_changed}
-
-      %VendorBill{approval_status: status} when status in [:void, :rejected] ->
-        :ok
-
-      %VendorBill{payment_status: :paid} ->
-        :ok
-
-      %VendorBill{} = bill ->
-        persist_pending_bill_link(tenant_id, txn, bill, actor)
-    end
-  end
-
-  defp persist_pending_bill_link(tenant_id, txn, bill, actor) do
-    vendor_uuid = resolve_vendor_uuid(tenant_id, bill.vendor_id)
-
-    metadata =
-      (txn.metadata || %{})
-      |> Map.delete("matched_rule")
-      |> Map.put("matched_vendor_bill_id", bill.id)
-
-    case Banking.categorize_bank_transaction(
-           txn,
-           %{
-             transaction_type: "bill_payment",
-             vendor_id: vendor_uuid,
-             expense_account_id: nil,
-             expense_account_code: nil,
-             revenue_account_id: nil,
-             revenue_account_code: nil,
-             transfer_account_id: nil,
-             transfer_account_code: nil,
-             metadata: metadata
-           },
-           tenant: tenant_id,
-           actor: actor
-         ) do
-      {:ok, _updated} -> :ok
-      {:error, _reason} = error -> error
-    end
-  end
-
-  defp resolve_vendor_uuid(_tenant_id, nil), do: nil
-
-  defp resolve_vendor_uuid(tenant_id, vendor_ref) when is_binary(vendor_ref) do
-    case Ecto.UUID.cast(vendor_ref) do
-      {:ok, uuid} ->
-        uuid
-
-      :error ->
-        Vendor
-        |> where([v], v.tenant_id == ^tenant_id and v.source_id == ^vendor_ref)
-        |> select([v], v.id)
-        |> limit(1)
-        |> Repo.one()
-    end
-  end
-
   defp run_extracted_transaction(tenant_id, task_id, actor, request_identity) do
     Repo.transaction(fn ->
       Repo.put_tenant(tenant_id)
@@ -760,7 +705,12 @@ defmodule Backfill.Inbox.DocumentApproval do
       {:ok, {:pending, txn}} ->
         with {:ok, outcome} <- approve_extracted_standard(ctx),
              :ok <-
-               link_pending_bank_transaction(ctx.tenant.id, txn, outcome.document_id, ctx.actor) do
+               QontoMatch.link_pending_bank_transaction(
+                 ctx.tenant.id,
+                 txn,
+                 outcome.document_id,
+                 ctx.actor
+               ) do
           {:ok, outcome}
         end
 

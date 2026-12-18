@@ -417,21 +417,27 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
     end
   end
 
-  defp resolve_vendor_uuid(_tenant_id, nil), do: nil
+  @doc "Resolves a vendor reference (UUID or source_id) to the tenant's Vendor UUID, or nil."
+  @spec resolve_vendor_uuid(Ecto.UUID.t(), String.t() | nil) :: Ecto.UUID.t() | nil
+  def resolve_vendor_uuid(_tenant_id, nil), do: nil
 
-  defp resolve_vendor_uuid(tenant_id, vendor_ref) when is_binary(vendor_ref) do
+  def resolve_vendor_uuid(tenant_id, vendor_ref) when is_binary(vendor_ref) do
     case Ecto.UUID.cast(vendor_ref) do
       {:ok, uuid} ->
         uuid
 
       :error ->
-        Vendor
-        |> where([v], v.tenant_id == ^tenant_id and v.source_id == ^vendor_ref)
-        |> select([v], v.id)
-        |> limit(1)
-        |> Repo.one()
+        Repo.with_tenant(tenant_id, fn ->
+          Vendor
+          |> where([v], v.tenant_id == ^tenant_id and v.source_id == ^vendor_ref)
+          |> select([v], v.id)
+          |> limit(1)
+          |> Repo.one()
+        end)
     end
   end
+
+  def resolve_vendor_uuid(_tenant_id, _vendor_ref), do: nil
 
   defp normalize_currency(currency) when is_binary(currency) do
     case currency |> String.trim() |> String.upcase() do

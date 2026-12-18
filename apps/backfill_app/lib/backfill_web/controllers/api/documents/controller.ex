@@ -288,6 +288,24 @@ defmodule BackfillWeb.Api.Documents.Controller do
     )
   end
 
+  defp render_approval_error(conn, :bank_transaction_bank_account_inactive) do
+    error(
+      conn,
+      :unprocessable_entity,
+      "bank_transaction_bank_account_inactive",
+      "The bank account is inactive."
+    )
+  end
+
+  defp render_approval_error(conn, :bank_transaction_bank_account_currency_mismatch) do
+    error(
+      conn,
+      :unprocessable_entity,
+      "bank_transaction_bank_account_currency_mismatch",
+      "Transaction currency does not match the bank account currency."
+    )
+  end
+
   defp render_approval_error(conn, :forbidden) do
     error(conn, :forbidden, "forbidden", "This endpoint requires the documents:write scope")
   end

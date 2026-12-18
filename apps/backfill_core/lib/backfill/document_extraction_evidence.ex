@@ -128,7 +128,7 @@ defmodule Backfill.DocumentExtractionEvidence do
     with true <- task.task_type == :document_review,
          true <- task.source_type == "upload" and task.source_id == upload.id,
          true <- task.tenant_id == upload.tenant_id,
-         true <- task.status in [:open, :in_progress, :resolved],
+         true <- task.status in [:open, :in_progress, :snoozed, :resolved],
          true <- upload.status == :committed,
          %{} = evidence <- task_evidence,
          true <- evidence == upload_evidence,

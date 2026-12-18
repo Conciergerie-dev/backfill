@@ -8,10 +8,10 @@ defmodule Backfill.Finance.VendorBillAutoPost do
 
   import Ecto.Query
 
+  alias Backfill.Actor
   alias Backfill.ApprovalSettings
   alias Backfill.Domains.Procurement
   alias Backfill.Inbound.Finance.VendorBillWorkflow
-  alias Backfill.Inbox.DocumentApproval.QontoMatch
   alias Backfill.Money.Currency
   alias Backfill.Platform.ConnectionDefaults
   alias Backfill.Policies.Config
@@ -21,13 +21,20 @@ defmodule Backfill.Finance.VendorBillAutoPost do
   alias Backfill.Vat.{Accounts, Deduction}
 
   @doc "Validates all posting prerequisites before creating and auto-posting a new VendorBill."
-  @spec preflight_for_new_bill(map(), [map()], term(), String.t() | nil) :: :ok | {:error, term()}
-  def preflight_for_new_bill(tenant, lines, tax_amount, currency) do
+  @spec preflight_for_new_bill(map(), [map()], term(), String.t() | nil, keyword()) ::
+          :ok | {:error, term()}
+  def preflight_for_new_bill(tenant, lines, tax_amount, currency, opts \\ []) do
     tenant = fresh_tenant(tenant)
+
+    vat_ctx = %{
+      tax_amount: tax_amount,
+      total_amount: Keyword.get(opts, :total_amount),
+      vat_allocation: Keyword.get(opts, :vat_allocation)
+    }
 
     with :ok <- check_approval_mode(tenant),
          :ok <- check_functional_currency(tenant, currency),
-         {:ok, required_slots} <- required_slots(tenant, lines, tax_amount) do
+         {:ok, required_slots} <- required_slots(tenant, lines, vat_ctx) do
       check_slots(tenant.id, required_slots)
     end
   end
@@ -76,16 +83,15 @@ defmodule Backfill.Finance.VendorBillAutoPost do
     end
   end
 
-  defp preflight_unposted_bill(tenant, %VendorBill{approval_status: status} = bill, opts)
+  defp preflight_unposted_bill(tenant, %VendorBill{approval_status: status} = bill, _opts)
        when status in [:draft, :pending_approval] do
     lines = latest_lines(tenant.id, bill.id)
+    vat_ctx = bill_vat_context(bill)
 
-    with :ok <- check_approval_mode(tenant) do
-      Accounts.ensure_for_purchase(tenant, Keyword.get(opts, :actor), lines)
-
-      with {:ok, required_slots} <- required_slots(tenant, lines, bill.tax_amount) do
-        check_slots(tenant.id, required_slots)
-      end
+    with :ok <- check_approval_mode(tenant),
+         {:ok, required_slots} <- required_slots(tenant, lines, vat_ctx) do
+      maybe_ensure_recoverable_account(tenant.id, required_slots)
+      check_slots(tenant.id, required_slots)
     end
   end
 
@@ -163,6 +169,12 @@ defmodule Backfill.Finance.VendorBillAutoPost do
   def error_message(:bank_transaction_not_pending),
     do: "Cannot post payment: the bank transaction is no longer pending."
 
+  def error_message(:bank_posting_attempt_missing),
+    do: "Cannot unpost payment: bank posting attempt metadata is missing."
+
+  def error_message(:bank_transaction_vendor_mismatch),
+    do: "Cannot post payment: bank transaction vendor does not match the linked supplier bill."
+
   def error_message({:missing_posting_slots, slots}) do
     slot_names = Enum.map_join(slots, ", ", &"'#{&1}'")
 
@@ -176,17 +188,18 @@ defmodule Backfill.Finance.VendorBillAutoPost do
 
   defp auto_post_bill(bill, status, tenant, actor, surface, opts) do
     lines = latest_lines(tenant.id, bill.id)
+    vat_ctx = bill_vat_context(bill)
 
-    with :ok <- check_approval_mode(tenant) do
+    with :ok <- check_approval_mode(tenant),
+         {:ok, required} <- required_slots(tenant, lines, vat_ctx) do
       # Create 44566 outside any transaction before running slot readiness checks.
-      Accounts.ensure_for_purchase(tenant, actor, lines)
-      process_auto_post_bill(bill, status, tenant, lines, actor, surface, opts)
+      maybe_ensure_recoverable_account(tenant.id, required)
+      process_auto_post_bill(bill, status, tenant, required, actor, surface, opts)
     end
   end
 
-  defp process_auto_post_bill(bill, status, tenant, lines, actor, surface, opts) do
-    with {:ok, required} <- required_slots(tenant, lines, bill.tax_amount),
-         :ok <- check_slots(tenant.id, required) do
+  defp process_auto_post_bill(bill, status, tenant, required, actor, surface, opts) do
+    with :ok <- check_slots(tenant.id, required) do
       action = if status == :draft, do: :post, else: :approve
       command_key = Keyword.get(opts, :idempotency_key, "auto-post:#{bill.id}:#{action}")
 
@@ -284,7 +297,9 @@ defmodule Backfill.Finance.VendorBillAutoPost do
   defp check_transaction_pending(%BankTransaction{status: :pending}), do: :ok
   defp check_transaction_pending(_txn), do: {:error, :bank_transaction_not_pending}
 
-  defp check_bank_account_ready(tenant_id, %BankTransaction{} = txn) do
+  @doc "Validates that the bank transaction's bank account is active, GL-linked, and matches currency."
+  @spec check_bank_account_ready(Ecto.UUID.t(), BankTransaction.t()) :: :ok | {:error, term()}
+  def check_bank_account_ready(tenant_id, %BankTransaction{} = txn) do
     case Ash.get(BankAccount, txn.bank_account_id,
            tenant: tenant_id,
            authorize?: false,
@@ -316,19 +331,105 @@ defmodule Backfill.Finance.VendorBillAutoPost do
     end
   end
 
-  defp required_slots(tenant, lines, tax_amount) do
-    # BillPayment settlement requires "cash" alongside the bill's own "expense" and "ap" slots.
-    base = ["expense", "ap", "cash"]
+  defp required_slots(tenant, lines, vat_ctx) do
+    # VendorBillPack requires "ap" (and "expense" only when a charge line lacks an explicit account);
+    # BillPaymentPack requires "ap" and "cash".
+    base = base_slots(lines)
 
-    if QontoMatch.carries_vat?(lines, tax_amount) do
-      case Deduction.setting(tenant.vat_settings) do
-        :unset -> {:error, :vat_deduction_unset}
-        :none -> {:ok, base}
-        _deductible -> {:ok, base ++ ["tax_recoverable"]}
-      end
+    if policy_carries_vat?(lines, vat_ctx.tax_amount, vat_ctx.total_amount) do
+      vat_required_slots(tenant, base, vat_ctx.vat_allocation)
     else
       {:ok, base}
     end
+  end
+
+  defp vat_required_slots(tenant, base, vat_allocation) do
+    case Deduction.rate(Deduction.setting(tenant.vat_settings), vat_allocation) do
+      {:error, :vat_deduction_unset} ->
+        {:error, :vat_deduction_unset}
+
+      {:ok, rate} ->
+        if Decimal.compare(rate, 0) == :gt,
+          do: {:ok, base ++ ["tax_recoverable"]},
+          else: {:ok, base}
+    end
+  end
+
+  defp base_slots(lines) do
+    if needs_default_expense_slot?(lines),
+      do: ["expense", "ap", "cash"],
+      else: ["ap", "cash"]
+  end
+
+  defp needs_default_expense_slot?(lines) do
+    charges = Enum.reject(List.wrap(lines), &tax_line?/1)
+
+    charges == [] or
+      Enum.any?(charges, fn line ->
+        account_id = line["account_id"] || line[:account_id]
+        not (is_binary(account_id) and account_id != "")
+      end)
+  end
+
+  defp policy_carries_vat?(lines, tax_amount, total_amount) do
+    has_tax_line?(lines) or header_outside_lines?(lines, tax_amount, total_amount)
+  end
+
+  defp has_tax_line?(lines) do
+    lines
+    |> List.wrap()
+    |> Enum.any?(fn line ->
+      amount = line["tax_amount"] || line[:tax_amount] || line["amount"] || line[:amount]
+      tax_line?(line) and non_zero?(amount)
+    end)
+  end
+
+  defp header_outside_lines?(lines, tax_amount, total_amount) do
+    charges = Enum.reject(List.wrap(lines), &tax_line?/1)
+
+    with true <- charges != [] and non_zero?(tax_amount),
+         {:ok, header_tax} <- Decimal.cast(tax_amount),
+         {:ok, total} <- Decimal.cast(total_amount) do
+      charges
+      |> Enum.reduce(header_tax, &add_line_amount/2)
+      |> Decimal.equal?(total)
+    else
+      _other -> false
+    end
+  end
+
+  defp add_line_amount(line, acc) do
+    case Decimal.cast(line["amount"] || line[:amount] || 0) do
+      {:ok, amount} -> Decimal.add(acc, amount)
+      :error -> acc
+    end
+  end
+
+  defp tax_line?(line), do: to_string(line["line_type"] || line[:line_type]) == "tax"
+
+  defp non_zero?(nil), do: false
+
+  defp non_zero?(amount) do
+    case Decimal.cast(amount) do
+      {:ok, decimal} -> not Decimal.equal?(decimal, 0)
+      :error -> false
+    end
+  end
+
+  defp maybe_ensure_recoverable_account(tenant_id, required_slots) do
+    if "tax_recoverable" in required_slots do
+      _ = Accounts.ensure(tenant_id, "tax_recoverable", Actor.system())
+    end
+
+    :ok
+  end
+
+  defp bill_vat_context(%VendorBill{} = bill) do
+    %{
+      tax_amount: bill.tax_amount,
+      total_amount: bill.total_amount,
+      vat_allocation: get_in(bill.metadata || %{}, ["vat_allocation"])
+    }
   end
 
   defp check_slots(tenant_id, required) do

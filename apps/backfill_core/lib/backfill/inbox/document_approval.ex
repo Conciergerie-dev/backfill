@@ -37,7 +37,7 @@ defmodule Backfill.Inbox.DocumentApproval do
   alias Backfill.Provenance.Codecs.Invoice, as: InvoiceCodec
   alias Backfill.Repo
   alias Backfill.Resources.{Attachment, CanonicalMutation, CanonicalVersion}
-  alias Backfill.Resources.Finance.{Account, BankAccount, BankTransaction, Customer, Vendor}
+  alias Backfill.Resources.Finance.{Account, Customer, Vendor}
   alias Backfill.Resources.Finance.{Expense, Invoice, Quote, VendorBill}
   alias Backfill.Resources.Inbox.Task
   alias Backfill.Resources.{Tenant, TenantUser}
@@ -353,17 +353,21 @@ defmodule Backfill.Inbox.DocumentApproval do
   defp ui_qonto_or_retry(
          _tenant,
          %Task{status: :resolved} = task,
-         _upload,
+         upload,
          _blob,
          kind,
          _payload,
-         _verified,
+         verified,
          actor
        )
        when kind in [:vendor_bill, :expense] do
-    case ui_completion(task, actor) do
-      {:ok, result} -> {:handled, {:ok, result}}
-      :none -> :continue
+    if is_binary(QontoMatch.bank_transaction_id(upload)) do
+      case ui_completion(task, actor, verified) do
+        {:ok, result} -> {:handled, {:ok, result}}
+        :none -> :continue
+      end
+    else
+      :continue
     end
   end
 
@@ -524,24 +528,41 @@ defmodule Backfill.Inbox.DocumentApproval do
     }
   end
 
+  defp ui_completion(task, actor, verified \\ nil)
+
   defp ui_completion(
          %Task{status: :resolved, resolution_type: :completed, metadata: metadata} = task,
-         actor
+         actor,
+         verified
        ) do
-    completion = get_in(metadata || %{}, [@completion_key, "state"]) || %{}
-    kind = completion["document_kind"]
-    doc_id = completion["document_id"]
-
-    if task.resolved_by_id == Actor.user_id(actor) and
-         kind in ["vendor_bill", "expense"] and
-         completed_record?(task.tenant_id, completion_kind_atom(kind), doc_id) do
+    with %{"state" => %{"document_kind" => kind, "document_id" => doc_id} = state} = completion <-
+           Map.get(metadata || %{}, @completion_key),
+         true <- valid_completion_envelope?(completion),
+         true <- task.resolved_by_id == Actor.user_id(actor),
+         true <- kind in ["vendor_bill", "expense"],
+         true <- completion_authority_matches?(task, kind, state, verified),
+         true <- completed_record?(task.tenant_id, completion_kind_atom(kind), doc_id) do
       {:ok, %{document_id: doc_id, record_type: kind}}
     else
-      :none
+      _other -> :none
     end
   end
 
-  defp ui_completion(_task, _actor), do: :none
+  defp ui_completion(_task, _actor, _verified), do: :none
+
+  defp valid_completion_envelope?(%{"schema_version" => @schema_version, "state" => state} = env)
+       when is_map(state) do
+    env["digest"] == CanonicalJSON.sha256(%{"document_approval_completion" => state})
+  end
+
+  defp valid_completion_envelope?(_other), do: false
+
+  defp completion_authority_matches?(_task, _kind, _state, nil), do: true
+
+  defp completion_authority_matches?(task, kind, state, verified) do
+    expected_key = command_key(task, completion_kind_atom(kind), verified.authority)
+    state["command_key_digest"] == CanonicalJSON.sha256(%{"command_key" => expected_key})
+  end
 
   defp attach_to_existing_expense(
          tenant_id,
@@ -1881,21 +1902,33 @@ defmodule Backfill.Inbox.DocumentApproval do
     end
   end
 
-  defp check_fresh_task_and_txn(%Task{status: status}, ctx)
-       when status in [:open, :in_progress] do
-    fresh_txn =
-      BankTransaction
-      |> where([t], t.tenant_id == ^ctx.tenant.id and t.id == ^ctx.txn.id)
-      |> lock("FOR UPDATE")
-      |> Repo.one()
-
-    case fresh_txn do
-      %BankTransaction{status: :posted} = txn -> {:proceed, txn}
-      _other -> {:error, :document_approval_target_changed}
+  defp check_fresh_task_and_txn(%Task{status: status}, ctx) do
+    if vat_switch_task_open?(status, ctx.surface) do
+      recheck_qonto_expense_target(ctx)
+    else
+      {:error, :document_approval_task_terminal}
     end
   end
 
-  defp check_fresh_task_and_txn(_task, _ctx), do: {:error, :document_approval_task_terminal}
+  defp vat_switch_task_open?(status, :api), do: status in [:open, :in_progress, :snoozed]
+  defp vat_switch_task_open?(status, _surface), do: status in [:open, :in_progress]
+
+  defp recheck_qonto_expense_target(ctx) do
+    total = ctx.payload["total_amount"] || ctx.payload["amount"]
+
+    currency =
+      presence(ctx.payload["currency"]) || Map.get(ctx.tenant, :functional_currency) || "EUR"
+
+    expected_txn_id = ctx.txn.id
+
+    case QontoMatch.resolve(ctx.tenant.id, ctx.upload, total, currency, lock?: true) do
+      {:ok, {:posted_expense, %{id: ^expected_txn_id} = fresh_txn, _expense}} ->
+        {:proceed, fresh_txn}
+
+      _other ->
+        {:error, :document_approval_target_changed}
+    end
+  end
 
   defp existing_completion(task, :api, actor), do: api_completion(task, actor)
   defp existing_completion(task, _surface, actor), do: ui_completion(task, actor)
@@ -1925,10 +1958,7 @@ defmodule Backfill.Inbox.DocumentApproval do
              tenant,
              actor: actor,
              surface: ctx.surface,
-             categorization: %{
-               "transaction_type" => "bill_payment",
-               "vendor_id" => posted_bill.vendor_id
-             },
+             categorization: vat_switch_categorization(tenant.id, posted_bill.vendor_id),
              executor_id: "Backfill.Inbox.DocumentApproval/qonto_vat_switch/apply"
            ),
          :ok <- resolve_vat_switch_task(ctx, posted_bill.id) do
@@ -1939,6 +1969,13 @@ defmodule Backfill.Inbox.DocumentApproval do
          merged: false,
          qonto_action: :vat_switched
        }}
+    end
+  end
+
+  defp vat_switch_categorization(tenant_id, vendor_ref) do
+    case QontoMatch.resolve_vendor_uuid(tenant_id, vendor_ref) do
+      uuid when is_binary(uuid) -> %{"transaction_type" => "bill_payment", "vendor_id" => uuid}
+      nil -> %{"transaction_type" => "bill_payment"}
     end
   end
 
@@ -1959,27 +1996,37 @@ defmodule Backfill.Inbox.DocumentApproval do
 
   defp preflight_vat_switch(tenant, txn, payload, actor) do
     lines = Map.get(payload, "lines", [])
+    opts = vat_switch_preflight_opts(payload)
 
     with :ok <- verify_unpostable_txn(tenant.id, txn),
          {:ok, _conn_id} <- ConnectionDefaults.api_connection_id(tenant),
          :ok <- verify_vat_switch_bill_inputs(tenant.id, payload, lines),
-         :ok <- ensure_vat_account_when_postable(tenant, actor, lines, payload) do
+         :ok <- ensure_vat_account_when_postable(tenant, actor, lines, payload, opts) do
       VendorBillAutoPost.preflight_for_new_bill(
         tenant,
         lines,
         payload["tax_amount"],
-        payload["currency"]
+        payload["currency"],
+        opts
       )
     end
   end
 
-  defp ensure_vat_account_when_postable(tenant, actor, lines, payload) do
+  defp vat_switch_preflight_opts(payload) do
+    [
+      total_amount: payload["total_amount"],
+      vat_allocation: get_in(payload, ["metadata", "vat_allocation"])
+    ]
+  end
+
+  defp ensure_vat_account_when_postable(tenant, actor, lines, payload, opts) do
     # Check approval mode first so refusing :vendor_bill_approval_required does not create 44566.
     case VendorBillAutoPost.preflight_for_new_bill(
            tenant,
            lines,
            payload["tax_amount"],
-           payload["currency"]
+           payload["currency"],
+           opts
          ) do
       {:error, :vendor_bill_approval_required} = err ->
         err
@@ -1998,19 +2045,10 @@ defmodule Backfill.Inbox.DocumentApproval do
   defp verify_unpostable_txn(tenant_id, txn) do
     attempt_id = get_in(txn.metadata || %{}, ["bank_mutation_attempt_id"])
 
-    with true <-
-           (txn.status == :posted and is_binary(attempt_id)) ||
-             {:error, :bank_posting_attempt_missing},
-         {:ok, %BankAccount{status: :active, gl_account_id: gl_id}} when is_binary(gl_id) <-
-           Ash.get(BankAccount, txn.bank_account_id,
-             tenant: tenant_id,
-             authorize?: false,
-             not_found_error?: false
-           ) do
-      :ok
+    if txn.status == :posted and is_binary(attempt_id) do
+      VendorBillAutoPost.check_bank_account_ready(tenant_id, txn)
     else
-      {:error, _reason} = error -> error
-      _invalid -> {:error, :bank_account_gl_account_id_required}
+      {:error, :bank_posting_attempt_missing}
     end
   end
 

@@ -631,6 +631,51 @@ defmodule BackfillWeb.Api.Documents.ControllerTest do
 
       assert Banking.get_bank_transaction!(txn_vat.id, tenant: tenant.id, authorize?: false).status ==
                :posted
+
+      # 3) Pending transaction -> draft vendor bill linked as bill_payment
+      {:ok, txn_pending} =
+        Banking.ingest_bank_transaction(
+          %{
+            tenant_id: tenant.id,
+            bank_account_id: bank_account.id,
+            canonical: %{
+              "source_system" => "qonto",
+              "source_id" => "qonto-http-pending",
+              "amount" => Decimal.new("-72.00"),
+              "currency" => "EUR",
+              "posted_at" => ~U[2026-12-01 12:00:00Z],
+              "description" => "OVH Pending",
+              "transaction_type" => "expense"
+            }
+          },
+          tenant: tenant.id,
+          authorize?: false
+        )
+
+      upload_pending =
+        deposited!(
+          tenant,
+          extracted_invoice(%{
+            "invoice_number" => "F-PENDING-1",
+            "total_amount" => 72.0,
+            "subtotal" => 72.0,
+            "tax_amount" => 0.0
+          }),
+          "qonto:http-pending"
+        )
+
+      link_qonto.(upload_pending, txn_pending)
+
+      body_pending = client |> approve(upload_pending.id) |> json_response(200)
+      assert body_pending["record_type"] == "vendor_bill"
+      refute Map.has_key?(body_pending, "merged")
+
+      matched_txn =
+        Banking.get_bank_transaction!(txn_pending.id, tenant: tenant.id, authorize?: false)
+
+      assert matched_txn.status == :pending
+      assert matched_txn.transaction_type == "bill_payment"
+      assert matched_txn.metadata["matched_vendor_bill_id"] == body_pending["record_id"]
     end
   end
 

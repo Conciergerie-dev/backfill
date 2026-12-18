@@ -101,10 +101,16 @@ defmodule Backfill.Finance.BankTransactionMutationService do
   end
 
   defp post_matched_vendor_bill(transaction, bill_id, amount, tenant, opts) do
+    categorization =
+      opts
+      |> Keyword.get(:categorization, categorization_from_transaction(transaction))
+      |> normalize_categorization()
+      |> Map.put("transaction_type", "bill_payment")
+
     with :ok <- validate_tenant(transaction, tenant),
-         :ok <- require_transaction_direction(transaction, :outflow),
          {:ok, bill} <- tenant_resource(VendorBill, bill_id, tenant.id),
-         :ok <- validate_matched_bill_for_post(tenant, bill, transaction, amount, opts),
+         :ok <-
+           preflight_matched_bill_plan(transaction, categorization, bill, amount, tenant, opts),
          {:ok, posted_bill} <-
            VendorBillAutoPost.ensure_posted(bill, tenant,
              actor: Keyword.get(opts, :actor),
@@ -117,12 +123,6 @@ defmodule Backfill.Finance.BankTransactionMutationService do
                  "Backfill.Finance.BankTransactionMutationService/auto_post_bill"
                )
            ) do
-      categorization =
-        opts
-        |> Keyword.get(:categorization, categorization_from_transaction(transaction))
-        |> Map.put("transaction_type", "bill_payment")
-        |> Map.put("vendor_id", posted_bill.vendor_id)
-
       apply_to_vendor_bill(
         transaction,
         posted_bill.id,
@@ -142,14 +142,34 @@ defmodule Backfill.Finance.BankTransactionMutationService do
 
   defp matched_bill_selection(_transaction), do: :standard
 
-  defp validate_matched_bill_for_post(tenant, bill, transaction, amount, opts) do
-    VendorBillAutoPost.preflight_bank_settlement(
-      tenant,
-      bill,
-      transaction,
-      amount,
-      actor: Keyword.get(opts, :actor)
-    )
+  defp preflight_matched_bill_plan(transaction, categorization, bill, amount, tenant, opts) do
+    with :ok <- require_transaction_direction(transaction, :outflow),
+         :ok <- require_resource_currency([bill], transaction.currency),
+         {:ok, bank_account, _bank_account_read} <- bank_account(transaction, tenant.id),
+         {:ok, _account_reads} <- account_reads(tenant.id, [bank_account.gl_account_id]),
+         {:ok, _resource_heads} <-
+           selected_heads(tenant.id, [bill], ["finance.vendor_bill", "vendor_bill"]),
+         {:ok, amount} <- positive_amount(amount),
+         :ok <- require_full_application_amount(amount, transaction.amount),
+         :ok <- validate_bill_vendor(tenant.id, categorization["vendor_id"], bill.vendor_id) do
+      VendorBillAutoPost.preflight_bank_settlement(
+        tenant,
+        bill,
+        transaction,
+        amount,
+        actor: Keyword.get(opts, :actor)
+      )
+    end
+  end
+
+  defp validate_bill_vendor(_tenant_id, nil, _bill_vendor_id), do: :ok
+  defp validate_bill_vendor(_tenant_id, selected, selected), do: :ok
+
+  defp validate_bill_vendor(tenant_id, caller_vendor_id, bill_vendor_id) do
+    case QontoMatch.resolve_vendor_uuid(tenant_id, bill_vendor_id) do
+      ^caller_vendor_id -> :ok
+      _other -> {:error, :bank_transaction_vendor_mismatch}
+    end
   end
 
   @doc "Atomically applies explicit categorization and posts the selected transaction."
@@ -1105,7 +1125,7 @@ defmodule Backfill.Finance.BankTransactionMutationService do
            selected_heads(tenant.id, [bill], ["finance.vendor_bill", "vendor_bill"]),
          {:ok, amount} <- positive_amount(amount),
          :ok <- require_full_application_amount(amount, transaction.amount),
-         :ok <- validate_selected_party(categorization["vendor_id"], bill.vendor_id, :vendor),
+         :ok <- validate_bill_vendor(tenant.id, categorization["vendor_id"], bill.vendor_id),
          {:ok, connection_id} <- ConnectionDefaults.api_connection_id(tenant) do
       payment_date = DateTime.to_date(transaction.posted_at)
       source_id = posting_source_id(transaction, "bill-payment")
@@ -1113,12 +1133,14 @@ defmodule Backfill.Finance.BankTransactionMutationService do
       allocation_id =
         Digest.component("bank-vendor-bill-allocation", [source_id, bill.id])
 
+      bill_vendor_id = QontoMatch.resolve_vendor_uuid(tenant.id, bill.vendor_id) || bill.vendor_id
+
       payload = %{
         "source_system" => "bank_transaction",
         "connection_id" => connection_id,
         "source_id" => source_id,
         "payment_id" => source_id,
-        "vendor_id" => bill.vendor_id,
+        "vendor_id" => bill_vendor_id,
         "bill_id" => bill.id,
         "payment_account_id" => bank_account.gl_account_id,
         "amount" => decimal(amount),
@@ -1139,10 +1161,7 @@ defmodule Backfill.Finance.BankTransactionMutationService do
         "metadata" => %{}
       }
 
-      categorization =
-        if is_nil(categorization["vendor_id"]),
-          do: Map.put(categorization, "vendor_id", bill.vendor_id),
-          else: categorization
+      categorization = maybe_put_bill_vendor_uuid(categorization, tenant.id, bill.vendor_id)
 
       bind_post_target(
         transaction,
@@ -2137,11 +2156,13 @@ defmodule Backfill.Finance.BankTransactionMutationService do
   defp preflight_batch_matched_bills(matched_items, tenant, opts) do
     Enum.reduce_while(matched_items, {:ok, [], MapSet.new()}, fn {transaction, bill_id, amount},
                                                                  {:ok, acc, seen_bills} ->
+      categorization = categorization_from_transaction(transaction)
+
       with :ok <- check_unique_batch_bill(seen_bills, bill_id),
            :ok <- validate_tenant(transaction, tenant),
-           :ok <- require_transaction_direction(transaction, :outflow),
            {:ok, bill} <- tenant_resource(VendorBill, bill_id, tenant.id),
-           :ok <- validate_matched_bill_for_post(tenant, bill, transaction, amount, opts) do
+           :ok <-
+             preflight_matched_bill_plan(transaction, categorization, bill, amount, tenant, opts) do
         {:cont, {:ok, [{transaction, bill} | acc], MapSet.put(seen_bills, bill_id)}}
       else
         {:error, reason} -> {:halt, {:error, {transaction.id, reason}}}
@@ -2150,6 +2171,17 @@ defmodule Backfill.Finance.BankTransactionMutationService do
     |> case do
       {:ok, items, _seen} -> {:ok, Enum.reverse(items)}
       {:error, _reason} = error -> error
+    end
+  end
+
+  defp maybe_put_bill_vendor_uuid(%{"vendor_id" => vendor_id} = categorization, _tenant_id, _ref)
+       when not is_nil(vendor_id),
+       do: categorization
+
+  defp maybe_put_bill_vendor_uuid(categorization, tenant_id, bill_vendor_id) do
+    case QontoMatch.resolve_vendor_uuid(tenant_id, bill_vendor_id) do
+      uuid when is_binary(uuid) -> Map.put(categorization, "vendor_id", uuid)
+      nil -> categorization
     end
   end
 

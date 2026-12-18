@@ -781,7 +781,7 @@ defmodule Backfill.Dashboard.DashboardData do
 
     Enum.map(rows, fn row ->
       account_id = BankTransactionPostingService.suggested_account_id(row)
-      bill_id = QontoMatch.matched_vendor_bill_id(row)
+      bill_id = matched_bill_id_for_row(row)
 
       suggested_name =
         (account_id && Map.get(names, account_id)) ||
@@ -794,7 +794,7 @@ defmodule Backfill.Dashboard.DashboardData do
   defp load_matched_bill_labels(tenant_id, rows) do
     bill_ids =
       rows
-      |> Enum.map(&QontoMatch.matched_vendor_bill_id/1)
+      |> Enum.map(&matched_bill_id_for_row/1)
       |> Enum.reject(&is_nil/1)
       |> Enum.uniq()
 
@@ -809,6 +809,11 @@ defmodule Backfill.Dashboard.DashboardData do
       |> Map.new(fn {id, number} -> {id, matched_bill_label(number)} end)
     end
   end
+
+  defp matched_bill_id_for_row(%{transaction_type: "bill_payment"} = row),
+    do: QontoMatch.matched_vendor_bill_id(row)
+
+  defp matched_bill_id_for_row(_row), do: nil
 
   defp matched_bill_label(number) when is_binary(number) and number != "", do: "Bill ##{number}"
   defp matched_bill_label(_number), do: "Supplier bill"

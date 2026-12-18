@@ -1150,7 +1150,12 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
        when reason in [
               :vat_deduction_unset,
               :vendor_bill_approval_required,
-              :bill_payment_allocation_valuation_unsupported
+              :bill_payment_allocation_valuation_unsupported,
+              :bank_account_gl_account_id_required,
+              :bank_transaction_bank_account_inactive,
+              :bank_transaction_bank_account_currency_mismatch,
+              :api_connection_required,
+              :bank_posting_attempt_missing
             ] do
     VendorBillAutoPost.error_message(reason)
   end

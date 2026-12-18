@@ -9,10 +9,18 @@ defmodule Backfill.Finance.BankMatchedBillPostTest do
 
   alias Backfill.AccountsFixtures
   alias Backfill.Actor
-  alias Backfill.Domains.{Banking, Procurement}
-  alias Backfill.Finance.{BankTransactionMutationService, BankTransactionPostingService}
+  alias Backfill.Dashboard.DashboardData
+  alias Backfill.Domains.{Banking, Ledger, Procurement}
+
+  alias Backfill.Finance.{
+    BankTransactionMutationService,
+    BankTransactionPostingService,
+    VendorBillAutoPost
+  }
+
   alias Backfill.Inbound.Finance.VendorBillWorkflow
   alias Backfill.Inbox.DocumentApproval
+  alias Backfill.Inbox.DocumentApproval.QontoMatch
   alias Backfill.Matching.BillMatcher
   alias Backfill.Platform.ConnectionDefaults
   alias Backfill.Repo
@@ -310,10 +318,203 @@ defmodule Backfill.Finance.BankMatchedBillPostTest do
              :paid
   end
 
+  test "post_batch/3 fails before auto-posting draft bill when transaction vendor_id mismatches bill vendor",
+       context do
+    {txn, bill} = create_matched_pending!(context, "65.00")
+    other_vendor = create_vendor!(context, "Other Vendor", "other-vendor-65")
+
+    {:ok, mismatched_txn} =
+      Banking.categorize_bank_transaction(
+        txn,
+        %{vendor_id: other_vendor.id},
+        tenant: context.tenant.id,
+        actor: context.actor
+      )
+
+    assert {:error, {failed_id, :bank_transaction_vendor_mismatch}} =
+             BankTransactionMutationService.post_batch([mismatched_txn], context.tenant,
+               actor: context.actor,
+               surface: :ui
+             )
+
+    assert failed_id == mismatched_txn.id
+    assert count_records(context.tenant.id, BillPayment) == 0
+
+    assert Procurement.get_canonical_vendor_bill!(bill.id, tenant: context.tenant.id).approval_status ==
+             :draft
+  end
+
+  test "post/3 and post_batch/3 succeed when VendorBill.vendor_id is a non-UUID source_id matching BankTransaction.vendor_id UUID",
+       context do
+    vendor = create_vendor!(context, "External Vendor", "ext-vendor-88")
+
+    {:ok, txn} =
+      Banking.ingest_bank_transaction(
+        %{
+          tenant_id: context.tenant.id,
+          bank_account_id: context.bank_account.id,
+          canonical: %{
+            "source_system" => "qonto",
+            "source_id" => "qonto-ext-vendor-88",
+            "amount" => Decimal.new("-88.00"),
+            "currency" => "EUR",
+            "posted_at" => ~U[2026-12-01 12:00:00Z],
+            "description" => "External Vendor",
+            "merchant_name" => "External Vendor",
+            "transaction_type" => "expense"
+          }
+        },
+        tenant: context.tenant.id,
+        authorize?: false
+      )
+
+    {:ok, %{document_id: bill_id}} =
+      VendorBillWorkflow.process(
+        context.tenant,
+        %{
+          "source_system" => "ui",
+          "source_id" => "ext-bill-88",
+          "connection_id" => ConnectionDefaults.ensure_api_connection_id!(context.tenant),
+          "vendor_id" => vendor.source_id,
+          "vendor_name" => vendor.name,
+          "currency" => "EUR",
+          "bill_date" => "2026-12-01",
+          "due_date" => "2026-12-31",
+          "total_amount" => "88.00",
+          "subtotal" => "88.00",
+          "tax_amount" => "0.00",
+          "approval_status" => "draft",
+          "lines" => [
+            %{
+              "line_key" => "l1",
+              "description" => "External service",
+              "amount" => "88.00",
+              "account_id" => context.expense_account.id
+            }
+          ]
+        },
+        actor: context.actor,
+        actor_provenance: [
+          surface: :ui,
+          action: :create,
+          idempotency_key: "create-ext-bill-88",
+          idempotency_scope: "vendor_bill:ui:create",
+          executor_id: "test/create"
+        ],
+        quarantine?: false,
+        reactor_async?: false,
+        workflow_tracking?: false
+      )
+
+    bill = Procurement.get_canonical_vendor_bill!(bill_id, tenant: context.tenant.id)
+    assert bill.vendor_id == vendor.source_id
+
+    assert :ok =
+             Repo.with_tenant(context.tenant.id, fn ->
+               QontoMatch.link_pending_bank_transaction(
+                 context.tenant.id,
+                 txn,
+                 bill.id,
+                 context.actor
+               )
+             end)
+
+    txn_with_uuid =
+      Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false)
+
+    assert txn_with_uuid.vendor_id == vendor.id
+
+    assert {:ok, [%{bank_transaction: posted, linked_document: %BillPayment{}}]} =
+             BankTransactionMutationService.post_batch([txn_with_uuid], context.tenant,
+               actor: context.actor,
+               surface: :ui
+             )
+
+    assert posted.status == :posted
+    assert posted.vendor_id == vendor.id
+  end
+
+  test "BillMatcher.suggest_matches/3 returns matched bill even when merchant/description contains transfer (e.g. WeTransfer)",
+       context do
+    {txn, bill} = create_matched_pending!(context, "42.00")
+
+    Repo.with_tenant(context.tenant.id, fn ->
+      Repo.query!(
+        "UPDATE finance_bank_transactions SET description = 'WeTransfer BV', merchant_name = 'WeTransfer' WHERE id = $1",
+        [Ecto.UUID.dump!(txn.id)]
+      )
+    end)
+
+    wetransfer_txn =
+      Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false)
+
+    assert BillMatcher.match_candidate?(wetransfer_txn)
+    assert {:ok, [top | _]} = BillMatcher.suggest_matches(wetransfer_txn, context.tenant)
+    assert top.document_type == :vendor_bill
+    assert top.document.id == bill.id
+    assert top.confidence == 1.0
+  end
+
+  test "VendorBillAutoPost does not require tax_recoverable for exempt VAT allocation or default expense slot when lines have explicit accounts",
+       context do
+    set_vat(context.tenant.id, %{"deduction" => "partial", "coefficient" => "60"})
+
+    {txn, bill} =
+      create_matched_pending!(context, "120.00", with_vat?: true, vat_allocation: "exempt")
+
+    Repo.with_tenant(context.tenant.id, fn ->
+      # Remove default expense slot while lines carry an explicit account_id
+      Repo.query!(
+        "UPDATE finance_accounts SET slot = NULL WHERE tenant_id = $1 AND slot = 'expense'",
+        [Ecto.UUID.dump!(context.tenant.id)]
+      )
+    end)
+
+    exempt_bill = Procurement.get_canonical_vendor_bill!(bill.id, tenant: context.tenant.id)
+
+    assert :ok =
+             VendorBillAutoPost.preflight_bank_settlement(
+               context.tenant,
+               exempt_bill,
+               txn,
+               Decimal.new("120.00"),
+               actor: context.actor
+             )
+
+    # 44566 must not have been created because exempt allocation has 0% deductible VAT
+    assert is_nil(
+             Account
+             |> Ash.Query.for_read(:by_slot, %{slot: "tax_recoverable"})
+             |> Ash.read_one!(tenant: context.tenant.id)
+           )
+  end
+
+  test "DashboardData hides matched bill badge when transaction_type is no longer bill_payment",
+       context do
+    {txn, _bill} = create_matched_pending!(context, "53.00")
+
+    [row_matched] = DashboardData.pending_bank_transactions(context.tenant.id, 10)
+    assert row_matched.id == txn.id
+    assert row_matched.suggested_account_name == "Supplier bill"
+
+    {:ok, _changed} =
+      Banking.categorize_bank_transaction(
+        txn,
+        %{transaction_type: "expense"},
+        tenant: context.tenant.id,
+        actor: context.actor
+      )
+
+    [row_expense] = DashboardData.pending_bank_transactions(context.tenant.id, 10)
+    assert row_expense.id == txn.id
+    assert is_nil(row_expense.suggested_account_name)
+  end
+
   # Helpers
 
   defp create_matched_pending!(context, amount_str, opts \\ []) do
     with_vat? = Keyword.get(opts, :with_vat?, false)
+    vat_allocation = Keyword.get(opts, :vat_allocation)
 
     {:ok, txn} =
       Banking.ingest_bank_transaction(
@@ -405,6 +606,11 @@ defmodule Backfill.Finance.BankMatchedBillPostTest do
           do: Map.merge(p, %{"subtotal" => "100.00", "tax_amount" => "20.00"}),
           else: p
       end)
+      |> then(fn p ->
+        if vat_allocation,
+          do: Map.put(p, "metadata", %{"vat_allocation" => vat_allocation}),
+          else: p
+      end)
 
     {:ok, %{document_id: bill_id}} =
       DocumentApproval.approve(
@@ -419,6 +625,25 @@ defmodule Backfill.Finance.BankMatchedBillPostTest do
     txn = Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false)
     bill = Procurement.get_canonical_vendor_bill!(bill_id, tenant: context.tenant.id)
     {txn, bill}
+  end
+
+  defp create_vendor!(context, name, source_id, source_system \\ "ui") do
+    {:ok, vendor} =
+      Ledger.create_canonical_vendor(
+        %{
+          tenant_id: context.tenant.id,
+          canonical: %{
+            "source_system" => source_system,
+            "source_id" => source_id,
+            "connection_id" => ConnectionDefaults.ensure_api_connection_id!(context.tenant),
+            "name" => name
+          }
+        },
+        tenant: context.tenant.id,
+        actor: context.actor
+      )
+
+    vendor
   end
 
   defp set_vat(tenant_id, settings) do

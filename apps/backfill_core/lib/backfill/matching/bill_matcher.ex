@@ -157,7 +157,11 @@ defmodule Backfill.Matching.BillMatcher do
         "credit_card_charge",
         "bill_payment"
       ] and
-      not looks_like_transfer?(txn)
+      (explicit_bill_payment?(txn) or not looks_like_transfer?(txn))
+  end
+
+  defp explicit_bill_payment?(txn) do
+    txn.transaction_type == "bill_payment" or is_binary(QontoMatch.matched_vendor_bill_id(txn))
   end
 
   defp load_matched_bill(txn, tenant) do

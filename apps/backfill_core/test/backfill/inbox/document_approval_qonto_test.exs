@@ -708,6 +708,186 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
                  QontoMatch.resolve(context.tenant.id, upload_multi, Decimal.new("60.00"), "EUR")
                end)
     end
+
+    test "API approval of a snoozed Qonto task triggering VAT switch succeeds", context do
+      set_vat(context.tenant.id, %{"deduction" => "full"})
+      txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+      post_expense!(context, txn)
+
+      {task, upload} =
+        qonto_document_task!(
+          context.tenant,
+          invoice(%{
+            "total_amount" => 120.0,
+            "subtotal" => 100.0,
+            "tax_amount" => 20.0,
+            "tax_breakdown" => [
+              %{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}
+            ]
+          }),
+          txn
+        )
+
+      {:ok, _snoozed} =
+        Inbox.snooze_task(
+          task,
+          %{until: DateTime.add(DateTime.utc_now(), 3600, :second)},
+          tenant: context.tenant.id,
+          actor: context.ui_actor
+        )
+
+      assert {:ok, %{record_type: "vendor_bill", record_id: bill_id, merged: false}} =
+               api_approve(context, upload, "snoozed-vat")
+
+      bill = Procurement.get_canonical_vendor_bill!(bill_id, tenant: context.tenant.id)
+      assert bill.approval_status == :approved
+      assert bill.payment_status == :paid
+    end
+
+    test "VAT switch on an inactive bank account returns :bank_transaction_bank_account_inactive without unposting",
+         context do
+      set_vat(context.tenant.id, %{"deduction" => "full"})
+      txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+      post_expense!(context, txn)
+
+      Repo.with_tenant(context.tenant.id, fn ->
+        Repo.query!(
+          "UPDATE finance_bank_accounts SET status = 'closed' WHERE id = $1",
+          [Ecto.UUID.dump!(context.bank_account.id)]
+        )
+      end)
+
+      {_task, upload} =
+        qonto_document_task!(
+          context.tenant,
+          invoice(%{
+            "total_amount" => 120.0,
+            "subtotal" => 100.0,
+            "tax_amount" => 20.0,
+            "tax_breakdown" => [
+              %{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}
+            ]
+          }),
+          txn
+        )
+
+      assert {:error, :bank_transaction_bank_account_inactive} =
+               api_approve(context, upload, "inactive-bank")
+
+      assert Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false).status ==
+               :posted
+
+      assert count_records(context.tenant.id, VendorBill) == 0
+    end
+
+    test "non-Qonto resolved UI task rejects cross-kind retry and Qonto UI retry rejects tampered completion digest",
+         context do
+      # 1) Non-Qonto receipt resolved as :vendor_bill must reject cross-kind retry as :expense
+      {task_plain, _upload_plain} =
+        document_task!(context.tenant, %{
+          "document_type" => "receipt",
+          "merchant_name" => "OVH",
+          "receipt_date" => "2026-12-01",
+          "currency" => "EUR",
+          "receipt_total" => 40.0
+        })
+
+      bill_payload = %{
+        "vendor_name" => "OVH",
+        "currency" => "EUR",
+        "total_amount" => "40.00",
+        "bill_date" => "2026-12-01",
+        "lines" => [
+          %{
+            "line_key" => "l1",
+            "description" => "OVH",
+            "amount" => "40.00",
+            "account_id" => context.expense_account.id
+          }
+        ]
+      }
+
+      assert {:ok, %{document_id: _id}} =
+               DocumentApproval.approve(
+                 context.tenant,
+                 task_plain.id,
+                 :vendor_bill,
+                 bill_payload,
+                 context.ui_actor,
+                 @ui_request
+               )
+
+      assert {:error, :document_approval_task_terminal} =
+               DocumentApproval.approve(
+                 context.tenant,
+                 task_plain.id,
+                 :expense,
+                 %{
+                   "amount" => "40.00",
+                   "currency" => "EUR",
+                   "expense_date" => "2026-12-01",
+                   "description" => "OVH",
+                   "expense_account_id" => context.expense_account.id,
+                   "payment_account_id" => account_by_slot!(context.tenant, "cash").id,
+                   "lines" => [
+                     %{
+                       "line_key" => "l1",
+                       "description" => "OVH",
+                       "amount" => "40.00",
+                       "expense_account_id" => context.expense_account.id
+                     }
+                   ]
+                 },
+                 context.ui_actor,
+                 @ui_request
+               )
+
+      # 2) Qonto task with tampered completion digest must not short-circuit as {:ok, ...}
+      txn = create_bank_txn!(context, "-33.00", "EUR", "expense")
+      post_expense!(context, txn)
+
+      {task_qonto, _upload_qonto} =
+        qonto_document_task!(context.tenant, invoice(%{"total_amount" => 33.0}), txn)
+
+      assert {:ok, %{document_id: _expense_id}} =
+               DocumentApproval.approve(
+                 context.tenant,
+                 task_qonto.id,
+                 :vendor_bill,
+                 %{
+                   "vendor_name" => "OVH",
+                   "currency" => "EUR",
+                   "total_amount" => "33.00",
+                   "bill_date" => "2026-12-01",
+                   "lines" => []
+                 },
+                 context.ui_actor,
+                 @ui_request
+               )
+
+      Repo.with_tenant(context.tenant.id, fn ->
+        Repo.query!(
+          "UPDATE inbox_tasks SET metadata = jsonb_set(metadata, '{document_approval_completion,digest}', '\"tampered\"') WHERE id = $1",
+          [Ecto.UUID.dump!(task_qonto.id)]
+        )
+      end)
+
+      assert {:error, _reason} =
+               DocumentApproval.approve(
+                 context.tenant,
+                 task_qonto.id,
+                 :vendor_bill,
+                 %{
+                   "vendor_name" => "OVH",
+                   "currency" => "EUR",
+                   "total_amount" => "33.00",
+                   "bill_date" => "2026-12-01",
+                   "lines" => []
+                 },
+                 context.ui_actor,
+                 @ui_request
+               )
+    end
   end
 
   # Helpers

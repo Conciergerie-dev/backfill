@@ -115,13 +115,34 @@ defmodule Backfill.CredoDiffTest do
   end
 
   defp credo(dir, cache) do
-    beams = Path.expand("lib/*/ebin", Mix.Project.build_path())
+    pa_args =
+      ["-pa", Path.expand("lib/*/ebin", Mix.Project.build_path())] ++ extra_credo_pa_args()
 
-    System.cmd("elixir", ["-pa", beams, @script, "HEAD"],
+    System.cmd("elixir", pa_args ++ [@script, "HEAD"],
       cd: dir,
       env: [{"BACKFILL_CREDO_BASELINE", cache}, {"ELIXIR_ERL_OPTIONS", "+S 2:2"}],
       stderr_to_stdout: true
     )
+  end
+
+  # Credo is a root umbrella dep; in `make check` its beams live under `_build/dev`.
+  defp extra_credo_pa_args do
+    build_path = Mix.Project.build_path()
+
+    if File.dir?(Path.join(build_path, "lib/credo/ebin")) do
+      []
+    else
+      build_path |> Path.dirname() |> Path.join("dev") |> credo_dep_pa_args()
+    end
+  end
+
+  defp credo_dep_pa_args(dev_build) do
+    for app <- ["credo", "bunt", "file_system", "jason"],
+        ebin = Path.join(dev_build, "lib/#{app}/ebin"),
+        File.dir?(ebin),
+        reduce: [] do
+      acc -> acc ++ ["-pa", ebin]
+    end
   end
 
   defp git!(dir, args) do

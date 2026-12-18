@@ -1,9 +1,15 @@
 # Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
 
-for app <- ["credo", "bunt", "file_system"],
-    ebin = Path.expand("lib/#{app}/ebin", Mix.Project.build_path()),
-    File.dir?(ebin) do
-  Code.prepend_path(ebin)
+credo_build_path =
+  [Mix.Project.build_path(), Path.join(Path.dirname(Mix.Project.build_path()), "dev")]
+  |> Enum.find(&File.dir?(Path.join(&1, "lib/credo/ebin")))
+
+if credo_build_path do
+  for app <- ["credo", "bunt", "file_system", "jason"],
+      ebin = Path.join(credo_build_path, "lib/#{app}/ebin"),
+      File.dir?(ebin) do
+    Code.prepend_path(ebin)
+  end
 end
 
 Code.require_file(Path.expand("../../../../scripts/credo/unsafe_binary_to_term.ex", __DIR__))

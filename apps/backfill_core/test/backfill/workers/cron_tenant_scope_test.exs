@@ -23,6 +23,7 @@ defmodule Backfill.Workers.CronTenantScopeTest do
     IdempotencyCleanupWorker,
     ImportSchedulerWorker,
     ImportWorker,
+    QontoAttachmentImportWorker,
     RecurringTemplateInstantiateWorker,
     RecurringTemplateScheduler,
     ScheduledImportReconcilerWorker,
@@ -42,6 +43,7 @@ defmodule Backfill.Workers.CronTenantScopeTest do
     ScheduledImportReconcilerWorker,
     FcSyncWorker,
     BankTransactionRuleEvaluationWorker,
+    QontoAttachmentImportWorker,
     DigestScheduler
   ]
   @config_path Path.expand("../../../../../config/config.exs", __DIR__)
@@ -301,6 +303,19 @@ defmodule Backfill.Workers.CronTenantScopeTest do
                BankTransactionRuleEvaluationWorker,
                %{"tenant_id" => Ecto.UUID.generate(), "evaluate_pending" => true}
              )
+  end
+
+  defp probe(QontoAttachmentImportWorker, tenants, _root) do
+    assert :ok = fresh(QontoAttachmentImportWorker, %{"all_tenants" => true})
+
+    for tenant <- tenants do
+      args = %{"tenant_id" => tenant.id}
+      assert_enqueued(worker: QontoAttachmentImportWorker, args: args)
+      assert :ok = fresh(QontoAttachmentImportWorker, args)
+    end
+
+    assert {:cancel, :tenant_not_found} =
+             fresh(QontoAttachmentImportWorker, %{"tenant_id" => Ecto.UUID.generate()})
   end
 
   defp probe(CsvExportCleanupWorker, tenants, root) do

@@ -43,16 +43,16 @@ defmodule Backfill.Workers.QontoAttachmentImportWorker do
 
   def perform(%Oban.Job{args: %{"tenant_id" => tenant_id}}) do
     Backfill.TenantContext.with(tenant_id, fn ->
-      with {:ok, tenant} <- Tenants.get_tenant(tenant_id),
-           %TenantConnection{} = connection <- connection(tenant_id) do
-        run(tenant, connection)
-      else
-        _none -> :ok
+      case Tenants.get_tenant(tenant_id) do
+        {:ok, tenant} -> run(tenant, connection(tenant_id))
+        {:error, _reason} -> {:cancel, :tenant_not_found}
       end
     end)
   end
 
-  defp run(tenant, connection) do
+  defp run(_tenant, nil), do: :ok
+
+  defp run(tenant, %TenantConnection{} = connection) do
     pending = QontoAttachments.pending(tenant.id, @batch)
 
     list = fn txn -> Imports.attachments(tenant.id, connection.id, txn.source_id) end

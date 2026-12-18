@@ -120,20 +120,16 @@ defmodule BackfillWeb.Api.Documents.Controller do
     do: {:error, {:invalid_payload, %{"external_reference" => ["is required"]}}}
 
   @doc "GET /v1/documents/:id/content: the file of a Qonto attachment, under its original name"
-  # Bearer API (no cookie); MIME allowlisted, nosniff, always an attachment, sanitized filename.
-  # sobelow_skip ["XSS.ContentType", "XSS.SendResp"]
   def content(conn, %{"id" => id}) do
     case read_content(conn.assigns.current_tenant, id) do
       {:ok, %{filename: filename, content_type: content_type, data: data}} ->
-        # Same headers as attachment downloads: never rendered inline by a browser.
         conn
-        |> put_resp_content_type(DownloadHeaders.content_type(content_type), nil)
         |> put_resp_header("x-content-type-options", "nosniff")
-        |> put_resp_header(
-          "content-disposition",
-          DownloadHeaders.content_disposition("attachment", filename)
+        |> send_download({:binary, data},
+          filename: filename || "document",
+          content_type: DownloadHeaders.content_type(content_type),
+          disposition: :attachment
         )
-        |> send_resp(:ok, data)
 
       :error ->
         error(conn, :not_found, "not_found", "Document not found")

@@ -167,9 +167,8 @@ defmodule BackfillWeb.Api.Documents.ControllerTest do
       assert response(conn, 200) == "%PDF-1.4\nFacture\n"
       assert ["application/pdf" <> _] = get_resp_header(conn, "content-type")
 
-      assert get_resp_header(conn, "content-disposition") == [
-               ~s(attachment; filename="facture.pdf"; filename*=UTF-8''facture.pdf)
-             ]
+      assert [~s(attachment; filename="facture.pdf") <> _] =
+               get_resp_header(conn, "content-disposition")
 
       assert get_resp_header(conn, "x-content-type-options") == ["nosniff"]
 

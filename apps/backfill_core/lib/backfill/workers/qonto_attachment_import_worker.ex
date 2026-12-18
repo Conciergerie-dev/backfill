@@ -84,10 +84,15 @@ defmodule Backfill.Workers.QontoAttachmentImportWorker do
   defp run(tenant, %TenantConnection{} = connection) do
     pending = QontoAttachments.pending(tenant.id, @batch)
 
-    if import_batch(tenant, connection, pending) == :ok and length(pending) == @batch do
-      %{tenant_id: tenant.id}
-      |> new(schedule_in: 60, meta: %{tenant_id: tenant.id})
-      |> Oban.insert()
+    case import_batch(tenant, connection, pending) do
+      {:ok, %{created: created, linked: linked}}
+      when created + linked > 0 and length(pending) == @batch ->
+        %{tenant_id: tenant.id}
+        |> new(schedule_in: 60, meta: %{tenant_id: tenant.id})
+        |> Oban.insert()
+
+      _stopped_or_no_progress ->
+        :ok
     end
 
     :ok
@@ -98,16 +103,20 @@ defmodule Backfill.Workers.QontoAttachmentImportWorker do
   defp run_recheck(tenant, %TenantConnection{} = connection, cursor) do
     batch = QontoAttachments.missing_attachments(tenant.id, @batch, after: cursor)
 
-    if import_batch(tenant, connection, batch) == :ok and length(batch) == @batch do
-      last = List.last(batch)
+    case import_batch(tenant, connection, batch) do
+      {:ok, _counts} when length(batch) == @batch ->
+        last = List.last(batch)
 
-      %{
-        tenant_id: tenant.id,
-        mode: "recheck",
-        cursor: %{"posted_at" => DateTime.to_iso8601(last.posted_at), "id" => last.id}
-      }
-      |> new(schedule_in: 60, meta: %{tenant_id: tenant.id})
-      |> Oban.insert()
+        %{
+          tenant_id: tenant.id,
+          mode: "recheck",
+          cursor: %{"posted_at" => DateTime.to_iso8601(last.posted_at), "id" => last.id}
+        }
+        |> new(schedule_in: 60, meta: %{tenant_id: tenant.id})
+        |> Oban.insert()
+
+      _stopped_or_done ->
+        :ok
     end
 
     :ok
@@ -116,13 +125,24 @@ defmodule Backfill.Workers.QontoAttachmentImportWorker do
   defp import_batch(tenant, connection, transactions) do
     list = fn txn -> Imports.attachments(tenant.id, connection.id, txn.source_id) end
 
-    Enum.reduce_while(transactions, :ok, fn txn, :ok ->
+    Enum.reduce_while(transactions, {:ok, %{created: 0, linked: 0, skipped: 0}}, fn txn,
+                                                                                    {:ok, acc} ->
       case QontoAttachments.import(tenant, txn, list, &QontoAttachments.download/1) do
-        {:ok, _counts} ->
-          {:cont, :ok}
+        {:ok, counts} ->
+          {:cont,
+           {:ok,
+            %{
+              created: acc.created + counts.created,
+              linked: acc.linked + counts.linked,
+              skipped: acc.skipped + Map.get(counts, :skipped, 0)
+            }}}
 
         {:error, reason} ->
-          Logger.warning("Qonto attachments: import stopped (#{code(reason)})")
+          Logger.warning("Qonto attachments: import stopped (#{code(reason)})",
+            tenant_id: tenant.id,
+            bank_transaction_id: txn.id
+          )
+
           {:halt, :stopped}
       end
     end)

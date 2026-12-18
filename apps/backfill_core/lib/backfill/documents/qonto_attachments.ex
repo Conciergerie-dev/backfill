@@ -18,10 +18,13 @@ defmodule Backfill.Documents.QontoAttachments do
   alias Backfill.Resources.Finance.BankTransaction
   alias Backfill.Resources.Upload
 
+  require Logger
+
   @max_bytes 20 * 1024 * 1024
   @recheck_window_days 90
   @outflow_types ~w(expense bank_fee)
   @recheck_statuses [:pending, :posted, :reconciled]
+  @permanent_attachment_errors [:attachment_too_large, :attachment_host_refused]
 
   @doc "Qonto transactions with more attachments than the ones already brought in."
   @spec pending(String.t(), pos_integer()) :: [BankTransaction.t()]
@@ -96,19 +99,37 @@ defmodule Backfill.Documents.QontoAttachments do
           (BankTransaction.t() -> {:ok, [map()]} | {:error, term()}),
           (String.t() -> {:ok, binary()} | {:error, term()})
         ) ::
-          {:ok, %{created: non_neg_integer(), linked: non_neg_integer()}} | {:error, term()}
+          {:ok,
+           %{
+             created: non_neg_integer(),
+             linked: non_neg_integer(),
+             skipped: non_neg_integer()
+           }}
+          | {:error, term()}
   def import(tenant, txn, list, download) do
     with {:ok, attachments} <- list.(txn) do
       attachments
       |> Enum.reject(&imported?(tenant.id, &1.id))
-      |> Enum.reduce_while({:ok, %{created: 0, linked: 0}}, fn attachment, acc ->
-        count(bring(tenant, txn, attachment, download), acc)
+      |> Enum.reduce_while({:ok, %{created: 0, linked: 0, skipped: 0}}, fn attachment, acc ->
+        count(bring(tenant, txn, attachment, download), acc, tenant, txn, attachment)
       end)
     end
   end
 
-  defp count({:ok, outcome}, {:ok, acc}), do: {:cont, {:ok, Map.update!(acc, outcome, &(&1 + 1))}}
-  defp count({:error, _reason} = error, _acc), do: {:halt, error}
+  defp count({:ok, outcome}, {:ok, acc}, _tenant, _txn, _attachment),
+    do: {:cont, {:ok, Map.update!(acc, outcome, &(&1 + 1))}}
+
+  defp count({:error, reason}, {:ok, acc}, tenant, txn, attachment)
+       when reason in @permanent_attachment_errors do
+    Logger.warning("Qonto attachments: attachment #{attachment.id} skipped (#{reason})",
+      tenant_id: tenant.id,
+      bank_transaction_id: txn.id
+    )
+
+    {:cont, {:ok, Map.update!(acc, :skipped, &(&1 + 1))}}
+  end
+
+  defp count({:error, _reason} = error, _acc, _tenant, _txn, _attachment), do: {:halt, error}
 
   @doc """
   Qonto attachments of the company filtered by operation day (`:since`), link/import day

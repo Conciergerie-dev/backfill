@@ -10,6 +10,7 @@ defmodule Backfill.Documents.QontoAttachmentsTest do
   alias Backfill.Resources.Upload
   alias Backfill.TenantsFixtures
   import Ecto.Query
+  import ExUnit.CaptureLog
 
   @pdf "%PDF-1.4\nFacture OVH\n"
 
@@ -101,6 +102,39 @@ defmodule Backfill.Documents.QontoAttachmentsTest do
 
     assert [%{id: id}] = QontoAttachments.pending(t.id, 10)
     assert id == txn.id
+  end
+
+  test "a permanently refused attachment is skipped without blocking other valid attachments on the same transaction",
+       %{tenant: t, account: a} do
+    txn = transaction!(t, a, "tx-multi", 2, ~U[2026-12-04 10:00:00Z])
+
+    attachments = [
+      attachment("att-too-big"),
+      %{attachment("att-evil") | url: "https://evil.example/a"},
+      attachment("att-ok")
+    ]
+
+    downloader = fn
+      "https://qonto.s3.eu-west-3.amazonaws.com/att-too-big" -> {:error, :attachment_too_large}
+      "https://evil.example/a" -> {:error, :attachment_host_refused}
+      url -> download(url)
+    end
+
+    log =
+      capture_log(fn ->
+        assert {:ok, %{created: 1, linked: 0, skipped: 2}} =
+                 QontoAttachments.import(t, txn, lister(attachments), downloader)
+      end)
+
+    assert Deposit.get_by_external_reference(t, "qonto:att-ok") != nil
+    assert Deposit.get_by_external_reference(t, "qonto:att-too-big") == nil
+    assert Deposit.get_by_external_reference(t, "qonto:att-evil") == nil
+    assert log =~ "att-too-big"
+    assert log =~ "attachment_too_large"
+    assert log =~ "att-evil"
+    assert log =~ "attachment_host_refused"
+    assert log =~ "tenant_id=#{t.id}"
+    assert log =~ "bank_transaction_id=#{txn.id}"
   end
 
   test "transactions without attachments are never pending", %{tenant: t, account: a} do
@@ -332,11 +366,11 @@ defmodule Backfill.Documents.QontoAttachmentsTest do
       tied_1 = transaction!(t, a, "tx-p2", 0, tied_at)
       tied_2 = transaction!(t, a, "tx-p3", 0, tied_at)
       tied_3 = transaction!(t, a, "tx-p4", 0, tied_at)
-      oldest = transaction!(t, a, "tx-p5", 0, ~U[2026-11-01 09:00:00Z])
+      oldest = transaction!(t, a, "tx-p5", 0, ~U[2026-11-20 09:00:00Z])
 
       expected_ids =
         [newest, tied_1, tied_2, tied_3, oldest]
-        |> Enum.sort_by(&{&1.posted_at, &1.id}, :desc)
+        |> Enum.sort_by(&{DateTime.to_unix(&1.posted_at, :microsecond), &1.id}, :desc)
         |> Enum.map(& &1.id)
 
       page1 = QontoAttachments.missing_attachments(t.id, 2, now: now)

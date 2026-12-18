@@ -5,6 +5,7 @@ defmodule Backfill.Workers.QontoAttachmentImportWorkerTest do
   use Oban.Testing, repo: Backfill.Repo
 
   import Ecto.Query
+  import ExUnit.CaptureLog
 
   alias Backfill.Connectors.{Error, Registry}
   alias Backfill.Documents.{Deposit, QontoAttachments}
@@ -224,6 +225,97 @@ defmodule Backfill.Workers.QontoAttachmentImportWorkerTest do
     )
   end
 
+  test "recheck skips permanently refused attachments and still advances cursor to next batch" do
+    {tenant, account} = qonto_tenant!()
+    base = DateTime.add(DateTime.utc_now(), -10, :day)
+
+    txns =
+      for idx <- 1..26 do
+        transaction!(tenant, account, "tx-skip-#{idx}", DateTime.add(base, -idx * 60, :second))
+      end
+
+    too_large_txn = Enum.at(txns, 1)
+    bad_host_txn = Enum.at(txns, 2)
+    batch1_last = Enum.at(txns, 24)
+    too_large_body = :binary.copy("a", 20 * 1024 * 1024 + 1)
+
+    Req.Test.stub(__MODULE__, fn conn ->
+      if conn.request_path == "/att-too-large" do
+        Plug.Conn.send_resp(conn, 200, too_large_body)
+      else
+        Plug.Conn.send_resp(conn, 200, @pdf <> conn.request_path)
+      end
+    end)
+
+    set_responder(fn
+      "tx-skip-2" ->
+        {:ok, [attachment("att-too-large")]}
+
+      "tx-skip-3" ->
+        {:ok, [%{attachment("att-bad-host") | url: "https://evil.example/att-bad-host"}]}
+
+      "tx-skip-4" ->
+        {:ok, [attachment("att-valid-4")]}
+
+      _other ->
+        {:ok, []}
+    end)
+
+    log =
+      capture_log(fn ->
+        assert :ok =
+                 perform_job(QontoAttachmentImportWorker, %{
+                   "tenant_id" => tenant.id,
+                   "mode" => "recheck"
+                 })
+      end)
+
+    assert length(recorded_calls()) == 25
+    assert Deposit.get_by_external_reference(tenant, "qonto:att-too-large") == nil
+    assert Deposit.get_by_external_reference(tenant, "qonto:att-bad-host") == nil
+    assert Deposit.get_by_external_reference(tenant, "qonto:att-valid-4") != nil
+    assert log =~ "attachment_too_large"
+    assert log =~ "attachment_host_refused"
+    assert log =~ "tenant_id=#{tenant.id}"
+    assert log =~ "bank_transaction_id=#{too_large_txn.id}"
+    assert log =~ "bank_transaction_id=#{bad_host_txn.id}"
+
+    [next_job] =
+      all_enqueued(worker: QontoAttachmentImportWorker)
+      |> Enum.filter(&(&1.args["tenant_id"] == tenant.id and &1.args["mode"] == "recheck"))
+
+    assert next_job.args["cursor"] == %{
+             "posted_at" => DateTime.to_iso8601(batch1_last.posted_at),
+             "id" => batch1_last.id
+           }
+  end
+
+  test "6-hour pass does not reschedule in a 60s loop when all 25 pending transactions are permanently refused" do
+    {tenant, account} = qonto_tenant!()
+    base = DateTime.add(DateTime.utc_now(), -5, :day)
+
+    for idx <- 1..25 do
+      transaction!(
+        tenant,
+        account,
+        "tx-6h-refused-#{idx}",
+        DateTime.add(base, -idx * 60, :second),
+        attachment_count: 1
+      )
+    end
+
+    set_responder(fn source_id ->
+      {:ok, [%{attachment("att-#{source_id}") | url: "https://evil.example/#{source_id}"}]}
+    end)
+
+    capture_log(fn ->
+      assert :ok = perform_job(QontoAttachmentImportWorker, %{"tenant_id" => tenant.id})
+    end)
+
+    assert length(recorded_calls()) == 25
+    refute_enqueued(worker: QontoAttachmentImportWorker, args: %{"tenant_id" => tenant.id})
+  end
+
   test "recheck cancels jobs with a malformed cursor" do
     {tenant, _account} = qonto_tenant!()
 
@@ -281,7 +373,11 @@ defmodule Backfill.Workers.QontoAttachmentImportWorkerTest do
           description: "OVH SAS",
           transaction_type: Keyword.get(opts, :transaction_type, "expense"),
           status: :pending,
-          metadata: %{"nativeMetadata" => %{"qonto" => %{"attachmentCount" => 0}}}
+          metadata: %{
+            "nativeMetadata" => %{
+              "qonto" => %{"attachmentCount" => Keyword.get(opts, :attachment_count, 0)}
+            }
+          }
         },
         tenant: tenant.id
       )

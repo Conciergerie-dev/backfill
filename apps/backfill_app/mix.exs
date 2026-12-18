@@ -64,7 +64,7 @@ defmodule BackfillApp.MixProject do
       {:gettext, "~> 1.0"},
       {:tidewave, "~> 0.5", only: :dev},
       {:bandit, "~> 1.15"},
-      {:oban_web, "~> 2.11"},
+      {:oban_web, "~> 2.13"},
       {:ash_phoenix, "~> 2.0"},
       {:mdex, "~> 0.15.0"},
       {:boundary, "~> 0.10", runtime: false},

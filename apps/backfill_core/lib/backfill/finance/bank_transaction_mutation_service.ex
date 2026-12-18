@@ -825,8 +825,8 @@ defmodule Backfill.Finance.BankTransactionMutationService do
   end
 
   defp deposit_plan(transaction, categorization, tenant, opts) do
-    spec = Module.concat(Backfill.Provenance.Specs, Deposit)
-    workflow = Module.concat(Backfill.Inbound.Finance, DepositWorkflow)
+    spec = Module.safe_concat(Backfill.Provenance.Specs, Deposit)
+    workflow = Module.safe_concat(Backfill.Inbound.Finance, DepositWorkflow)
 
     with :ok <- ensure_module(spec, :deposit_provenance_not_activated),
          :ok <- require_transaction_direction(transaction, :inflow),
@@ -885,8 +885,8 @@ defmodule Backfill.Finance.BankTransactionMutationService do
   end
 
   defp transfer_plan(transaction, categorization, tenant, opts) do
-    spec = Module.concat(Backfill.Provenance.Specs, BankTransfer)
-    workflow = Module.concat(Backfill.Inbound.Finance, BankTransferWorkflow)
+    spec = Module.safe_concat(Backfill.Provenance.Specs, BankTransfer)
+    workflow = Module.safe_concat(Backfill.Inbound.Finance, BankTransferWorkflow)
 
     with :ok <- ensure_module(spec, :bank_transfer_provenance_not_activated),
          {:ok, bank_account, bank_account_read} <- bank_account(transaction, tenant.id),
@@ -1305,13 +1305,13 @@ defmodule Backfill.Finance.BankTransactionMutationService do
     do: {:ok, Expense, :expense, ExpenseWorkflow}
 
   defp reversal_target("finance.deposit") do
-    {:ok, Module.concat(Backfill.Provenance.Specs, Deposit), :deposit,
-     Module.concat(Backfill.Inbound.Finance, DepositWorkflow)}
+    {:ok, Module.safe_concat(Backfill.Provenance.Specs, Deposit), :deposit,
+     Module.safe_concat(Backfill.Inbound.Finance, DepositWorkflow)}
   end
 
   defp reversal_target("finance.bank_transfer") do
-    {:ok, Module.concat(Backfill.Provenance.Specs, BankTransfer), :bank_transfer,
-     Module.concat(Backfill.Inbound.Finance, BankTransferWorkflow)}
+    {:ok, Module.safe_concat(Backfill.Provenance.Specs, BankTransfer), :bank_transfer,
+     Module.safe_concat(Backfill.Inbound.Finance, BankTransferWorkflow)}
   end
 
   defp reversal_target(_type), do: {:error, :bank_unpost_target_not_registered}

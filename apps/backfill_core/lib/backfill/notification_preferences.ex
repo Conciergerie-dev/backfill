@@ -276,7 +276,7 @@ defmodule Backfill.NotificationPreferences do
 
   defp token_salt, do: TokenSalts.salt!(:email_unsubscribe)
 
-  defp endpoint, do: Module.concat(BackfillWeb, Endpoint)
+  defp endpoint, do: Module.safe_concat(BackfillWeb, Endpoint)
 
   defp token_context do
     System.get_env("SECRET_KEY_BASE") ||

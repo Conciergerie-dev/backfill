@@ -225,5 +225,9 @@ defmodule BackfillWeb.Admin.ImpersonationControllerTest do
     )
   end
 
-  defp metadata_value(metadata, key), do: metadata[key] || metadata[String.to_atom(key)]
+  defp metadata_value(metadata, key) do
+    metadata[key] || metadata[String.to_existing_atom(key)]
+  rescue
+    ArgumentError -> metadata[key]
+  end
 end

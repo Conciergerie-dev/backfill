@@ -60,7 +60,7 @@ defmodule Backfill.Connectors.SDK.Validation do
 
   @type validation :: {map(), error_map()}
   @type field :: atom() | String.t()
-  @type error_map :: %{atom() => String.t()}
+  @type error_map :: %{field() => String.t()}
 
   @doc """
   Validates that required fields are present and non-empty.
@@ -344,7 +344,7 @@ defmodule Backfill.Connectors.SDK.Validation do
   def normalize_field(field) when is_binary(field) do
     String.to_existing_atom(field)
   rescue
-    ArgumentError -> String.to_atom(field)
+    ArgumentError -> field
   end
 
   defp blank?(nil), do: true

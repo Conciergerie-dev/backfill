@@ -154,13 +154,22 @@ defmodule Mix.Tasks.Schemas.Validate do
     errors = validate_schema_resolution(schema, errors)
 
     errors =
-      if SchemaArtifacts.generated?(String.to_atom(name)) do
-        validate_generated_artifact(name, schema, errors)
-      else
-        errors
+      case existing_generated_schema(name) do
+        {:ok, generated_name} ->
+          validate_generated_artifact(generated_name, schema, errors)
+
+        :error ->
+          errors
       end
 
     errors
+  end
+
+  defp existing_generated_schema(name) when is_binary(name) do
+    atom = String.to_existing_atom(name)
+    if SchemaArtifacts.generated?(atom), do: {:ok, atom}, else: :error
+  rescue
+    ArgumentError -> :error
   end
 
   defp validate_schema_resolution(schema, errors) do
@@ -173,8 +182,7 @@ defmodule Mix.Tasks.Schemas.Validate do
     e -> ["Schema resolution failed: #{Exception.message(e)}" | errors]
   end
 
-  defp validate_generated_artifact(name, schema, errors) do
-    generated_name = String.to_atom(name)
+  defp validate_generated_artifact(generated_name, schema, errors) do
     generated_schema = SchemaArtifacts.schema!(generated_name)
 
     if schema == generated_schema do

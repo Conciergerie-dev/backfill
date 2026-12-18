@@ -2065,6 +2065,8 @@ defmodule Backfill.Provenance.GlMutationRegistry do
       {value, duplicates} ->
         [
           %{
+            # Internal registry field names only; bounded set of compile-time atoms.
+            # credo:disable-for-next-line Credo.Check.Warning.UnsafeToAtom
             kind: :"duplicate_provenance_#{field}",
             value: value,
             resources: Enum.map(duplicates, & &1.resource)

@@ -1,0 +1,360 @@
+# Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
+
+for app <- ["credo", "bunt", "file_system"],
+    ebin = Path.expand("lib/#{app}/ebin", Mix.Project.build_path()),
+    File.dir?(ebin) do
+  Code.prepend_path(ebin)
+end
+
+Code.require_file(Path.expand("../../../../scripts/credo/unsafe_binary_to_term.ex", __DIR__))
+
+defmodule Backfill.Credo.Check.Warning.UnsafeBinaryToTermTest do
+  use Credo.Test.Case
+
+  alias Backfill.Credo.Check.Warning.UnsafeBinaryToTerm
+
+  setup_all do
+    {:ok, _} = Application.ensure_all_started(:credo)
+    :ok
+  end
+
+  test "it does NOT report safe calls or unrelated modules" do
+    """
+    defmodule Sample do
+      def encode(term) do
+        :erlang.term_to_binary(term)
+        :erlang.term_to_binary(term, [:compressed])
+      end
+
+      def verify(secret, salt, token) do
+        Plug.Crypto.verify(secret, salt, token)
+      end
+
+      def custom(bin) do
+        Other.binary_to_term(bin)
+        Other.non_executable_binary_to_term(bin)
+        ":erlang.binary_to_term"
+        "Plug.Crypto.non_executable_binary_to_term"
+      end
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> refute_issues()
+  end
+
+  test "it does NOT report calls with non-existent arities" do
+    """
+    defmodule Sample do
+      def invalid_arity(a, b, c) do
+        :erlang.binary_to_term(a, b, c)
+        Plug.Crypto.non_executable_binary_to_term(a, b, c)
+      end
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> refute_issues()
+  end
+
+  test "it reports direct calls to :erlang.binary_to_term/1" do
+    """
+    defmodule Sample do
+      def decode(bin), do: :erlang.binary_to_term(bin)
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issue(%{
+      line_no: 2,
+      trigger: ":erlang.binary_to_term",
+      message: ~r/:erlang\.binary_to_term\/1/
+    })
+  end
+
+  test "it reports direct calls to :erlang.binary_to_term/2" do
+    """
+    defmodule Sample do
+      def decode(bin), do: :erlang.binary_to_term(bin, [:safe])
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issue(%{
+      line_no: 2,
+      trigger: ":erlang.binary_to_term",
+      message: ~r/:erlang\.binary_to_term\/2/
+    })
+  end
+
+  test "it reports direct calls to Plug.Crypto.non_executable_binary_to_term/1" do
+    """
+    defmodule Sample do
+      def decode(bin), do: Plug.Crypto.non_executable_binary_to_term(bin)
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issue(%{
+      line_no: 2,
+      trigger: "Plug.Crypto.non_executable_binary_to_term",
+      message: ~r/Plug\.Crypto\.non_executable_binary_to_term\/1/
+    })
+  end
+
+  test "it reports direct calls to Plug.Crypto.non_executable_binary_to_term/2" do
+    """
+    defmodule Sample do
+      def decode(bin), do: Plug.Crypto.non_executable_binary_to_term(bin, [:safe])
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issue(%{
+      line_no: 2,
+      trigger: "Plug.Crypto.non_executable_binary_to_term",
+      message: ~r/Plug\.Crypto\.non_executable_binary_to_term\/2/
+    })
+  end
+
+  test "it reports pipe calls to :erlang.binary_to_term/1" do
+    """
+    defmodule Sample do
+      def decode(bin) do
+        bin |> :erlang.binary_to_term()
+      end
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issue(%{
+      line_no: 3,
+      trigger: ":erlang.binary_to_term",
+      message: ~r/:erlang\.binary_to_term\/1/
+    })
+  end
+
+  test "it reports a single issue for pipe calls to :erlang.binary_to_term/2" do
+    """
+    defmodule Sample do
+      def decode(bin) do
+        bin |> :erlang.binary_to_term([:safe])
+      end
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issue(%{
+      line_no: 3,
+      trigger: ":erlang.binary_to_term",
+      message: ~r/:erlang\.binary_to_term\/2/
+    })
+  end
+
+  test "it reports pipe calls to Plug.Crypto.non_executable_binary_to_term/1" do
+    """
+    defmodule Sample do
+      def decode(bin) do
+        bin |> Plug.Crypto.non_executable_binary_to_term()
+      end
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issue(%{
+      line_no: 3,
+      trigger: "Plug.Crypto.non_executable_binary_to_term",
+      message: ~r/Plug\.Crypto\.non_executable_binary_to_term\/1/
+    })
+  end
+
+  test "it reports a single issue for pipe calls to Plug.Crypto.non_executable_binary_to_term/2" do
+    """
+    defmodule Sample do
+      def decode(bin) do
+        bin |> Plug.Crypto.non_executable_binary_to_term([:safe])
+      end
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issue(%{
+      line_no: 3,
+      trigger: "Plug.Crypto.non_executable_binary_to_term",
+      message: ~r/Plug\.Crypto\.non_executable_binary_to_term\/2/
+    })
+  end
+
+  test "it reports aliased Plug.Crypto calls in direct and pipe form" do
+    """
+    defmodule Sample do
+      alias Plug.Crypto
+      alias Plug.Crypto, as: PC
+
+      def a(bin), do: Crypto.non_executable_binary_to_term(bin)
+      def b(bin), do: bin |> Crypto.non_executable_binary_to_term([:safe])
+      def c(bin), do: PC.non_executable_binary_to_term(bin, [:safe])
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issues(3)
+    |> assert_issues_match([
+      %{line_no: 5, trigger: "Crypto.non_executable_binary_to_term"},
+      %{line_no: 6, trigger: "Crypto.non_executable_binary_to_term"},
+      %{line_no: 7, trigger: "PC.non_executable_binary_to_term"}
+    ])
+  end
+
+  test "it reports Elixir-prefixed Plug.Crypto calls" do
+    """
+    defmodule Sample do
+      def decode(bin), do: Elixir.Plug.Crypto.non_executable_binary_to_term(bin)
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issue(%{line_no: 2, trigger: "Elixir.Plug.Crypto.non_executable_binary_to_term"})
+  end
+
+  test "it reports function captures" do
+    """
+    defmodule Sample do
+      def fns do
+        [
+          &:erlang.binary_to_term/1,
+          &:erlang.binary_to_term/2,
+          &Plug.Crypto.non_executable_binary_to_term/1,
+          &Plug.Crypto.non_executable_binary_to_term/2
+        ]
+      end
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issues(4)
+    |> assert_issues_match([
+      %{line_no: 4, trigger: ":erlang.binary_to_term"},
+      %{line_no: 5, trigger: ":erlang.binary_to_term"},
+      %{line_no: 6, trigger: "Plug.Crypto.non_executable_binary_to_term"},
+      %{line_no: 7, trigger: "Plug.Crypto.non_executable_binary_to_term"}
+    ])
+  end
+
+  test "it reports multi-aliased Plug.Crypto and chained pipe calls" do
+    """
+    defmodule Sample do
+      alias Plug.{Crypto, MessageVerifier}
+
+      def decode(bin) do
+        bin
+        |> :erlang.binary_to_term()
+        |> Crypto.non_executable_binary_to_term([:safe])
+      end
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issues(2)
+    |> assert_issues_match([
+      %{line_no: 6, trigger: ":erlang.binary_to_term"},
+      %{line_no: 7, trigger: "Crypto.non_executable_binary_to_term"}
+    ])
+  end
+
+  test "it preserves parent aliases across nested defmodule and handles alias shadowing" do
+    """
+    defmodule Outer do
+      alias Plug.Crypto
+
+      defmodule Inner do
+        def ok(bin), do: Crypto.non_executable_binary_to_term(bin)
+      end
+
+      def after_inner(bin), do: Crypto.non_executable_binary_to_term(bin)
+
+      alias Other.Crypto
+
+      def shadowed(bin), do: Crypto.non_executable_binary_to_term(bin)
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issue(%{line_no: 8, trigger: "Crypto.non_executable_binary_to_term"})
+  end
+
+  test "it reports Plug parent alias, multi-segment alias, and atom module literal" do
+    """
+    defmodule Sample do
+      alias Plug, as: P
+      alias Plug.Crypto, as: Foo.PC
+
+      def a(bin), do: P.Crypto.non_executable_binary_to_term(bin)
+      def b(bin), do: Foo.PC.non_executable_binary_to_term(bin)
+      def c(bin), do: :"Elixir.Plug.Crypto".non_executable_binary_to_term(bin)
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issues(3)
+    |> assert_issues_match([
+      %{line_no: 5, trigger: "P.Crypto.non_executable_binary_to_term"},
+      %{line_no: 6, trigger: "Foo.PC.non_executable_binary_to_term"},
+      %{line_no: 7, trigger: "non_executable_binary_to_term"}
+    ])
+  end
+
+  test "it reports imported Plug.Crypto.non_executable_binary_to_term calls, pipes, and captures" do
+    """
+    defmodule Sample do
+      import Plug.Crypto
+
+      def a(bin), do: non_executable_binary_to_term(bin)
+      def b(bin), do: bin |> non_executable_binary_to_term([:safe])
+      def c, do: &non_executable_binary_to_term/1
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issues(3)
+    |> assert_issues_match([
+      %{line_no: 4, trigger: "non_executable_binary_to_term"},
+      %{line_no: 5, trigger: "non_executable_binary_to_term"},
+      %{line_no: 6, trigger: "non_executable_binary_to_term"}
+    ])
+  end
+
+  test "it does NOT report local non_executable_binary_to_term without import Plug.Crypto" do
+    """
+    defmodule Sample do
+      import Plug.Crypto, only: [verify: 4]
+
+      def a(bin), do: non_executable_binary_to_term(bin)
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> refute_issues()
+  end
+
+  test "it reports apply/3 and Kernel.apply/3 targeting binary_to_term functions" do
+    """
+    defmodule Sample do
+      alias Plug.Crypto
+
+      def a(args), do: apply(:erlang, :binary_to_term, args)
+      def b(args), do: Kernel.apply(Plug.Crypto, :non_executable_binary_to_term, args)
+      def c(args), do: apply(Crypto, :non_executable_binary_to_term, args)
+      def d(args), do: apply(:erlang, :term_to_binary, args)
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issues(3)
+    |> assert_issues_match([
+      %{line_no: 4, trigger: "apply"},
+      %{line_no: 5, trigger: "Kernel.apply"},
+      %{line_no: 6, trigger: "apply"}
+    ])
+  end
+end

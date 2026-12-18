@@ -26,9 +26,12 @@ defmodule Backfill.CredoDiffTest do
     git!(dir, ~w(commit -qm base))
 
     cache = Path.join(dir, "baseline")
-    File.write!(cache, "incomplete cache")
+    File.write!(cache, <<131, 104, 0>>)
     assert {cold, 0} = credo(dir, cache)
     assert cold =~ "Saved strict Credo baseline"
+
+    assert {:ok, %{"dirname" => _, "fingerprint" => _, "issues" => []}} =
+             cache |> File.read!() |> JSON.decode()
 
     File.write!(
       source,
@@ -44,6 +47,71 @@ defmodule Backfill.CredoDiffTest do
     assert {changed, 0} = credo(dir, cache)
     assert changed =~ "Saved strict Credo baseline"
     assert changed =~ "added no issues"
+
+    assert {:ok, %{"issues" => [%{"trigger" => "IO.inspect"}]}} =
+             cache |> File.read!() |> JSON.decode()
+
+    assert {reused_with_existing, 0} = credo(dir, cache)
+    assert reused_with_existing =~ "Reusing strict Credo baseline"
+    assert reused_with_existing =~ "added no issues"
+  end
+
+  test "round-trips issues with no_trigger sentinel and ignores invalid JSON cache" do
+    dir =
+      Path.join(
+        System.tmp_dir!(),
+        "credo-fixture-sentinel-" <> Base.url_encode64(:crypto.strong_rand_bytes(8))
+      )
+
+    on_exit(fn -> File.rm_rf!(dir) end)
+
+    File.mkdir_p!(Path.join(dir, "test"))
+    File.write!(Path.join(dir, "mix.lock"), "%{}")
+
+    File.write!(
+      Path.join(dir, ".credo.exs"),
+      """
+      %{
+        configs: [
+          %{
+            name: "default",
+            files: %{included: ["test/"]},
+            checks: %{enabled: [{Credo.Check.Warning.WrongTestFileExtension, []}]}
+          }
+        ]
+      }
+      """
+    )
+
+    File.write!(Path.join(dir, "test/example_test.ex"), "defmodule ExampleTest do\nend\n")
+    git!(dir, ~w(init -q))
+    git!(dir, ~w(add .))
+    git!(dir, ~w(commit -qm base))
+
+    cache = Path.join(dir, "baseline")
+    File.write!(cache, "{not valid json")
+    assert {cold, 0} = credo(dir, cache)
+    assert cold =~ "Saved strict Credo baseline"
+
+    assert {:ok, %{"issues" => [%{"trigger" => %{"type" => "no_trigger"}}]}} =
+             cache |> File.read!() |> JSON.decode()
+
+    assert {warm, 0} = credo(dir, cache)
+    assert warm =~ "Reusing strict Credo baseline"
+    assert warm =~ "added no issues"
+
+    unknown_check = "Elixir.UnknownCredoCheck#{System.unique_integer([:positive])}"
+    {:ok, decoded} = cache |> File.read!() |> JSON.decode()
+    [issue] = decoded["issues"]
+    tampered = %{decoded | "issues" => [%{issue | "check" => unknown_check}]}
+    File.write!(cache, JSON.encode!(tampered))
+
+    assert {rebuilt, 0} = credo(dir, cache)
+    assert rebuilt =~ "Saved strict Credo baseline"
+
+    assert_raise ArgumentError, fn ->
+      String.to_existing_atom(unknown_check)
+    end
   end
 
   defp credo(dir, cache) do

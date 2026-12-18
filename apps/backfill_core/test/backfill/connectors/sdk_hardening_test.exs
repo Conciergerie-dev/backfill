@@ -40,6 +40,7 @@ defmodule Backfill.Connectors.SDKHardeningTest do
   end
 
   test "SDK enforces rows only for :text fields" do
+    # credo:disable-for-next-line Credo.Check.Warning.UnsafeToAtom
     name = Module.concat(__MODULE__, :"BadRows#{System.unique_integer([:positive])}")
 
     src = """
@@ -61,6 +62,7 @@ defmodule Backfill.Connectors.SDKHardeningTest do
   end
 
   test "SDK enforces options only for :select/:multiselect fields" do
+    # credo:disable-for-next-line Credo.Check.Warning.UnsafeToAtom
     name = Module.concat(__MODULE__, :"BadOptions#{System.unique_integer([:positive])}")
 
     src = """

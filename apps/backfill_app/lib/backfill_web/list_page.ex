@@ -75,6 +75,8 @@ defmodule BackfillWeb.ListPage do
         resource_name
         |> Atom.to_string()
         |> String.trim_trailing("s")
+        # Compile-time macro expansion from static LiveView resource_name.
+        # credo:disable-for-next-line Credo.Check.Warning.UnsafeToAtom
         |> then(&String.to_atom("selected_#{&1}"))
       end)
 

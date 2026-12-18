@@ -145,6 +145,35 @@ defmodule Backfill.Connectors.SchemaValidatorTest do
       assert :payment in schemas
       assert :customer in schemas
     end
+
+    test "returns every schema present under priv/schemas/finance/*/v1.json" do
+      disk_names =
+        Application.app_dir(:backfill_core, "priv/schemas/finance")
+        |> Path.join("*/v1.json")
+        |> Path.wildcard()
+        |> Enum.map(&(&1 |> Path.dirname() |> Path.basename()))
+        |> Enum.sort()
+
+      schemas = SchemaValidator.available_schemas()
+
+      actual_names =
+        schemas
+        |> Enum.map(&Atom.to_string/1)
+        |> Enum.sort()
+
+      assert actual_names == disk_names
+
+      for extra <- [
+            :adjustment,
+            :contribution,
+            :payout_reversal,
+            :reserve_transaction,
+            :stripe_fee,
+            :topup
+          ] do
+        assert extra in schemas
+      end
+    end
   end
 
   describe "schema caching" do

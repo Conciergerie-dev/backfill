@@ -233,7 +233,7 @@ defmodule Backfill.Connectors.ConfigHelper do
       full_config =
         (connection.config || %{})
         |> atomize_map_keys()
-        |> Map.merge(Map.new(form_secrets, fn {k, v} -> {to_atom(k), v} end))
+        |> Map.merge(atomize_map_keys(form_secrets))
 
       case connector_module.on_connect(connection, tenant, full_config) do
         {:ok, updates} ->
@@ -427,9 +427,6 @@ defmodule Backfill.Connectors.ConfigHelper do
   defp get_field_value(attrs, key, default \\ nil) do
     Map.get(attrs, key) || Map.get(attrs, to_string(key)) || default
   end
-
-  defp to_atom(key) when is_atom(key), do: key
-  defp to_atom(key) when is_binary(key), do: String.to_atom(key)
 
   defp stringify_keys(map) when is_map(map) do
     Map.new(map, fn {k, v} -> {to_string(k), v} end)

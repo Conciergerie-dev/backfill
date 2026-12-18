@@ -383,6 +383,16 @@ defmodule Backfill.Connectors.SDK.ValidationTest do
       # :api_key already exists as an atom from the test above
       assert Validation.normalize_field("api_key") == :api_key
     end
+
+    test "returns unknown string as-is without creating an atom" do
+      unknown = "unknown_validation_field_#{System.unique_integer([:positive])}"
+
+      assert Validation.normalize_field(unknown) == unknown
+
+      assert_raise ArgumentError, fn ->
+        String.to_existing_atom(unknown)
+      end
+    end
   end
 
   describe "chaining validations end-to-end" do

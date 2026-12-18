@@ -53,6 +53,8 @@ defmodule BackfillWeb.Application do
   end
 
   defp load_dotenv do
+    # Optional dev-only dependency; safe_concat raises when Dotenv is absent.
+    # credo:disable-for-next-line Credo.Check.Warning.UnsafeToAtom
     dotenv = Module.concat(["Dotenv"])
 
     if Code.ensure_loaded?(dotenv) do

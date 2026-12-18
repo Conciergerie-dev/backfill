@@ -28,6 +28,22 @@ defmodule Backfill.Connectors.SchemaValidator do
 
   require Logger
 
+  alias Backfill.Contracts.SchemaArtifacts
+
+  @extra_schemas [
+    :adjustment,
+    :contribution,
+    :payout_reversal,
+    :reserve_transaction,
+    :stripe_fee,
+    :topup
+  ]
+
+  @known_schemas Map.new(
+                   SchemaArtifacts.artifact_names() ++ @extra_schemas,
+                   &{Atom.to_string(&1), &1}
+                 )
+
   # Cache resolved schemas in an ETS table for performance
   @schema_cache :schema_validator_cache
 
@@ -91,9 +107,13 @@ defmodule Backfill.Connectors.SchemaValidator do
   """
   def available_schemas do
     Path.wildcard(Path.join(schemas_base_path(), "*/v1.json"))
-    |> Enum.map(fn path ->
-      # Schema names are well-known and defined in code, safe to convert to atoms
-      path |> Path.dirname() |> Path.basename() |> String.to_atom()
+    |> Enum.flat_map(fn path ->
+      name = path |> Path.dirname() |> Path.basename()
+
+      case Map.fetch(@known_schemas, name) do
+        {:ok, schema} -> [schema]
+        :error -> []
+      end
     end)
   end
 

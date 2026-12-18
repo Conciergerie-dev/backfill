@@ -782,11 +782,9 @@ defmodule Backfill.Provenance.ResourceContractTest do
          reactor \\ ContractReactor,
          event_scope \\ "dynamic"
        ) do
-    module =
-      Module.concat([
-        Backfill.Testing.Provenance,
-        "Spec#{System.unique_integer([:positive])}"
-      ])
+    suffix = "Spec#{System.unique_integer([:positive])}"
+    # credo:disable-for-next-line Credo.Check.Warning.UnsafeToAtom
+    module = Module.concat([Backfill.Testing.Provenance, suffix])
 
     {:module, ^module, _binary, _exports} =
       Module.create(

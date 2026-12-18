@@ -347,7 +347,7 @@ defmodule Backfill.Ledger.Reports.Form1099 do
   defp tin_from_tax_id(_), do: %{number: nil, type: nil, source: nil}
 
   defp fetch_tax_id_value(map, key) do
-    Map.get(map, key) || Map.get(map, String.to_atom(key))
+    Map.get(map, key) || Map.get(map, String.to_existing_atom(key))
   rescue
     ArgumentError -> Map.get(map, key)
   end

@@ -1,14 +1,17 @@
 # Copyright 2026 Backfill, Inc. SPDX-License-Identifier: AGPL-3.0-only
 
+build_path = Mix.Project.build_path()
+
 credo_build_path =
-  [Mix.Project.build_path(), Path.join(Path.dirname(Mix.Project.build_path()), "dev")]
+  [build_path, Path.join(Path.dirname(build_path), "dev")]
   |> Enum.find(&File.dir?(Path.join(&1, "lib/credo/ebin")))
 
 if credo_build_path do
   for app <- ["credo", "bunt", "file_system", "jason"],
+      credo_build_path == build_path or not File.dir?(Path.join(build_path, "lib/#{app}/ebin")),
       ebin = Path.join(credo_build_path, "lib/#{app}/ebin"),
       File.dir?(ebin) do
-    Code.prepend_path(ebin)
+    Code.append_path(ebin)
   end
 end
 
@@ -52,9 +55,14 @@ defmodule Backfill.Credo.Check.Warning.UnsafeBinaryToTermTest do
   test "it does NOT report calls with non-existent arities" do
     """
     defmodule Sample do
+      import Plug.Crypto
+
       def invalid_arity(a, b, c) do
         :erlang.binary_to_term(a, b, c)
         Plug.Crypto.non_executable_binary_to_term(a, b, c)
+        a |> :erlang.binary_to_term(b, c)
+        a |> Plug.Crypto.non_executable_binary_to_term(b, c)
+        a |> non_executable_binary_to_term(b, c)
       end
     end
     """
@@ -341,6 +349,39 @@ defmodule Backfill.Credo.Check.Warning.UnsafeBinaryToTermTest do
     |> to_source_file()
     |> run_check(UnsafeBinaryToTerm)
     |> refute_issues()
+  end
+
+  test "it tracks imported Plug.Crypto arities for :only and :except and ignores def heads" do
+    """
+    defmodule OnlyArityOne do
+      import Plug.Crypto, only: [non_executable_binary_to_term: 1]
+
+      def ok_arity_two(bin), do: non_executable_binary_to_term(bin, [:safe])
+      def ok_pipe_two(bin), do: bin |> non_executable_binary_to_term([:safe])
+      def ok_capture_two, do: &non_executable_binary_to_term/2
+      def bad_arity_one(bin), do: non_executable_binary_to_term(bin)
+    end
+
+    defmodule ExceptArityOne do
+      import Plug.Crypto, except: [non_executable_binary_to_term: 1]
+
+      def non_executable_binary_to_term(bin) when is_binary(bin), do: bin
+      def ok_arity_one(bin), do: non_executable_binary_to_term(bin)
+      def bad_arity_two(bin), do: non_executable_binary_to_term(bin, [:safe])
+    end
+
+    defmodule DefaultArgCall do
+      def sneaky(bin \\\\ :erlang.binary_to_term(<<>>)), do: bin
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issues(3)
+    |> assert_issues_match([
+      %{line_no: 7, trigger: "non_executable_binary_to_term"},
+      %{line_no: 15, trigger: "non_executable_binary_to_term"},
+      %{line_no: 19, trigger: ":erlang.binary_to_term"}
+    ])
   end
 
   test "it reports apply/3 and Kernel.apply/3 targeting binary_to_term functions" do

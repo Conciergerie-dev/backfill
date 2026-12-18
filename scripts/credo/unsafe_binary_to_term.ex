@@ -16,7 +16,9 @@ defmodule Backfill.Credo.Check.Warning.UnsafeBinaryToTerm do
       """
     ]
 
-  @empty_scope %{aliases: %{}, imported_plug_crypto?: false}
+  @empty_scope %{aliases: %{}, imported_arities: MapSet.new()}
+  @all_arities MapSet.new([1, 2])
+  @def_kinds [:def, :defp, :defmacro, :defmacrop]
 
   @doc false
   @impl true
@@ -31,13 +33,19 @@ defmodule Backfill.Credo.Check.Warning.UnsafeBinaryToTerm do
     {nil, {ctx, scope}}
   end
 
+  defp walk({def_kind, _meta, [head | rest]}, {ctx, scope}) when def_kind in @def_kinds do
+    {[def_head_children(head), rest], {ctx, scope}}
+  end
+
   defp walk({:alias, _meta, args} = ast, {ctx, scope}) do
     {ast, {ctx, %{scope | aliases: update_aliases(args, scope.aliases)}}}
   end
 
   defp walk({:import, _meta, args} = ast, {ctx, scope}) do
-    imported? = scope.imported_plug_crypto? or imports_non_executable?(args, scope.aliases)
-    {ast, {ctx, %{scope | imported_plug_crypto?: imported?}}}
+    arities =
+      MapSet.union(scope.imported_arities, imported_non_executable_arities(args, scope.aliases))
+
+    {ast, {ctx, %{scope | imported_arities: arities}}}
   end
 
   defp walk({:&, _meta, [{:/, _, [target, arity]}]}, {ctx, scope}) when arity in [1, 2] do
@@ -50,13 +58,13 @@ defmodule Backfill.Credo.Check.Warning.UnsafeBinaryToTerm do
     end
   end
 
-  defp walk({:|>, _pipe_meta, [lhs, rhs]} = ast, {ctx, scope}) do
+  defp walk({:|>, _pipe_meta, [lhs, rhs]}, {ctx, scope}) do
     case forbidden_pipe_rhs(rhs, scope) do
       {call_label, trigger, meta, args} ->
         {[lhs, args], {put_issue(ctx, issue_for(ctx, meta, call_label, trigger)), scope}}
 
       nil ->
-        {ast, {ctx, scope}}
+        {[lhs, pipe_rhs_args(rhs)], {ctx, scope}}
     end
   end
 
@@ -97,8 +105,10 @@ defmodule Backfill.Credo.Check.Warning.UnsafeBinaryToTerm do
 
   defp walk({:non_executable_binary_to_term, meta, args} = ast, {ctx, scope})
        when is_list(args) and length(args) in [1, 2] do
-    if scope.imported_plug_crypto? do
-      call_label = "Plug.Crypto.non_executable_binary_to_term/#{length(args)}"
+    arity = length(args)
+
+    if MapSet.member?(scope.imported_arities, arity) do
+      call_label = "Plug.Crypto.non_executable_binary_to_term/#{arity}"
 
       {args,
        {put_issue(ctx, issue_for(ctx, meta, call_label, "non_executable_binary_to_term")), scope}}
@@ -109,6 +119,14 @@ defmodule Backfill.Credo.Check.Warning.UnsafeBinaryToTerm do
 
   defp walk(ast, acc), do: {ast, acc}
 
+  defp def_head_children({:when, _, [call, guard]}), do: [def_head_children(call), guard]
+  defp def_head_children({_name, _, args}) when is_list(args), do: args
+  defp def_head_children(_other), do: []
+
+  defp pipe_rhs_args({{:., _, _}, _, args}) when is_list(args), do: args
+  defp pipe_rhs_args({fun, _, args}) when is_atom(fun) and is_list(args), do: args
+  defp pipe_rhs_args(other), do: other
+
   defp forbidden_capture({{:., _, call}, meta, []}, arity, scope) do
     case forbidden_call(call, arity, scope.aliases) do
       {call_label, trigger} -> {call_label, trigger, meta}
@@ -116,10 +134,11 @@ defmodule Backfill.Credo.Check.Warning.UnsafeBinaryToTerm do
     end
   end
 
-  defp forbidden_capture({:non_executable_binary_to_term, meta, nil}, arity, %{
-         imported_plug_crypto?: true
-       }) do
-    {"Plug.Crypto.non_executable_binary_to_term/#{arity}", "non_executable_binary_to_term", meta}
+  defp forbidden_capture({:non_executable_binary_to_term, meta, nil}, arity, scope) do
+    if MapSet.member?(scope.imported_arities, arity) do
+      {"Plug.Crypto.non_executable_binary_to_term/#{arity}", "non_executable_binary_to_term",
+       meta}
+    end
   end
 
   defp forbidden_capture(_target, _arity, _scope), do: nil
@@ -131,12 +150,14 @@ defmodule Backfill.Credo.Check.Warning.UnsafeBinaryToTerm do
     end
   end
 
-  defp forbidden_pipe_rhs({:non_executable_binary_to_term, meta, args}, %{
-         imported_plug_crypto?: true
-       })
+  defp forbidden_pipe_rhs({:non_executable_binary_to_term, meta, args}, scope)
        when is_list(args) and length(args) in [0, 1] do
-    {"Plug.Crypto.non_executable_binary_to_term/#{length(args) + 1}",
-     "non_executable_binary_to_term", meta, args}
+    arity = length(args) + 1
+
+    if MapSet.member?(scope.imported_arities, arity) do
+      {"Plug.Crypto.non_executable_binary_to_term/#{arity}", "non_executable_binary_to_term",
+       meta, args}
+    end
   end
 
   defp forbidden_pipe_rhs(_rhs, _scope), do: nil
@@ -175,31 +196,41 @@ defmodule Backfill.Credo.Check.Warning.UnsafeBinaryToTerm do
 
   defp set_alias(aliases, key, _target), do: Map.delete(aliases, key)
 
-  defp imports_non_executable?([mod_ast], aliases), do: plug_crypto_ast?(mod_ast, aliases)
-
-  defp imports_non_executable?([mod_ast, opts], aliases) when is_list(opts) do
-    plug_crypto_ast?(mod_ast, aliases) and import_includes_function?(opts)
+  defp imported_non_executable_arities([mod_ast], aliases) do
+    if plug_crypto_ast?(mod_ast, aliases), do: @all_arities, else: MapSet.new()
   end
 
-  defp imports_non_executable?(_args, _aliases), do: false
+  defp imported_non_executable_arities([mod_ast, opts], aliases) when is_list(opts) do
+    if plug_crypto_ast?(mod_ast, aliases) do
+      arities_from_import_opts(opts)
+    else
+      MapSet.new()
+    end
+  end
 
-  defp import_includes_function?(opts) do
+  defp imported_non_executable_arities(_args, _aliases), do: MapSet.new()
+
+  defp arities_from_import_opts(opts) do
     case Keyword.fetch(opts, :only) do
       {:ok, only} when is_list(only) ->
-        Enum.any?(only, &match?({:non_executable_binary_to_term, arity} when arity in [1, 2], &1))
+        for {:non_executable_binary_to_term, arity} when arity in [1, 2] <- only,
+            into: MapSet.new(),
+            do: arity
 
       {:ok, :functions} ->
-        true
+        @all_arities
 
       {:ok, _} ->
-        false
+        MapSet.new()
 
       :error ->
-        except = Keyword.get(opts, :except, [])
+        excluded =
+          for {:non_executable_binary_to_term, arity} when arity in [1, 2] <-
+                List.wrap(Keyword.get(opts, :except, [])),
+              into: MapSet.new(),
+              do: arity
 
-        not (is_list(except) and
-               {:non_executable_binary_to_term, 1} in except and
-               {:non_executable_binary_to_term, 2} in except)
+        MapSet.difference(@all_arities, excluded)
     end
   end
 

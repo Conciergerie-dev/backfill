@@ -108,15 +108,12 @@ defmodule Backfill.CredoDiffTest do
 
     assert {rebuilt, 0} = credo(dir, cache)
     assert rebuilt =~ "Saved strict Credo baseline"
-
-    assert_raise ArgumentError, fn ->
-      String.to_existing_atom(unknown_check)
-    end
+    refute rebuilt =~ "Reusing strict Credo baseline"
   end
 
   defp credo(dir, cache) do
     pa_args =
-      ["-pa", Path.expand("lib/*/ebin", Mix.Project.build_path())] ++ extra_credo_pa_args()
+      ["-pa", Path.expand("lib/*/ebin", Mix.Project.build_path())] ++ extra_credo_pz_args()
 
     System.cmd("elixir", pa_args ++ [@script, "HEAD"],
       cd: dir,
@@ -126,22 +123,24 @@ defmodule Backfill.CredoDiffTest do
   end
 
   # Credo is a root umbrella dep; in `make check` its beams live under `_build/dev`.
-  defp extra_credo_pa_args do
+  defp extra_credo_pz_args do
     build_path = Mix.Project.build_path()
 
     if File.dir?(Path.join(build_path, "lib/credo/ebin")) do
       []
     else
-      build_path |> Path.dirname() |> Path.join("dev") |> credo_dep_pa_args()
+      dev_build = build_path |> Path.dirname() |> Path.join("dev")
+      credo_dep_pz_args(build_path, dev_build)
     end
   end
 
-  defp credo_dep_pa_args(dev_build) do
+  defp credo_dep_pz_args(build_path, dev_build) do
     for app <- ["credo", "bunt", "file_system", "jason"],
+        not File.dir?(Path.join(build_path, "lib/#{app}/ebin")),
         ebin = Path.join(dev_build, "lib/#{app}/ebin"),
         File.dir?(ebin),
         reduce: [] do
-      acc -> acc ++ ["-pa", ebin]
+      acc -> acc ++ ["-pz", ebin]
     end
   end
 

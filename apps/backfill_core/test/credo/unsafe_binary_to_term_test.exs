@@ -404,4 +404,69 @@ defmodule Backfill.Credo.Check.Warning.UnsafeBinaryToTermTest do
       %{line_no: 6, trigger: "apply"}
     ])
   end
+
+  test "it reports forbidden calls inside piped anonymous functions, captures, and dynamic receivers" do
+    """
+    defmodule Sample do
+      def a(bin), do: bin |> (&:erlang.binary_to_term/1).()
+      def b(bin), do: bin |> (fn x -> :erlang.binary_to_term(x) end).()
+      def c(bin), do: 1 |> foo(:erlang.binary_to_term(bin)).bar()
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issues(3)
+    |> assert_issues_match([
+      %{line_no: 2, trigger: ":erlang.binary_to_term"},
+      %{line_no: 3, trigger: ":erlang.binary_to_term"},
+      %{line_no: 4, trigger: ":erlang.binary_to_term"}
+    ])
+  end
+
+  test "it isolates function-local aliases and imports from subsequent functions" do
+    """
+    defmodule AliasScope do
+      alias Plug.Crypto
+
+      def local_shadow(bin) do
+        alias Other.Crypto
+        Crypto.non_executable_binary_to_term(bin)
+      end
+
+      def still_plug_crypto(bin), do: Crypto.non_executable_binary_to_term(bin)
+    end
+
+    defmodule ImportScope do
+      def local_import(bin) do
+        import Plug.Crypto
+        non_executable_binary_to_term(bin)
+      end
+
+      def local_helper(bin), do: non_executable_binary_to_term(bin)
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issues(2)
+    |> assert_issues_match([
+      %{line_no: 9, trigger: "Crypto.non_executable_binary_to_term"},
+      %{line_no: 15, trigger: "non_executable_binary_to_term"}
+    ])
+  end
+
+  test "it reports forbidden calls inside capture expressions dividing by 1 or 2" do
+    """
+    defmodule Sample do
+      def half, do: &(:erlang.binary_to_term(&1) / 2)
+      def whole, do: &(Plug.Crypto.non_executable_binary_to_term(&1) / 1)
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issues(2)
+    |> assert_issues_match([
+      %{line_no: 2, trigger: ":erlang.binary_to_term"},
+      %{line_no: 3, trigger: "Plug.Crypto.non_executable_binary_to_term"}
+    ])
+  end
 end

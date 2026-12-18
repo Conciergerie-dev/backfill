@@ -34,7 +34,10 @@ defmodule Backfill.Credo.Check.Warning.UnsafeBinaryToTerm do
   end
 
   defp walk({def_kind, _meta, [head | rest]}, {ctx, scope}) when def_kind in @def_kinds do
-    {[def_head_children(head), rest], {ctx, scope}}
+    {ctx, _inner_scope} =
+      Credo.Code.prewalk([def_head_children(head), rest], &walk/2, {ctx, scope})
+
+    {nil, {ctx, scope}}
   end
 
   defp walk({:alias, _meta, args} = ast, {ctx, scope}) do
@@ -54,7 +57,7 @@ defmodule Backfill.Credo.Check.Warning.UnsafeBinaryToTerm do
         {nil, {put_issue(ctx, issue_for(ctx, meta, call_label, trigger)), scope}}
 
       nil ->
-        {nil, {ctx, scope}}
+        {[target], {ctx, scope}}
     end
   end
 
@@ -123,7 +126,7 @@ defmodule Backfill.Credo.Check.Warning.UnsafeBinaryToTerm do
   defp def_head_children({_name, _, args}) when is_list(args), do: args
   defp def_head_children(_other), do: []
 
-  defp pipe_rhs_args({{:., _, _}, _, args}) when is_list(args), do: args
+  defp pipe_rhs_args({{:., _, dot_args}, _, args}) when is_list(args), do: [dot_args, args]
   defp pipe_rhs_args({fun, _, args}) when is_atom(fun) and is_list(args), do: args
   defp pipe_rhs_args(other), do: other
 

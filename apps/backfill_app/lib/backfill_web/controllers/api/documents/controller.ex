@@ -120,23 +120,33 @@ defmodule BackfillWeb.Api.Documents.Controller do
     do: {:error, {:invalid_payload, %{"external_reference" => ["is required"]}}}
 
   @doc "GET /v1/documents/:id/content: the file of a Qonto attachment, under its original name"
+  # Bearer API (no cookie); MIME allowlisted, nosniff, always an attachment, sanitized filename.
+  # sobelow_skip ["XSS.ContentType", "XSS.SendResp"]
   def content(conn, %{"id" => id}) do
-    tenant = conn.assigns.current_tenant
+    case read_content(conn.assigns.current_tenant, id) do
+      {:ok, %{filename: filename, content_type: content_type, data: data}} ->
+        # Same headers as attachment downloads: never rendered inline by a browser.
+        conn
+        |> put_resp_content_type(DownloadHeaders.content_type(content_type), nil)
+        |> put_resp_header("x-content-type-options", "nosniff")
+        |> put_resp_header(
+          "content-disposition",
+          DownloadHeaders.content_disposition("attachment", filename)
+        )
+        |> send_resp(:ok, data)
 
+      :error ->
+        error(conn, :not_found, "not_found", "Document not found")
+    end
+  end
+
+  defp read_content(tenant, id) do
     with %{storage_path: path} = upload when is_binary(path) <-
            QontoAttachments.get(tenant.id, id),
-         {:ok, body} <- Storage.get_upload(path) do
-      # Same headers as attachment downloads: never rendered inline by a browser.
-      conn
-      |> put_resp_content_type(DownloadHeaders.content_type(upload.content_type), nil)
-      |> put_resp_header("x-content-type-options", "nosniff")
-      |> put_resp_header(
-        "content-disposition",
-        DownloadHeaders.content_disposition("attachment", upload.filename)
-      )
-      |> send_resp(200, body)
+         {:ok, data} <- Storage.get_upload(path) do
+      {:ok, %{filename: upload.filename, content_type: upload.content_type, data: data}}
     else
-      _missing -> error(conn, :not_found, "not_found", "Document not found")
+      _missing -> :error
     end
   end
 

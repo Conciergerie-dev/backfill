@@ -1,4 +1,2 @@
 Config.CSRF: Missing CSRF Protections,lib/backfill_web/router.ex:103,454CADD
 Config.CSRF: Missing CSRF Protections,lib/backfill_web/router.ex:87,4CDA1E5
-XSS.SendResp: XSS in `send_resp`,lib/backfill_web/controllers/api/documents/controller.ex:137,135BF60
-XSS.ContentType: XSS in `put_resp_content_type`,lib/backfill_web/controllers/api/documents/controller.ex:131,4B4BD95

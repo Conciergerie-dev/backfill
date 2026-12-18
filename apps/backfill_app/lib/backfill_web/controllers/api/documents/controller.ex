@@ -119,7 +119,7 @@ defmodule BackfillWeb.Api.Documents.Controller do
   def index(_conn, _params),
     do: {:error, {:invalid_payload, %{"external_reference" => ["is required"]}}}
 
-  @doc "GET /v1/documents/:id/content: the file of a Qonto attachment"
+  @doc "GET /v1/documents/:id/content: the file of a Qonto attachment, under its original name"
   def content(conn, %{"id" => id}) do
     tenant = conn.assigns.current_tenant
 
@@ -130,7 +130,10 @@ defmodule BackfillWeb.Api.Documents.Controller do
       conn
       |> put_resp_content_type(DownloadHeaders.content_type(upload.content_type), nil)
       |> put_resp_header("x-content-type-options", "nosniff")
-      |> put_resp_header("content-disposition", "attachment")
+      |> put_resp_header(
+        "content-disposition",
+        DownloadHeaders.content_disposition("attachment", upload.filename)
+      )
       |> send_resp(200, body)
     else
       _missing -> error(conn, :not_found, "not_found", "Document not found")

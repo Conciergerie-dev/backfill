@@ -166,7 +166,11 @@ defmodule BackfillWeb.Api.Documents.ControllerTest do
       conn = build_conn() |> bearer_auth(client) |> get("/v1/documents/#{id}/content")
       assert response(conn, 200) == "%PDF-1.4\nFacture\n"
       assert ["application/pdf" <> _] = get_resp_header(conn, "content-type")
-      assert get_resp_header(conn, "content-disposition") == ["attachment"]
+
+      assert get_resp_header(conn, "content-disposition") == [
+               ~s(attachment; filename="facture.pdf"; filename*=UTF-8''facture.pdf)
+             ]
+
       assert get_resp_header(conn, "x-content-type-options") == ["nosniff"]
 
       other = api_client_fixture(%{scopes: ["documents:write"]})

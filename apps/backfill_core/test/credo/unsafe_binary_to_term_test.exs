@@ -469,4 +469,34 @@ defmodule Backfill.Credo.Check.Warning.UnsafeBinaryToTermTest do
       %{line_no: 3, trigger: "Plug.Crypto.non_executable_binary_to_term"}
     ])
   end
+
+  test "it handles alias directives with warn: false and multiple options" do
+    """
+    defmodule WarnFalseAliases do
+      alias Plug.Crypto, warn: false
+      alias Plug.Crypto, as: PC, warn: false
+
+      def a(bin), do: Crypto.non_executable_binary_to_term(bin)
+      def b(bin), do: PC.non_executable_binary_to_term(bin)
+
+      alias Other.Crypto, warn: false
+
+      def shadowed(bin), do: Crypto.non_executable_binary_to_term(bin)
+    end
+
+    defmodule MultiAliasWarnFalse do
+      alias Plug.{Crypto, MessageVerifier}, warn: false
+
+      def c(bin), do: Crypto.non_executable_binary_to_term(bin)
+    end
+    """
+    |> to_source_file()
+    |> run_check(UnsafeBinaryToTerm)
+    |> assert_issues(3)
+    |> assert_issues_match([
+      %{line_no: 5, trigger: "Crypto.non_executable_binary_to_term"},
+      %{line_no: 6, trigger: "PC.non_executable_binary_to_term"},
+      %{line_no: 16, trigger: "Crypto.non_executable_binary_to_term"}
+    ])
+  end
 end

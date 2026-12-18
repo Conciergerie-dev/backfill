@@ -126,7 +126,10 @@ defmodule Mix.Tasks.Schemas.Validate do
     end
   end
 
-  defp validate_schema_structure(name, schema) do
+  @doc """
+  Validates a decoded schema map against draft-07 requirements and contract drift.
+  """
+  def validate_schema_structure(name, schema) do
     errors = []
 
     # Check required schema fields
@@ -154,7 +157,7 @@ defmodule Mix.Tasks.Schemas.Validate do
     errors = validate_schema_resolution(schema, errors)
 
     errors =
-      case existing_generated_schema(name) do
+      case generated_schema_name(name) do
         {:ok, generated_name} ->
           validate_generated_artifact(generated_name, schema, errors)
 
@@ -165,11 +168,11 @@ defmodule Mix.Tasks.Schemas.Validate do
     errors
   end
 
-  defp existing_generated_schema(name) when is_binary(name) do
-    atom = String.to_existing_atom(name)
-    if SchemaArtifacts.generated?(atom), do: {:ok, atom}, else: :error
-  rescue
-    ArgumentError -> :error
+  defp generated_schema_name(name) when is_binary(name) do
+    case Enum.find(SchemaArtifacts.artifact_names(), &(Atom.to_string(&1) == name)) do
+      nil -> :error
+      atom -> {:ok, atom}
+    end
   end
 
   defp validate_schema_resolution(schema, errors) do

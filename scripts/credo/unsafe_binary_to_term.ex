@@ -165,13 +165,20 @@ defmodule Backfill.Credo.Check.Warning.UnsafeBinaryToTerm do
 
   defp forbidden_pipe_rhs(_rhs, _scope), do: nil
 
-  defp update_aliases([{:__aliases__, _, parts}], aliases) do
-    target = normalize_alias_parts(parts)
-    set_alias(aliases, [List.last(target)], target)
+  defp update_aliases([{:__aliases__, _, _parts} = alias_ast], aliases) do
+    update_aliases([alias_ast, []], aliases)
   end
 
-  defp update_aliases([{:__aliases__, _, parts}, [as: {:__aliases__, _, as_parts}]], aliases) do
-    set_alias(aliases, normalize_alias_parts(as_parts), normalize_alias_parts(parts))
+  defp update_aliases([{:__aliases__, _, parts}, opts], aliases) when is_list(opts) do
+    target = normalize_alias_parts(parts)
+
+    key =
+      case Keyword.get(opts, :as) do
+        {:__aliases__, _, as_parts} -> normalize_alias_parts(as_parts)
+        _ -> [List.last(target)]
+      end
+
+    set_alias(aliases, key, target)
   end
 
   defp update_aliases(
@@ -179,6 +186,20 @@ defmodule Backfill.Credo.Check.Warning.UnsafeBinaryToTerm do
          aliases
        )
        when is_list(sub_aliases) do
+    update_multi_aliases(prefix, sub_aliases, aliases)
+  end
+
+  defp update_aliases(
+         [{{:., _, [{:__aliases__, _, prefix}, :{}]}, _, sub_aliases}, opts],
+         aliases
+       )
+       when is_list(sub_aliases) and is_list(opts) do
+    update_multi_aliases(prefix, sub_aliases, aliases)
+  end
+
+  defp update_aliases(_args, aliases), do: aliases
+
+  defp update_multi_aliases(prefix, sub_aliases, aliases) do
     base = normalize_alias_parts(prefix)
 
     Enum.reduce(sub_aliases, aliases, fn
@@ -190,8 +211,6 @@ defmodule Backfill.Credo.Check.Warning.UnsafeBinaryToTerm do
         acc
     end)
   end
-
-  defp update_aliases(_args, aliases), do: aliases
 
   defp set_alias(aliases, key, target) when target in [[:Plug], [:Plug, :Crypto]] do
     Map.put(aliases, key, target)

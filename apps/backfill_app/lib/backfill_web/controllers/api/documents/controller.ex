@@ -306,6 +306,42 @@ defmodule BackfillWeb.Api.Documents.Controller do
     )
   end
 
+  defp render_approval_error(conn, :api_connection_required) do
+    error(
+      conn,
+      :unprocessable_entity,
+      "api_connection_required",
+      "Workspace API connection is not configured."
+    )
+  end
+
+  defp render_approval_error(conn, :bank_posting_attempt_missing) do
+    error(
+      conn,
+      :unprocessable_entity,
+      "bank_posting_attempt_missing",
+      "Bank posting attempt metadata is missing."
+    )
+  end
+
+  defp render_approval_error(conn, :document_approval_target_changed) do
+    error(
+      conn,
+      :conflict,
+      "document_approval_target_changed",
+      "The linked bank transaction or target record changed during approval."
+    )
+  end
+
+  defp render_approval_error(conn, :document_approval_task_terminal) do
+    error(
+      conn,
+      :conflict,
+      "document_approval_task_terminal",
+      "This document review task is no longer open."
+    )
+  end
+
   defp render_approval_error(conn, :forbidden) do
     error(conn, :forbidden, "forbidden", "This endpoint requires the documents:write scope")
   end

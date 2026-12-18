@@ -432,6 +432,91 @@ defmodule Backfill.Finance.BankMatchedBillPostTest do
 
     assert posted.status == :posted
     assert posted.vendor_id == vendor.id
+
+    # Also verify single post/3 with a second non-UUID vendor source_id bill and colliding source_id in another system
+    _other_system_vendor = create_vendor!(context, "Colliding Vendor", "ext-vendor-88", "xero")
+
+    {:ok, txn2} =
+      Banking.ingest_bank_transaction(
+        %{
+          tenant_id: context.tenant.id,
+          bank_account_id: context.bank_account.id,
+          canonical: %{
+            "source_system" => "qonto",
+            "source_id" => "qonto-ext-vendor-88-single",
+            "amount" => Decimal.new("-44.00"),
+            "currency" => "EUR",
+            "posted_at" => ~U[2026-12-01 12:00:00Z],
+            "description" => "External Vendor 2",
+            "merchant_name" => "External Vendor",
+            "transaction_type" => "expense"
+          }
+        },
+        tenant: context.tenant.id,
+        authorize?: false
+      )
+
+    {:ok, %{document_id: bill2_id}} =
+      VendorBillWorkflow.process(
+        context.tenant,
+        %{
+          "source_system" => "ui",
+          "source_id" => "ext-bill-88-single",
+          "connection_id" => ConnectionDefaults.ensure_api_connection_id!(context.tenant),
+          "vendor_id" => vendor.source_id,
+          "vendor_name" => vendor.name,
+          "currency" => "EUR",
+          "bill_date" => "2026-12-01",
+          "due_date" => "2026-12-31",
+          "total_amount" => "44.00",
+          "subtotal" => "44.00",
+          "tax_amount" => "0.00",
+          "approval_status" => "draft",
+          "lines" => [
+            %{
+              "line_key" => "l1",
+              "description" => "External service 2",
+              "amount" => "44.00",
+              "account_id" => context.expense_account.id
+            }
+          ]
+        },
+        actor: context.actor,
+        actor_provenance: [
+          surface: :ui,
+          action: :create,
+          idempotency_key: "create-ext-bill-88-single",
+          idempotency_scope: "vendor_bill:ui:create",
+          executor_id: "test/create"
+        ],
+        quarantine?: false,
+        reactor_async?: false,
+        workflow_tracking?: false
+      )
+
+    assert :ok =
+             Repo.with_tenant(context.tenant.id, fn ->
+               QontoMatch.link_pending_bank_transaction(
+                 context.tenant.id,
+                 txn2,
+                 bill2_id,
+                 context.actor
+               )
+             end)
+
+    txn2_linked =
+      Banking.get_bank_transaction!(txn2.id, tenant: context.tenant.id, authorize?: false)
+
+    assert txn2_linked.vendor_id == vendor.id
+
+    assert {:ok, %{bank_transaction: posted2, linked_document: %BillPayment{}}} =
+             BankTransactionMutationService.post(txn2_linked, context.tenant,
+               actor: context.actor,
+               surface: :ui
+             )
+
+    assert posted2.status == :posted
+    assert posted2.vendor_id == vendor.id
   end
 
   test "BillMatcher.suggest_matches/3 returns matched bill even when merchant/description contains transfer (e.g. WeTransfer)",

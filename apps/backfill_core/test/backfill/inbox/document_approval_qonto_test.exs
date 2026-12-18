@@ -842,25 +842,33 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
                  @ui_request
                )
 
-      # 2) Qonto task with tampered completion digest must not short-circuit as {:ok, ...}
+      # 2) Same-kind (:vendor_bill -> :vendor_bill) Qonto retry with tampered completion digest must fail
       txn = create_bank_txn!(context, "-33.00", "EUR", "expense")
-      post_expense!(context, txn)
 
       {task_qonto, _upload_qonto} =
         qonto_document_task!(context.tenant, invoice(%{"total_amount" => 33.0}), txn)
 
-      assert {:ok, %{document_id: _expense_id}} =
+      qonto_bill_payload = %{
+        "vendor_name" => "OVH",
+        "currency" => "EUR",
+        "total_amount" => "33.00",
+        "bill_date" => "2026-12-01",
+        "lines" => [
+          %{
+            "line_key" => "l1",
+            "description" => "OVH",
+            "amount" => "33.00",
+            "account_id" => context.expense_account.id
+          }
+        ]
+      }
+
+      assert {:ok, %{document_id: _bill_id, qonto_action: :linked_pending}} =
                DocumentApproval.approve(
                  context.tenant,
                  task_qonto.id,
                  :vendor_bill,
-                 %{
-                   "vendor_name" => "OVH",
-                   "currency" => "EUR",
-                   "total_amount" => "33.00",
-                   "bill_date" => "2026-12-01",
-                   "lines" => []
-                 },
+                 qonto_bill_payload,
                  context.ui_actor,
                  @ui_request
                )
@@ -872,18 +880,12 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
         )
       end)
 
-      assert {:error, _reason} =
+      assert {:error, :document_approval_target_changed} =
                DocumentApproval.approve(
                  context.tenant,
                  task_qonto.id,
                  :vendor_bill,
-                 %{
-                   "vendor_name" => "OVH",
-                   "currency" => "EUR",
-                   "total_amount" => "33.00",
-                   "bill_date" => "2026-12-01",
-                   "lines" => []
-                 },
+                 qonto_bill_payload,
                  context.ui_actor,
                  @ui_request
                )

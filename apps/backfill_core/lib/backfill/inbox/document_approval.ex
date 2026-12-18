@@ -523,12 +523,11 @@ defmodule Backfill.Inbox.DocumentApproval do
       vendor: nil,
       proof: ctx.proof,
       command_key: command_key(ctx.task, :vendor_bill, ctx.verified.authority),
+      verified: ctx.verified,
       provenance: [],
       extra: [proof: ctx.proof]
     }
   end
-
-  defp ui_completion(task, actor, verified \\ nil)
 
   defp ui_completion(
          %Task{status: :resolved, resolution_type: :completed, metadata: metadata} = task,
@@ -557,12 +556,12 @@ defmodule Backfill.Inbox.DocumentApproval do
 
   defp valid_completion_envelope?(_other), do: false
 
-  defp completion_authority_matches?(_task, _kind, _state, nil), do: true
-
-  defp completion_authority_matches?(task, kind, state, verified) do
-    expected_key = command_key(task, completion_kind_atom(kind), verified.authority)
+  defp completion_authority_matches?(task, kind, state, %{authority: authority}) do
+    expected_key = command_key(task, completion_kind_atom(kind), authority)
     state["command_key_digest"] == CanonicalJSON.sha256(%{"command_key" => expected_key})
   end
+
+  defp completion_authority_matches?(_task, _kind, _state, _verified), do: false
 
   defp attach_to_existing_expense(
          tenant_id,
@@ -918,20 +917,22 @@ defmodule Backfill.Inbox.DocumentApproval do
 
   defp api_completion(%Task{status: :resolved, metadata: metadata} = task, actor) do
     approval = Map.get(metadata || %{}, "api_approval") || %{}
-    completion = get_in(metadata || %{}, [@completion_key, "state"]) || %{}
-    kind = completion["document_kind"]
 
-    if approval["api_client_id"] == actor.api_client_id and
-         kind in ["vendor_bill", "expense"] and
-         completed_record?(task.tenant_id, completion_kind_atom(kind), completion["document_id"]),
-       do:
-         {:ok,
-          %{
-            document_id: completion["document_id"],
-            record_type: kind,
-            merged: approval["merged"] == true
-          }},
-       else: :none
+    with %{"state" => %{"document_kind" => kind, "document_id" => doc_id}} = completion <-
+           Map.get(metadata || %{}, @completion_key),
+         true <- valid_completion_envelope?(completion),
+         true <- approval["api_client_id"] == actor.api_client_id,
+         true <- kind in ["vendor_bill", "expense"],
+         true <- completed_record?(task.tenant_id, completion_kind_atom(kind), doc_id) do
+      {:ok,
+       %{
+         document_id: doc_id,
+         record_type: kind,
+         merged: approval["merged"] == true
+       }}
+    else
+      _other -> :none
+    end
   end
 
   defp api_completion(_task, _actor), do: :none
@@ -1002,18 +1003,25 @@ defmodule Backfill.Inbox.DocumentApproval do
 
   # The UI surface rewrites source_id, so a retry finds its record through the completion state.
   defp direct_target(tenant, task, kind, payload, actor, command_key) do
-    completion = get_in(task.metadata || %{}, [@completion_key, "state"]) || %{}
+    if task.status in [:open, :in_progress] do
+      create_direct(tenant, task, kind, payload, actor, command_key)
+    else
+      verify_direct_completion_target(tenant.id, task, kind, command_key)
+    end
+  end
 
-    cond do
-      task.status in [:open, :in_progress] ->
-        create_direct(tenant, task, kind, payload, actor, command_key)
+  defp verify_direct_completion_target(tenant_id, task, kind, command_key) do
+    expected_digest = CanonicalJSON.sha256(%{"command_key" => command_key})
 
-      completion["document_kind"] == Atom.to_string(kind) and
-          completed_record?(tenant.id, kind, completion["document_id"]) ->
-        {:ok, %{document_id: completion["document_id"]}}
-
-      true ->
-        {:error, :document_approval_target_changed}
+    with %{"state" => %{"document_kind" => doc_kind, "document_id" => doc_id} = state} = env <-
+           Map.get(task.metadata || %{}, @completion_key),
+         true <- valid_completion_envelope?(env),
+         true <- doc_kind == Atom.to_string(kind),
+         true <- state["command_key_digest"] == expected_digest,
+         true <- completed_record?(tenant_id, kind, doc_id) do
+      {:ok, %{document_id: doc_id}}
+    else
+      _other -> {:error, :document_approval_target_changed}
     end
   end
 
@@ -1896,7 +1904,7 @@ defmodule Backfill.Inbox.DocumentApproval do
   end
 
   defp check_fresh_task_and_txn(%Task{status: :resolved} = task, ctx) do
-    case existing_completion(task, ctx.surface, ctx.actor) do
+    case existing_completion(task, ctx) do
       {:ok, result} -> {:already_completed, result}
       :none -> {:error, :document_approval_task_terminal}
     end
@@ -1930,12 +1938,14 @@ defmodule Backfill.Inbox.DocumentApproval do
     end
   end
 
-  defp existing_completion(task, :api, actor), do: api_completion(task, actor)
-  defp existing_completion(task, _surface, actor), do: ui_completion(task, actor)
+  defp existing_completion(task, %{surface: :api, actor: actor}), do: api_completion(task, actor)
+
+  defp existing_completion(task, %{actor: actor, verified: verified}),
+    do: ui_completion(task, actor, verified)
 
   defp run_vat_switch_steps(%{tenant: tenant, actor: actor, txn: txn} = ctx) do
     with {:ok, payload} <- prepare_vat_switch_payload(ctx),
-         :ok <- preflight_vat_switch(tenant, txn, payload, actor),
+         :ok <- preflight_vat_switch(tenant, txn, payload),
          {:ok, %{bank_transaction: unposted_txn}} <-
            BankTransactionMutationService.unpost(txn, tenant,
              actor: actor,
@@ -1958,7 +1968,7 @@ defmodule Backfill.Inbox.DocumentApproval do
              tenant,
              actor: actor,
              surface: ctx.surface,
-             categorization: vat_switch_categorization(tenant.id, posted_bill.vendor_id),
+             categorization: vat_switch_categorization(tenant.id, posted_bill),
              executor_id: "Backfill.Inbox.DocumentApproval/qonto_vat_switch/apply"
            ),
          :ok <- resolve_vat_switch_task(ctx, posted_bill.id) do
@@ -1972,8 +1982,11 @@ defmodule Backfill.Inbox.DocumentApproval do
     end
   end
 
-  defp vat_switch_categorization(tenant_id, vendor_ref) do
-    case QontoMatch.resolve_vendor_uuid(tenant_id, vendor_ref) do
+  defp vat_switch_categorization(tenant_id, %VendorBill{} = bill) do
+    case QontoMatch.resolve_vendor_uuid(tenant_id, bill.vendor_id,
+           source_system: bill.source_system,
+           connection_id: bill.connection_id
+         ) do
       uuid when is_binary(uuid) -> %{"transaction_type" => "bill_payment", "vendor_id" => uuid}
       nil -> %{"transaction_type" => "bill_payment"}
     end
@@ -1994,21 +2007,14 @@ defmodule Backfill.Inbox.DocumentApproval do
 
   defp prepare_vat_switch_payload(%{payload: payload}), do: {:ok, payload}
 
-  defp preflight_vat_switch(tenant, txn, payload, actor) do
+  defp preflight_vat_switch(tenant, txn, payload) do
     lines = Map.get(payload, "lines", [])
     opts = vat_switch_preflight_opts(payload)
 
     with :ok <- verify_unpostable_txn(tenant.id, txn),
          {:ok, _conn_id} <- ConnectionDefaults.api_connection_id(tenant),
-         :ok <- verify_vat_switch_bill_inputs(tenant.id, payload, lines),
-         :ok <- ensure_vat_account_when_postable(tenant, actor, lines, payload, opts) do
-      VendorBillAutoPost.preflight_for_new_bill(
-        tenant,
-        lines,
-        payload["tax_amount"],
-        payload["currency"],
-        opts
-      )
+         :ok <- verify_vat_switch_bill_inputs(tenant.id, payload, lines) do
+      preflight_bill_with_recoverable_account(tenant, lines, payload, opts)
     end
   end
 
@@ -2019,8 +2025,8 @@ defmodule Backfill.Inbox.DocumentApproval do
     ]
   end
 
-  defp ensure_vat_account_when_postable(tenant, actor, lines, payload, opts) do
-    # Check approval mode first so refusing :vendor_bill_approval_required does not create 44566.
+  # Only provision 44566 when it is the sole missing posting slot so rejected preflights have no side effects.
+  defp preflight_bill_with_recoverable_account(tenant, lines, payload, opts) do
     case VendorBillAutoPost.preflight_for_new_bill(
            tenant,
            lines,
@@ -2028,17 +2034,19 @@ defmodule Backfill.Inbox.DocumentApproval do
            payload["currency"],
            opts
          ) do
-      {:error, :vendor_bill_approval_required} = err ->
-        err
+      {:error, {:missing_posting_slots, ["tax_recoverable"]}} ->
+        _ = VatAccounts.ensure(tenant.id, "tax_recoverable", Actor.system())
 
-      {:error, :vat_deduction_unset} = err ->
-        err
+        VendorBillAutoPost.preflight_for_new_bill(
+          tenant,
+          lines,
+          payload["tax_amount"],
+          payload["currency"],
+          opts
+        )
 
-      {:error, :bill_payment_allocation_valuation_unsupported} = err ->
-        err
-
-      _ok_or_missing_slot ->
-        VatAccounts.ensure_for_purchase(tenant, actor, lines)
+      other ->
+        other
     end
   end
 

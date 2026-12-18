@@ -379,15 +379,16 @@ defmodule Backfill.Finance.VendorBillAutoPost do
     lines
     |> List.wrap()
     |> Enum.any?(fn line ->
-      amount = line["tax_amount"] || line[:tax_amount] || line["amount"] || line[:amount]
-      tax_line?(line) and non_zero?(amount)
+      tax_line?(line) and
+        (non_zero?(line["amount"] || line[:amount]) or
+           non_zero?(line["tax_amount"] || line[:tax_amount]))
     end)
   end
 
   defp header_outside_lines?(lines, tax_amount, total_amount) do
     charges = Enum.reject(List.wrap(lines), &tax_line?/1)
 
-    with true <- charges != [] and non_zero?(tax_amount),
+    with true <- charges != [] and positive_decimal?(tax_amount),
          {:ok, header_tax} <- Decimal.cast(tax_amount),
          {:ok, total} <- Decimal.cast(total_amount) do
       charges
@@ -395,6 +396,15 @@ defmodule Backfill.Finance.VendorBillAutoPost do
       |> Decimal.equal?(total)
     else
       _other -> false
+    end
+  end
+
+  defp positive_decimal?(nil), do: false
+
+  defp positive_decimal?(amount) do
+    case Decimal.cast(amount) do
+      {:ok, decimal} -> Decimal.positive?(decimal)
+      :error -> false
     end
   end
 

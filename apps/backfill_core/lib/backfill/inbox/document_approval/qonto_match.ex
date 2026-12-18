@@ -389,7 +389,11 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
   end
 
   defp persist_pending_bill_link(tenant_id, txn, bill, actor) do
-    vendor_uuid = resolve_vendor_uuid(tenant_id, bill.vendor_id)
+    vendor_uuid =
+      resolve_vendor_uuid(tenant_id, bill.vendor_id,
+        source_system: bill.source_system,
+        connection_id: bill.connection_id
+      )
 
     metadata =
       (txn.metadata || %{})
@@ -418,26 +422,49 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
   end
 
   @doc "Resolves a vendor reference (UUID or source_id) to the tenant's Vendor UUID, or nil."
-  @spec resolve_vendor_uuid(Ecto.UUID.t(), String.t() | nil) :: Ecto.UUID.t() | nil
-  def resolve_vendor_uuid(_tenant_id, nil), do: nil
+  @spec resolve_vendor_uuid(Ecto.UUID.t(), String.t() | nil, keyword()) :: Ecto.UUID.t() | nil
+  def resolve_vendor_uuid(tenant_id, vendor_ref, opts \\ [])
 
-  def resolve_vendor_uuid(tenant_id, vendor_ref) when is_binary(vendor_ref) do
+  def resolve_vendor_uuid(_tenant_id, ref, _opts) when ref in [nil, ""], do: nil
+
+  def resolve_vendor_uuid(tenant_id, vendor_ref, opts) when is_binary(vendor_ref) do
     case Ecto.UUID.cast(vendor_ref) do
-      {:ok, uuid} ->
-        uuid
-
-      :error ->
-        Repo.with_tenant(tenant_id, fn ->
-          Vendor
-          |> where([v], v.tenant_id == ^tenant_id and v.source_id == ^vendor_ref)
-          |> select([v], v.id)
-          |> limit(1)
-          |> Repo.one()
-        end)
+      {:ok, uuid} -> uuid
+      :error -> lookup_vendor_uuid_by_source(tenant_id, vendor_ref, opts)
     end
   end
 
-  def resolve_vendor_uuid(_tenant_id, _vendor_ref), do: nil
+  def resolve_vendor_uuid(_tenant_id, _vendor_ref, _opts), do: nil
+
+  defp lookup_vendor_uuid_by_source(tenant_id, source_id, opts) do
+    Repo.with_tenant(tenant_id, fn ->
+      base = where(Vendor, [v], v.tenant_id == ^tenant_id and v.source_id == ^source_id)
+
+      scoped =
+        base
+        |> maybe_filter_source_system(Keyword.get(opts, :source_system))
+        |> maybe_filter_connection_id(Keyword.get(opts, :connection_id))
+
+      unique_vendor_id(scoped) || unique_vendor_id(base)
+    end)
+  end
+
+  defp maybe_filter_source_system(query, system) when is_binary(system) and system != "",
+    do: where(query, [v], v.source_system == ^system)
+
+  defp maybe_filter_source_system(query, _system), do: query
+
+  defp maybe_filter_connection_id(query, conn_id) when is_binary(conn_id) and conn_id != "",
+    do: where(query, [v], v.connection_id == ^conn_id)
+
+  defp maybe_filter_connection_id(query, _conn_id), do: query
+
+  defp unique_vendor_id(query) do
+    case query |> select([v], v.id) |> limit(2) |> Repo.all() do
+      [uuid] -> uuid
+      _none_or_ambiguous -> nil
+    end
+  end
 
   defp normalize_currency(currency) when is_binary(currency) do
     case currency |> String.trim() |> String.upcase() do

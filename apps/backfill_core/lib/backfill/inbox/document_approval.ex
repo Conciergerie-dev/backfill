@@ -426,11 +426,14 @@ defmodule Backfill.Inbox.DocumentApproval do
   defp dispatch_ui_qonto_match({:ok, {:posted_expense, txn, expense}}, ctx) do
     allocation = ui_vat_allocation(ctx.kind, ctx.reviewed_payload)
 
+    total = ctx.reviewed_payload["total_amount"] || ctx.reviewed_payload["amount"]
+
     case QontoMatch.deductible_vat_decision(
            ctx.tenant,
            ctx.reviewed_payload["lines"],
            allocation,
-           ctx.reviewed_payload["tax_amount"]
+           ctx.reviewed_payload["tax_amount"],
+           total
          ) do
       :no_deductible_vat ->
         command_key = command_key(ctx.task, :expense, ctx.verified.authority)
@@ -602,8 +605,9 @@ defmodule Backfill.Inbox.DocumentApproval do
        }) do
     result = %{document_id: bill.id}
 
-    with {:ok, _upgraded} <-
-           maybe_upgrade_bill_proof(tenant, bill, proof, actor, command_key, provenance),
+    with %VendorBill{} = locked_bill <- lock_vendor_bill(tenant.id, bill.id),
+         {:ok, _upgraded} <-
+           maybe_upgrade_bill_proof(tenant, locked_bill, proof, actor, command_key, provenance),
          :ok <- attach_source_file(tenant.id, :vendor_bill, upload, blob, result, actor),
          {:ok, _task} <-
            resolve_direct_task(
@@ -622,12 +626,22 @@ defmodule Backfill.Inbox.DocumentApproval do
          merged: true,
          qonto_action: :attached_bill
        }}
+    else
+      nil -> {:error, :document_approval_authority_missing}
+      {:error, _reason} = error -> error
     end
+  end
+
+  defp lock_vendor_bill(tenant_id, bill_id) do
+    VendorBill
+    |> where([b], b.tenant_id == ^tenant_id and b.id == ^bill_id)
+    |> lock("FOR UPDATE")
+    |> Repo.one()
   end
 
   defp maybe_upgrade_bill_proof(tenant, bill, "invoice", actor, command_key, provenance) do
     if ExtractedBill.bill_proof(bill) == "receipt" do
-      upgrade_proof(tenant, bill, actor, command_key, provenance)
+      upgrade_bill_proof(tenant, bill, actor, command_key, provenance)
     else
       {:ok, %{document_id: bill.id, merged: true}}
     end
@@ -635,6 +649,23 @@ defmodule Backfill.Inbox.DocumentApproval do
 
   defp maybe_upgrade_bill_proof(_tenant, bill, _proof, _actor, _command_key, _provenance),
     do: {:ok, %{document_id: bill.id, merged: true}}
+
+  # Approved bills update metadata["proof"] off-ledger so no RunPoliciesWorker job or GL reversal runs.
+  defp upgrade_bill_proof(
+         tenant,
+         %VendorBill{approval_status: :approved} = bill,
+         actor,
+         _key,
+         _prov
+       ) do
+    with {:ok, _updated} <-
+           Procurement.upgrade_vendor_bill_proof(bill, tenant: tenant.id, actor: actor) do
+      {:ok, %{document_id: bill.id, merged: true}}
+    end
+  end
+
+  defp upgrade_bill_proof(tenant, bill, actor, command_key, provenance),
+    do: upgrade_proof(tenant, bill, actor, command_key, provenance)
 
   defp run_extracted_transaction(tenant_id, task_id, actor, request_identity) do
     Repo.transaction(fn ->
@@ -765,7 +796,8 @@ defmodule Backfill.Inbox.DocumentApproval do
            ctx.tenant,
            ctx.payload["lines"],
            allocation,
-           ctx.payload["tax_amount"]
+           ctx.payload["tax_amount"],
+           ctx.payload["total_amount"]
          ) do
       :no_deductible_vat ->
         attach_api_expense(ctx, expense)
@@ -840,7 +872,7 @@ defmodule Backfill.Inbox.DocumentApproval do
 
       {[bill], "invoice"} ->
         if ExtractedBill.bill_proof(bill) == "receipt",
-          do: upgrade_proof(tenant, bill, actor, command_key, provenance),
+          do: upgrade_bill_proof(tenant, bill, actor, command_key, provenance),
           else: {:error, :probable_duplicate}
 
       _ambiguous ->
@@ -2012,6 +2044,7 @@ defmodule Backfill.Inbox.DocumentApproval do
     opts = vat_switch_preflight_opts(payload)
 
     with :ok <- verify_unpostable_txn(tenant.id, txn),
+         :ok <- VendorBillAutoPost.check_period_open(tenant, txn.posted_at),
          {:ok, _conn_id} <- ConnectionDefaults.api_connection_id(tenant),
          :ok <- verify_vat_switch_bill_inputs(tenant.id, payload, lines) do
       preflight_bill_with_recoverable_account(tenant, lines, payload, opts)
@@ -2021,7 +2054,8 @@ defmodule Backfill.Inbox.DocumentApproval do
   defp vat_switch_preflight_opts(payload) do
     [
       total_amount: payload["total_amount"],
-      vat_allocation: get_in(payload, ["metadata", "vat_allocation"])
+      vat_allocation: get_in(payload, ["metadata", "vat_allocation"]),
+      bill_date: payload["document_date"] || payload["bill_date"] || payload["effective_date"]
     ]
   end
 

@@ -328,7 +328,7 @@ defmodule Backfill.Provenance.GlMutationRegistry do
         void: :update,
         update_payment_balance: :update
       ],
-      ash_non_posting_actions: [backfill_rollups: :update],
+      ash_non_posting_actions: [backfill_rollups: :update, upgrade_proof: :update],
       direct_domain_calls: [
         :create_canonical_vendor_bill,
         :update_canonical_vendor_bill,

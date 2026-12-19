@@ -87,10 +87,16 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
   `{:error, :vat_deduction_unset}` when the document carries VAT and the company has not
   configured its VAT deduction setting.
   """
-  @spec deductible_vat_decision(map(), [map()] | nil, String.t() | nil, term()) ::
+  @spec deductible_vat_decision(map(), [map()] | nil, String.t() | nil, term(), term()) ::
           :deductible_vat | :no_deductible_vat | {:error, :vat_deduction_unset}
-  def deductible_vat_decision(tenant, lines, vat_allocation \\ "shared", tax_amount \\ nil) do
-    if carries_vat?(lines, tax_amount) do
+  def deductible_vat_decision(
+        tenant,
+        lines,
+        vat_allocation \\ "shared",
+        tax_amount \\ nil,
+        total_amount \\ nil
+      ) do
+    if carries_vat?(lines, tax_amount, total_amount) do
       deductible_rate_decision(tenant.vat_settings, vat_allocation)
     else
       :no_deductible_vat
@@ -107,20 +113,52 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
     end
   end
 
-  @doc "True when any tax line or header tax amount is non-zero."
-  @spec carries_vat?([map()] | nil, term()) :: boolean()
-  def carries_vat?(lines, tax_amount \\ nil) do
-    line_vat? =
-      lines
-      |> List.wrap()
-      |> Enum.any?(fn line ->
-        line_type = line["line_type"] || line[:line_type]
-        amount = line["tax_amount"] || line[:tax_amount] || line["amount"] || line[:amount]
-        to_string(line_type) == "tax" and non_zero?(amount)
-      end)
-
-    line_vat? or non_zero?(tax_amount)
+  @doc """
+  True when the purchase carries VAT that `VatPurchaseLines` will split: either a non-zero
+  `line_type == "tax"` line, or a positive header `tax_amount` outside HT charge lines
+  (matching `lines + tax == total`).
+  """
+  @spec carries_vat?([map()] | nil, term(), term()) :: boolean()
+  def carries_vat?(lines, tax_amount \\ nil, total_amount \\ nil) do
+    has_tax_line?(lines) or header_outside_lines?(lines, tax_amount, total_amount)
   end
+
+  defp has_tax_line?(lines) do
+    lines
+    |> List.wrap()
+    |> Enum.any?(fn line ->
+      tax_line?(line) and non_zero?(line["amount"] || line[:amount])
+    end)
+  end
+
+  defp header_outside_lines?(lines, tax_amount, total_amount) do
+    charges = Enum.reject(List.wrap(lines), &tax_line?/1)
+
+    positive_decimal?(tax_amount) and
+      not is_nil(total_amount) and
+      charges != [] and
+      header_matches_total?(charges, tax_amount, total_amount)
+  end
+
+  defp header_matches_total?(charges, tax_amount, total_amount) do
+    with {:ok, header_tax} <- Decimal.cast(tax_amount),
+         {:ok, total} <- Decimal.cast(total_amount) do
+      charges
+      |> Enum.reduce(header_tax, &add_line_amount/2)
+      |> Decimal.equal?(total)
+    else
+      _other -> false
+    end
+  end
+
+  defp add_line_amount(line, acc) do
+    case Decimal.cast(line["amount"] || line[:amount] || 0) do
+      {:ok, amount} -> Decimal.add(acc, amount)
+      :error -> acc
+    end
+  end
+
+  defp tax_line?(line), do: to_string(line["line_type"] || line[:line_type]) == "tax"
 
   @doc """
   Read-only preview of the Qonto reconciliation action for the Inbox review UI.
@@ -159,14 +197,25 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
           %{transaction: txn, action: :attach_bill, target: bill}
 
         {:ok, {:posted_expense, txn, expense}} ->
-          preview_posted_expense(tenant, txn, expense, lines, vat_allocation, tax_amount)
+          preview_posted_expense(tenant, txn, expense, %{
+            lines: lines,
+            vat_allocation: vat_allocation,
+            tax_amount: tax_amount,
+            total_amount: total_amount
+          })
       end
     end)
   end
 
-  defp preview_posted_expense(tenant, txn, expense, lines, vat_allocation, tax_amount) do
+  defp preview_posted_expense(tenant, txn, expense, vat) do
     action =
-      case deductible_vat_decision(tenant, lines, vat_allocation, tax_amount) do
+      case deductible_vat_decision(
+             tenant,
+             vat.lines,
+             vat.vat_allocation,
+             vat.tax_amount,
+             vat.total_amount
+           ) do
         :no_deductible_vat -> :attach_expense
         :deductible_vat -> :vat_switch
         {:error, :vat_deduction_unset} -> :vat_deduction_unset
@@ -192,10 +241,12 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
       normalize_currency(txn.currency) == expected_currency
   end
 
-  defp classify_transaction(_tenant_id, %BankTransaction{status: :pending} = txn) do
-    if txn.transaction_type in @pending_outflow_types,
-      do: {:ok, {:pending, txn}},
-      else: :none
+  defp classify_transaction(tenant_id, %BankTransaction{status: :pending} = txn) do
+    if txn.transaction_type in @pending_outflow_types do
+      classify_pending_transaction(tenant_id, txn)
+    else
+      :none
+    end
   end
 
   defp classify_transaction(tenant_id, %BankTransaction{status: status} = txn)
@@ -209,6 +260,31 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
 
       :none ->
         :none
+    end
+  end
+
+  defp classify_pending_transaction(
+         tenant_id,
+         %BankTransaction{transaction_type: "bill_payment"} = txn
+       ) do
+    case resolve_pending_matched_bill(tenant_id, txn) do
+      %VendorBill{} = bill -> {:ok, {:bill_payment, txn, bill}}
+      nil -> {:ok, {:pending, txn}}
+    end
+  end
+
+  defp classify_pending_transaction(_tenant_id, txn), do: {:ok, {:pending, txn}}
+
+  defp resolve_pending_matched_bill(tenant_id, txn) do
+    with bill_id when is_binary(bill_id) <- matched_vendor_bill_id(txn) do
+      VendorBill
+      |> where(
+        [b],
+        b.tenant_id == ^tenant_id and b.id == ^bill_id and
+          b.approval_status not in [:void, :rejected] and
+          (is_nil(b.payment_status) or b.payment_status != :paid)
+      )
+      |> Repo.one()
     end
   end
 
@@ -356,6 +432,8 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
   end
 
   defp positive_decimal(_value), do: :error
+
+  defp positive_decimal?(value), do: match?({:ok, _}, positive_decimal(value))
 
   defp non_zero?(nil), do: false
 

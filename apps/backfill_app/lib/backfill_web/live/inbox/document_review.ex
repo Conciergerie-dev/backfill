@@ -828,7 +828,7 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
   end
 
   defp qonto_action_summary(:attach_bill) do
-    "This file will be attached to the existing paid supplier bill without creating a duplicate."
+    "This file will be attached to the existing supplier bill without creating a duplicate."
   end
 
   defp qonto_action_summary(:link_pending) do

@@ -595,6 +595,139 @@ defmodule Backfill.Finance.BankMatchedBillPostTest do
     assert is_nil(row_expense.suggested_account_name)
   end
 
+  test "post/3 refuses cleanly without auto-posting draft bill when transaction posted_at is in a closed period",
+       context do
+    {txn, bill} = create_matched_pending!(context, "62.00")
+
+    Repo.query!(
+      "UPDATE tenants SET books_closed_through = $1, closing_date_enforcement = 'hard_block' WHERE id = $2",
+      [~D[2026-12-01], Ecto.UUID.dump!(context.tenant.id)]
+    )
+
+    assert {:error, {:period_closed, ~D[2026-12-01]}} =
+             BankTransactionMutationService.post(txn, context.tenant,
+               actor: context.actor,
+               surface: :ui
+             )
+
+    assert count_records(context.tenant.id, BillPayment) == 0
+
+    assert Procurement.get_canonical_vendor_bill!(bill.id, tenant: context.tenant.id).approval_status ==
+             :draft
+  end
+
+  test "VendorBillAutoPost.preflight_bank_settlement rejects partial, zero, and positive inflow amounts before ensure_posted",
+       context do
+    {txn, bill} = create_matched_pending!(context, "80.00")
+
+    assert {:error, :bank_transaction_application_amount_mismatch} =
+             VendorBillAutoPost.preflight_bank_settlement(
+               context.tenant,
+               bill,
+               txn,
+               Decimal.new("40.00"),
+               actor: context.actor
+             )
+
+    assert {:error, :bank_transaction_application_amount_invalid} =
+             VendorBillAutoPost.preflight_bank_settlement(
+               context.tenant,
+               bill,
+               txn,
+               Decimal.new("0.00"),
+               actor: context.actor
+             )
+
+    inflow_txn = %{txn | amount: Decimal.new("80.00")}
+
+    assert {:error, :bank_transaction_direction_invalid} =
+             VendorBillAutoPost.preflight_bank_settlement(
+               context.tenant,
+               bill,
+               inflow_txn,
+               Decimal.new("80.00"),
+               actor: context.actor
+             )
+  end
+
+  test "rejected post_batch/3 preflight does not prematurely provision account 44566", context do
+    set_vat(context.tenant.id, %{"deduction" => "full"})
+    {txn_vat, bill_vat} = create_matched_pending!(context, "120.00", with_vat?: true)
+
+    {:ok, invalid_txn} =
+      Banking.ingest_bank_transaction(
+        %{
+          tenant_id: context.tenant.id,
+          bank_account_id: context.bank_account.id,
+          canonical: %{
+            "source_system" => "qonto",
+            "source_id" => "qonto-invalid-44566-test",
+            "amount" => Decimal.new("-10.00"),
+            "currency" => "EUR",
+            "posted_at" => ~U[2026-12-01 12:00:00Z],
+            "description" => "Missing transfer",
+            "transaction_type" => "transfer_out"
+          }
+        },
+        tenant: context.tenant.id,
+        authorize?: false
+      )
+
+    assert {:error, {_id, _reason}} =
+             BankTransactionMutationService.post_batch([txn_vat, invalid_txn], context.tenant,
+               actor: context.actor,
+               surface: :ui
+             )
+
+    assert Procurement.get_canonical_vendor_bill!(bill_vat.id, tenant: context.tenant.id).approval_status ==
+             :draft
+
+    assert is_nil(
+             Account
+             |> Ash.Query.for_read(:by_slot, %{slot: "tax_recoverable"})
+             |> Ash.read_one!(tenant: context.tenant.id)
+           )
+  end
+
+  test "post_batch/3 rejects 44566 conflict during preflight without auto-posting earlier bills in the batch",
+       context do
+    set_vat(context.tenant.id, %{"deduction" => "full"})
+
+    {:ok, _conflicting} =
+      Ledger.create_canonical_account(
+        %{
+          tenant_id: context.tenant.id,
+          source_system: "manual",
+          source_id: "conflict-44566",
+          code: "44566",
+          name: "Custom 44566 Conflict Account",
+          type: "asset",
+          sub_type: "other_current_asset",
+          active: true
+        },
+        tenant: context.tenant.id,
+        actor: context.actor
+      )
+
+    {txn_plain, bill_plain} = create_matched_pending!(context, "50.00")
+    {txn_vat, bill_vat} = create_matched_pending!(context, "120.00", with_vat?: true)
+
+    assert {:error, {failed_id, {:missing_posting_slots, ["tax_recoverable"]}}} =
+             BankTransactionMutationService.post_batch([txn_plain, txn_vat], context.tenant,
+               actor: context.actor,
+               surface: :ui
+             )
+
+    assert failed_id == txn_vat.id
+    assert count_records(context.tenant.id, BillPayment) == 0
+
+    assert Procurement.get_canonical_vendor_bill!(bill_plain.id, tenant: context.tenant.id).approval_status ==
+             :draft
+
+    assert Procurement.get_canonical_vendor_bill!(bill_vat.id, tenant: context.tenant.id).approval_status ==
+             :draft
+  end
+
   # Helpers
 
   defp create_matched_pending!(context, amount_str, opts \\ []) do

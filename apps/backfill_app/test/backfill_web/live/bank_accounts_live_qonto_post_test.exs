@@ -106,6 +106,34 @@ defmodule BackfillWeb.BankAccountsLiveQontoPostTest do
              :draft
   end
 
+  test "Banking detail Save & Post refuses partial allocation without auto-posting the draft VendorBill",
+       context do
+    {txn, bill} = create_matched_pending!(context, "90.00")
+
+    {:ok, view, _html} = live(context.conn, ~p"/banking/#{context.bank_account.id}")
+
+    view
+    |> element(~s(tr[phx-click="select_record"][phx-value-id="#{txn.id}"]))
+    |> render_click()
+
+    render_blur(
+      view,
+      "update_bill_allocation",
+      %{"match-key" => "vendor_bill:#{bill.id}", "value" => "45.00"}
+    )
+
+    html =
+      view
+      |> element(~s(button[phx-click="post_transaction"][phx-value-id="#{txn.id}"]))
+      |> render_click()
+
+    assert html =~ "full bank transaction amount"
+    assert count_records(context.tenant.id, BillPayment) == 0
+
+    assert Procurement.get_canonical_vendor_bill!(bill.id, tenant: context.tenant.id).approval_status ==
+             :draft
+  end
+
   test "Banking quick_post and bulk_post auto-post linked draft VendorBill and pay it", context do
     {txn1, bill1} = create_matched_pending!(context, "40.00")
     {txn2, bill2} = create_matched_pending!(context, "65.00")

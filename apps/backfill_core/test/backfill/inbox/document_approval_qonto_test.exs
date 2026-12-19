@@ -12,17 +12,18 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
   alias Backfill.Actor
   alias Backfill.Documents.{Approval, Status}
   alias Backfill.Domains.{Banking, Finance, Inbox, Ledger, Procurement}
-  alias Backfill.Finance.BankTransactionMutationService
+  alias Backfill.Finance.{BankTransactionMutationService, VendorBillAutoPost}
   alias Backfill.Inbound.Finance.VendorBillWorkflow
   alias Backfill.Inbox.DocumentApproval
   alias Backfill.Inbox.DocumentApproval.QontoMatch
   alias Backfill.Matching.RuleMatcher
   alias Backfill.Platform.ConnectionDefaults
   alias Backfill.Repo
-  alias Backfill.Resources.{Attachment, DocumentEdge, Upload}
-  alias Backfill.Resources.Finance.{Account, BillPayment, Expense, VendorBill}
+  alias Backfill.Resources.{Attachment, CanonicalVersion, DocumentEdge, Upload}
+  alias Backfill.Resources.Finance.{Account, BillPayment, Expense, JournalEntry, VendorBill}
   alias Backfill.TenantsFixtures
   alias Backfill.Test.TenantRecords
+  alias Backfill.Workers.RunPoliciesWorker
 
   @ui_request %{request_id: "qonto-ui-req-1", session_digest: String.duplicate("a", 64)}
 
@@ -890,9 +891,341 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
                  @ui_request
                )
     end
+
+    test "upgrading proof on an approved reconciled VendorBill updates metadata off-ledger without enqueuing RunPoliciesWorker even in a closed period",
+         context do
+      vendor = create_vendor!(context, "OVH")
+      bill = create_and_post_bill!(context, vendor, "60.00", "receipt")
+      txn = create_bank_txn!(context, "-60.00", "EUR", "bill_payment")
+
+      {:ok, %{bank_transaction: posted_txn}} =
+        BankTransactionMutationService.apply_to_vendor_bill(
+          txn,
+          bill.id,
+          Decimal.new("60.00"),
+          context.tenant,
+          actor: context.ui_actor,
+          surface: :ui
+        )
+
+      mark_reconciled!(context.tenant.id, posted_txn.id)
+
+      # Close the accounting period covering bill_date and drain any pre-existing Oban jobs
+      close_books!(context.tenant.id, ~D[2026-12-31])
+      Repo.query!("DELETE FROM oban_jobs")
+
+      versions_before = count_records(context.tenant.id, CanonicalVersion)
+      entries_before = count_records(context.tenant.id, JournalEntry)
+
+      {_task, upload} =
+        qonto_document_task!(context.tenant, invoice(%{"total_amount" => 60.0}), posted_txn)
+
+      bill_id = bill.id
+
+      assert {:ok, %{record_type: "vendor_bill", record_id: ^bill_id, merged: true}} =
+               api_approve(context, upload, "off-ledger-upgrade")
+
+      reloaded = Procurement.get_canonical_vendor_bill!(bill.id, tenant: context.tenant.id)
+      assert reloaded.metadata["proof"] == "invoice"
+      assert count_records(context.tenant.id, CanonicalVersion) == versions_before
+      assert count_records(context.tenant.id, JournalEntry) == entries_before
+      refute_enqueued(worker: RunPoliciesWorker)
+    end
+
+    test "VAT switch refuses cleanly without unposting when bill_date is in a closed accounting period",
+         context do
+      set_vat(context.tenant.id, %{"deduction" => "full"})
+      close_books!(context.tenant.id, ~D[2026-11-30])
+
+      txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+      post_expense!(context, txn)
+
+      {_task, upload} =
+        qonto_document_task!(
+          context.tenant,
+          invoice(%{
+            "invoice_date" => "2026-11-28",
+            "due_date" => "2026-12-28",
+            "total_amount" => 120.0,
+            "subtotal" => 100.0,
+            "tax_amount" => 20.0,
+            "tax_breakdown" => [
+              %{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}
+            ]
+          }),
+          txn
+        )
+
+      assert {:error, {:period_closed, ~D[2026-11-28]}} =
+               api_approve(context, upload, "closed-bill-date")
+
+      assert Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false).status ==
+               :posted
+
+      assert count_records(context.tenant.id, VendorBill) == 0
+    end
+
+    test "second Qonto document on an already matched pending transaction attaches to the existing draft bill and upgrades proof (API and UI)",
+         context do
+      # API path: receipt first (merchant name differs, date > 7 days earlier), then invoice PDF
+      txn_api = create_bank_txn!(context, "-84.00", "EUR", "expense")
+
+      {_task1, upload1} =
+        qonto_document_task!(
+          context.tenant,
+          %{
+            "document_type" => "receipt",
+            "merchant_name" => "RESTAURANT LE BISTROT",
+            "receipt_date" => "2026-11-15",
+            "currency" => "EUR",
+            "receipt_total" => 84.0
+          },
+          txn_api
+        )
+
+      assert {:ok, %{record_type: "vendor_bill", record_id: bill_id, merged: false}} =
+               api_approve(context, upload1, "pending-first-receipt")
+
+      assert Procurement.get_canonical_vendor_bill!(bill_id, tenant: context.tenant.id).metadata[
+               "proof"
+             ] == "receipt"
+
+      {_task2, upload2} =
+        qonto_document_task!(
+          context.tenant,
+          invoice(%{
+            "vendor_name" => "SARL BISTROT PARIS",
+            "invoice_date" => "2026-12-01",
+            "invoice_number" => "F-BISTROT-84",
+            "total_amount" => 84.0
+          }),
+          txn_api
+        )
+
+      assert {:ok, %{record_type: "vendor_bill", record_id: ^bill_id, merged: true}} =
+               api_approve(context, upload2, "pending-second-invoice")
+
+      assert count_records(context.tenant.id, VendorBill) == 1
+
+      assert Procurement.get_canonical_vendor_bill!(bill_id, tenant: context.tenant.id).metadata[
+               "proof"
+             ] == "invoice"
+
+      assert length(attachments(context.tenant.id, bill_id)) == 2
+
+      txn_api_reloaded =
+        Banking.get_bank_transaction!(txn_api.id, tenant: context.tenant.id, authorize?: false)
+
+      assert txn_api_reloaded.metadata["matched_vendor_bill_id"] == bill_id
+
+      # UI path: second Qonto document on another pending matched transaction attaches without duplicate
+      txn_ui = create_bank_txn!(context, "-51.00", "EUR", "expense")
+
+      {task_ui1, _upload_ui1} =
+        qonto_document_task!(
+          context.tenant,
+          %{
+            "document_type" => "receipt",
+            "merchant_name" => "CAFE CENTRAL",
+            "receipt_date" => "2026-11-20",
+            "currency" => "EUR",
+            "receipt_total" => 51.0
+          },
+          txn_ui
+        )
+
+      assert {:ok, %{document_id: ui_bill_id, qonto_action: :linked_pending}} =
+               DocumentApproval.approve(
+                 context.tenant,
+                 task_ui1.id,
+                 :vendor_bill,
+                 %{
+                   "vendor_name" => "CAFE CENTRAL",
+                   "currency" => "EUR",
+                   "total_amount" => "51.00",
+                   "bill_date" => "2026-11-20",
+                   "lines" => [
+                     %{
+                       "line_key" => "l1",
+                       "description" => "CAFE CENTRAL",
+                       "amount" => "51.00",
+                       "account_id" => context.expense_account.id
+                     }
+                   ]
+                 },
+                 context.ui_actor,
+                 %{@ui_request | request_id: "pending-ui-1"}
+               )
+
+      {task_ui2, _upload_ui2} =
+        qonto_document_task!(
+          context.tenant,
+          invoice(%{
+            "vendor_name" => "CENTRAL SAS",
+            "invoice_date" => "2026-12-01",
+            "invoice_number" => "F-CENTRAL-51",
+            "total_amount" => 51.0
+          }),
+          txn_ui
+        )
+
+      assert {:ok, %{document_id: ^ui_bill_id, merged: true, qonto_action: :attached_bill}} =
+               DocumentApproval.approve(
+                 context.tenant,
+                 task_ui2.id,
+                 :vendor_bill,
+                 %{
+                   "vendor_name" => "CENTRAL SAS",
+                   "currency" => "EUR",
+                   "total_amount" => "51.00",
+                   "bill_date" => "2026-12-01",
+                   "lines" => []
+                 },
+                 context.ui_actor,
+                 %{@ui_request | request_id: "pending-ui-2"}
+               )
+
+      assert count_records(context.tenant.id, VendorBill) == 2
+
+      assert Procurement.get_canonical_vendor_bill!(ui_bill_id, tenant: context.tenant.id).metadata[
+               "proof"
+             ] == "invoice"
+
+      assert length(attachments(context.tenant.id, ui_bill_id)) == 2
+    end
+
+    test "QontoMatch.carries_vat?/3 matches VatPurchaseLines semantics on zero tax_amount fields and TTC lines" do
+      assert QontoMatch.carries_vat?(
+               [%{"line_type" => "tax", "tax_amount" => "0.00", "amount" => "20.00"}],
+               nil,
+               "120.00"
+             )
+
+      # Header tax over TTC charge lines (sum(charges) == total) is already inside the total
+      refute QontoMatch.carries_vat?(
+               [%{"description" => "TTC", "amount" => "120.00"}],
+               "20.00",
+               "120.00"
+             )
+
+      # Header tax over HT charge lines (sum(charges) + tax == total) carries VAT
+      assert QontoMatch.carries_vat?(
+               [%{"description" => "HT", "amount" => "100.00"}],
+               "20.00",
+               "120.00"
+             )
+
+      # Header tax with no lines or nil total does not split VAT (parity with VatPurchaseLines)
+      refute QontoMatch.carries_vat?([], "20.00", nil)
+      refute QontoMatch.carries_vat?([], "20.00", "120.00")
+
+      # Tax line with zero amount and non-zero tax_amount does not split VAT in VatPurchaseLines
+      refute QontoMatch.carries_vat?(
+               [%{"line_type" => "tax", "amount" => "0.00", "tax_amount" => "20.00"}],
+               nil,
+               "120.00"
+             )
+    end
+
+    test "VAT switch refuses cleanly when bank transaction posted_at is in a closed period",
+         context do
+      set_vat(context.tenant.id, %{"deduction" => "full"})
+
+      txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+      post_expense!(context, txn)
+      close_books!(context.tenant.id, ~D[2026-12-01])
+
+      {_task, upload} =
+        qonto_document_task!(
+          context.tenant,
+          invoice(%{
+            "invoice_date" => "2026-12-05",
+            "total_amount" => 120.0,
+            "subtotal" => 100.0,
+            "tax_amount" => 20.0,
+            "tax_breakdown" => [
+              %{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}
+            ]
+          }),
+          txn
+        )
+
+      assert {:error, {:period_closed, ~D[2026-12-01]}} =
+               api_approve(context, upload, "closed-pay")
+
+      assert Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false).status ==
+               :posted
+
+      assert count_records(context.tenant.id, VendorBill) == 0
+    end
+
+    test "second Qonto document on :pending txn linked to an already-approved bill upgrades proof off-ledger",
+         context do
+      txn = create_bank_txn!(context, "-66.00", "EUR", "expense")
+
+      {_receipt_task, receipt_upload} =
+        qonto_document_task!(
+          context.tenant,
+          %{
+            "document_type" => "receipt",
+            "merchant_name" => "OVH",
+            "receipt_date" => "2026-12-01",
+            "currency" => "EUR",
+            "receipt_total" => 66.0
+          },
+          txn
+        )
+
+      assert {:ok, %{record_id: bill_id, record_type: "vendor_bill"}} =
+               api_approve(context, receipt_upload, "pending-approved-1")
+
+      {:ok, _approved} =
+        VendorBillAutoPost.ensure_posted(bill_id, context.tenant,
+          actor: context.ui_actor,
+          surface: :ui
+        )
+
+      close_books!(context.tenant.id, ~D[2026-12-01])
+      Repo.query!("DELETE FROM oban_jobs")
+      versions_before = count_records(context.tenant.id, CanonicalVersion)
+
+      {_invoice_task, invoice_upload} =
+        qonto_document_task!(
+          context.tenant,
+          invoice(%{
+            "vendor_name" => "OVH SAS",
+            "invoice_date" => "2026-12-01",
+            "total_amount" => 66.0
+          }),
+          txn
+        )
+
+      assert {:ok, %{record_id: ^bill_id, record_type: "vendor_bill", merged: true}} =
+               api_approve(context, invoice_upload, "pending-approved-2")
+
+      refute_enqueued(worker: RunPoliciesWorker)
+      assert count_records(context.tenant.id, CanonicalVersion) == versions_before
+
+      bill = Procurement.get_canonical_vendor_bill!(bill_id, tenant: context.tenant.id)
+      assert bill.metadata["proof"] == "invoice"
+
+      reloaded_txn =
+        Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false)
+
+      assert reloaded_txn.status == :pending
+      assert reloaded_txn.metadata["matched_vendor_bill_id"] == bill_id
+      assert count_records(context.tenant.id, VendorBill) == 1
+    end
   end
 
   # Helpers
+
+  defp close_books!(tenant_id, %Date{} = date) do
+    Repo.query!(
+      "UPDATE tenants SET books_closed_through = $1, closing_date_enforcement = 'hard_block' WHERE id = $2",
+      [date, Ecto.UUID.dump!(tenant_id)]
+    )
+  end
 
   defp set_approval_settings(tenant_id, settings) do
     Repo.query!("UPDATE tenants SET approval_settings = $1 WHERE id = $2", [

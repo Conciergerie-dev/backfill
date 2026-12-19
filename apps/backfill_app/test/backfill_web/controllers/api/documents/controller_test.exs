@@ -676,6 +676,59 @@ defmodule BackfillWeb.Api.Documents.ControllerTest do
       assert matched_txn.status == :pending
       assert matched_txn.transaction_type == "bill_payment"
       assert matched_txn.metadata["matched_vendor_bill_id"] == body_pending["record_id"]
+
+      # 4) Closed accounting period during VAT switch -> 422 period_closed
+      {:ok, txn_closed} =
+        Banking.ingest_bank_transaction(
+          %{
+            tenant_id: tenant.id,
+            bank_account_id: bank_account.id,
+            canonical: %{
+              "source_system" => "qonto",
+              "source_id" => "qonto-http-closed",
+              "amount" => Decimal.new("-120.00"),
+              "currency" => "EUR",
+              "posted_at" => ~U[2026-12-01 12:00:00Z],
+              "description" => "OVH Closed",
+              "transaction_type" => "expense"
+            }
+          },
+          tenant: tenant.id,
+          authorize?: false
+        )
+
+      {:ok, _posted_closed} =
+        BankTransactionMutationService.categorize_and_post(
+          txn_closed,
+          %{"transaction_type" => "expense", "expense_account_id" => exp_acc.id},
+          tenant,
+          actor: ui_actor,
+          surface: :ui
+        )
+
+      Repo.query!(
+        "UPDATE tenants SET books_closed_through = $1, closing_date_enforcement = 'hard_block' WHERE id = $2",
+        [~D[2026-11-30], Ecto.UUID.dump!(tenant.id)]
+      )
+
+      upload_closed =
+        deposited!(
+          tenant,
+          extracted_invoice(%{
+            "invoice_number" => "F-CLOSED-1",
+            "invoice_date" => "2026-11-28",
+            "total_amount" => 120.0,
+            "subtotal" => 100.0,
+            "tax_amount" => 20.0,
+            "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+          }),
+          "qonto:http-closed"
+        )
+
+      link_qonto.(upload_closed, txn_closed)
+
+      closed_err = client |> approve(upload_closed.id) |> json_response(422)
+      assert closed_err["code"] == "period_closed"
     end
   end
 

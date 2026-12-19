@@ -217,6 +217,29 @@ defmodule Backfill.Resources.Finance.VendorBill do
       ])
     end
 
+    update :upgrade_proof do
+      description(
+        "Upgrade vendor bill proof metadata from receipt to invoice without touching the ledger"
+      )
+
+      require_atomic?(false)
+      accept([])
+
+      validate(fn changeset, _ctx ->
+        if changeset.data.approval_status in [:void, :rejected] do
+          {:error,
+           field: :approval_status, message: "Cannot upgrade proof on void or rejected bills"}
+        else
+          :ok
+        end
+      end)
+
+      change(fn changeset, _ctx ->
+        metadata = Map.put(changeset.data.metadata || %{}, "proof", "invoice")
+        Changeset.force_change_attribute(changeset, :metadata, metadata)
+      end)
+    end
+
     update :submit_for_approval do
       description("Submit vendor bill for approval")
       require_atomic?(false)

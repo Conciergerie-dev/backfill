@@ -42,6 +42,27 @@ defmodule Backfill.Vat.Accounts do
   end
 
   @doc """
+  Read-only check: true when `slot` is already assigned to an active account or can be
+  provisioned by `ensure/3` without conflicting with an existing account code.
+  """
+  @spec provisionable?(String.t(), String.t()) :: boolean()
+  def provisionable?(tenant_id, slot) when is_map_key(@accounts, slot) do
+    spec = Map.fetch!(@accounts, slot)
+
+    case active_account(tenant_id, slot: slot) do
+      %Account{} ->
+        true
+
+      nil ->
+        case account_by_code(tenant_id, spec.code) do
+          nil -> true
+          %Account{active: true, name: name, slot: nil} when name == spec.name -> true
+          %Account{} -> false
+        end
+    end
+  end
+
+  @doc """
   Creates the deductible VAT account when a purchase carries VAT and the company deducts it.
   Never blocks the purchase: a failure is logged and the approval check asks for the account.
   """
@@ -122,6 +143,17 @@ defmodule Backfill.Vat.Accounts do
   defp active_account(tenant_id, [{field, value}]) do
     Account
     |> Ash.Query.filter(^Ash.Expr.ref(field) == ^value and active == true)
+    |> Ash.Query.limit(1)
+    |> Ash.read_one(tenant: tenant_id, authorize?: false)
+    |> case do
+      {:ok, account} -> account
+      {:error, _reason} -> nil
+    end
+  end
+
+  defp account_by_code(tenant_id, code) do
+    Account
+    |> Ash.Query.filter(code == ^code)
     |> Ash.Query.limit(1)
     |> Ash.read_one(tenant: tenant_id, authorize?: false)
     |> case do

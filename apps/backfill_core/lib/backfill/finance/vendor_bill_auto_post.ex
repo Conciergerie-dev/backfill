@@ -12,6 +12,8 @@ defmodule Backfill.Finance.VendorBillAutoPost do
   alias Backfill.ApprovalSettings
   alias Backfill.Domains.Procurement
   alias Backfill.Inbound.Finance.VendorBillWorkflow
+  alias Backfill.Inbox.DocumentApproval.QontoMatch
+  alias Backfill.Ledger.PeriodLock
   alias Backfill.Money.Currency
   alias Backfill.Platform.ConnectionDefaults
   alias Backfill.Policies.Config
@@ -33,6 +35,7 @@ defmodule Backfill.Finance.VendorBillAutoPost do
     }
 
     with :ok <- check_approval_mode(tenant),
+         :ok <- check_period_open(tenant, Keyword.get(opts, :bill_date)),
          :ok <- check_functional_currency(tenant, currency),
          {:ok, required_slots} <- required_slots(tenant, lines, vat_ctx) do
       check_slots(tenant.id, required_slots)
@@ -76,22 +79,28 @@ defmodule Backfill.Finance.VendorBillAutoPost do
         txn_abs_amount,
         opts \\ []
       ) do
+    tenant = fresh_tenant(tenant)
+
     with :ok <- check_transaction_pending(transaction),
+         {:ok, allocated} <- check_outflow_and_exact_amount(transaction, txn_abs_amount),
+         :ok <- check_period_open(tenant, transaction.posted_at),
          :ok <- check_bank_account_ready(tenant.id, transaction),
          {:ok, _conn_id} <- ConnectionDefaults.api_connection_id(tenant) do
-      preflight_existing_bill(tenant, bill, transaction.currency, txn_abs_amount, opts)
+      preflight_existing_bill(tenant, bill, transaction.currency, allocated, opts)
     end
   end
 
+  # Preflight stays side-effect free: 44566 is only provisioned in auto_post_bill/6 once the full
+  # transaction (or batch) passes preflight, while conflicts on 44566 are rejected up front.
   defp preflight_unposted_bill(tenant, %VendorBill{approval_status: status} = bill, _opts)
        when status in [:draft, :pending_approval] do
     lines = latest_lines(tenant.id, bill.id)
     vat_ctx = bill_vat_context(bill)
 
     with :ok <- check_approval_mode(tenant),
+         :ok <- check_period_open(tenant, bill_entry_date(bill)),
          {:ok, required_slots} <- required_slots(tenant, lines, vat_ctx) do
-      maybe_ensure_recoverable_account(tenant.id, required_slots)
-      check_slots(tenant.id, required_slots)
+      check_slots_for_preflight(tenant.id, required_slots)
     end
   end
 
@@ -175,6 +184,22 @@ defmodule Backfill.Finance.VendorBillAutoPost do
   def error_message(:bank_transaction_vendor_mismatch),
     do: "Cannot post payment: bank transaction vendor does not match the linked supplier bill."
 
+  def error_message(:bank_transaction_direction_invalid),
+    do: "Cannot post payment: bank transaction must be an outflow."
+
+  def error_message(:bank_transaction_application_amount_invalid),
+    do: "Cannot post payment: allocation amount must be positive."
+
+  def error_message(:bank_transaction_application_amount_mismatch),
+    do: "Cannot post payment: allocation amount must equal the full bank transaction amount."
+
+  def error_message({:period_closed, %Date{} = date}) do
+    "Cannot post: accounting period for #{Date.to_iso8601(date)} is closed."
+  end
+
+  def error_message(:period_closed),
+    do: "Cannot post: the accounting period is closed."
+
   def error_message({:missing_posting_slots, slots}) do
     slot_names = Enum.map_join(slots, ", ", &"'#{&1}'")
 
@@ -191,6 +216,7 @@ defmodule Backfill.Finance.VendorBillAutoPost do
     vat_ctx = bill_vat_context(bill)
 
     with :ok <- check_approval_mode(tenant),
+         :ok <- check_period_open(tenant, bill_entry_date(bill)),
          {:ok, required} <- required_slots(tenant, lines, vat_ctx) do
       # Create 44566 outside any transaction before running slot readiness checks.
       maybe_ensure_recoverable_account(tenant.id, required)
@@ -297,6 +323,65 @@ defmodule Backfill.Finance.VendorBillAutoPost do
   defp check_transaction_pending(%BankTransaction{status: :pending}), do: :ok
   defp check_transaction_pending(_txn), do: {:error, :bank_transaction_not_pending}
 
+  @doc "Validates that the accounting period for `date` is open for `tenant`."
+  @spec check_period_open(map(), Date.t() | DateTime.t() | String.t() | nil) ::
+          :ok | {:error, {:period_closed, Date.t()}}
+  def check_period_open(_tenant, nil), do: :ok
+
+  def check_period_open(tenant, date_input) do
+    case normalize_date(date_input) do
+      %Date{} = date ->
+        if PeriodLock.locked?(fresh_tenant(tenant), date),
+          do: {:error, {:period_closed, date}},
+          else: :ok
+
+      nil ->
+        :ok
+    end
+  end
+
+  defp check_outflow_and_exact_amount(%BankTransaction{amount: txn_amount}, allocated_amount) do
+    with true <-
+           (is_struct(txn_amount, Decimal) and Decimal.negative?(txn_amount)) ||
+             {:error, :bank_transaction_direction_invalid},
+         {:ok, allocated} <- cast_positive_decimal(allocated_amount),
+         true <-
+           Decimal.equal?(allocated, Decimal.abs(txn_amount)) ||
+             {:error, :bank_transaction_application_amount_mismatch} do
+      {:ok, allocated}
+    end
+  end
+
+  defp cast_positive_decimal(value) when not is_nil(value) do
+    case Decimal.cast(value) do
+      {:ok, dec} ->
+        if Decimal.positive?(dec),
+          do: {:ok, dec},
+          else: {:error, :bank_transaction_application_amount_invalid}
+
+      :error ->
+        {:error, :bank_transaction_application_amount_invalid}
+    end
+  end
+
+  defp cast_positive_decimal(_value), do: {:error, :bank_transaction_application_amount_invalid}
+
+  defp normalize_date(%Date{} = date), do: date
+  defp normalize_date(%DateTime{} = dt), do: DateTime.to_date(dt)
+  defp normalize_date(%NaiveDateTime{} = dt), do: NaiveDateTime.to_date(dt)
+
+  defp normalize_date(str) when is_binary(str) do
+    case Date.from_iso8601(str) do
+      {:ok, date} -> date
+      _other -> nil
+    end
+  end
+
+  defp normalize_date(_other), do: nil
+
+  defp bill_entry_date(%VendorBill{} = bill),
+    do: bill.document_date || bill.bill_date || bill.effective_date
+
   @doc "Validates that the bank transaction's bank account is active, GL-linked, and matches currency."
   @spec check_bank_account_ready(Ecto.UUID.t(), BankTransaction.t()) :: :ok | {:error, term()}
   def check_bank_account_ready(tenant_id, %BankTransaction{} = txn) do
@@ -336,7 +421,7 @@ defmodule Backfill.Finance.VendorBillAutoPost do
     # BillPaymentPack requires "ap" and "cash".
     base = base_slots(lines)
 
-    if policy_carries_vat?(lines, vat_ctx.tax_amount, vat_ctx.total_amount) do
+    if QontoMatch.carries_vat?(lines, vat_ctx.tax_amount, vat_ctx.total_amount) do
       vat_required_slots(tenant, base, vat_ctx.vat_allocation)
     else
       {:ok, base}
@@ -371,60 +456,7 @@ defmodule Backfill.Finance.VendorBillAutoPost do
       end)
   end
 
-  defp policy_carries_vat?(lines, tax_amount, total_amount) do
-    has_tax_line?(lines) or header_outside_lines?(lines, tax_amount, total_amount)
-  end
-
-  defp has_tax_line?(lines) do
-    lines
-    |> List.wrap()
-    |> Enum.any?(fn line ->
-      tax_line?(line) and
-        (non_zero?(line["amount"] || line[:amount]) or
-           non_zero?(line["tax_amount"] || line[:tax_amount]))
-    end)
-  end
-
-  defp header_outside_lines?(lines, tax_amount, total_amount) do
-    charges = Enum.reject(List.wrap(lines), &tax_line?/1)
-
-    with true <- charges != [] and positive_decimal?(tax_amount),
-         {:ok, header_tax} <- Decimal.cast(tax_amount),
-         {:ok, total} <- Decimal.cast(total_amount) do
-      charges
-      |> Enum.reduce(header_tax, &add_line_amount/2)
-      |> Decimal.equal?(total)
-    else
-      _other -> false
-    end
-  end
-
-  defp positive_decimal?(nil), do: false
-
-  defp positive_decimal?(amount) do
-    case Decimal.cast(amount) do
-      {:ok, decimal} -> Decimal.positive?(decimal)
-      :error -> false
-    end
-  end
-
-  defp add_line_amount(line, acc) do
-    case Decimal.cast(line["amount"] || line[:amount] || 0) do
-      {:ok, amount} -> Decimal.add(acc, amount)
-      :error -> acc
-    end
-  end
-
   defp tax_line?(line), do: to_string(line["line_type"] || line[:line_type]) == "tax"
-
-  defp non_zero?(nil), do: false
-
-  defp non_zero?(amount) do
-    case Decimal.cast(amount) do
-      {:ok, decimal} -> not Decimal.equal?(decimal, 0)
-      :error -> false
-    end
-  end
 
   defp maybe_ensure_recoverable_account(tenant_id, required_slots) do
     if "tax_recoverable" in required_slots do
@@ -442,18 +474,37 @@ defmodule Backfill.Finance.VendorBillAutoPost do
     }
   end
 
-  defp check_slots(tenant_id, required) do
+  defp check_slots_for_preflight(tenant_id, required) do
     account_map = Config.account_map_for_tenant(tenant_id)
 
     missing =
       Enum.filter(required, fn slot ->
-        case Map.get(account_map, slot) do
-          %{id: id} when is_binary(id) -> false
-          _missing -> true
-        end
+        not slot_ready_for_preflight?(tenant_id, account_map, slot)
       end)
 
     if missing == [], do: :ok, else: {:error, {:missing_posting_slots, missing}}
+  end
+
+  defp slot_ready_for_preflight?(tenant_id, account_map, "tax_recoverable") do
+    slot_assigned?(account_map, "tax_recoverable") or
+      Accounts.provisionable?(tenant_id, "tax_recoverable")
+  end
+
+  defp slot_ready_for_preflight?(_tenant_id, account_map, slot),
+    do: slot_assigned?(account_map, slot)
+
+  defp check_slots(tenant_id, required) do
+    account_map = Config.account_map_for_tenant(tenant_id)
+    missing = Enum.reject(required, &slot_assigned?(account_map, &1))
+
+    if missing == [], do: :ok, else: {:error, {:missing_posting_slots, missing}}
+  end
+
+  defp slot_assigned?(account_map, slot) do
+    case Map.get(account_map, slot) do
+      %{id: id} when is_binary(id) -> true
+      _missing -> false
+    end
   end
 
   defp latest_lines(tenant_id, document_id) do

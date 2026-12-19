@@ -795,7 +795,9 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
   # ============================================================================
 
   defp approve_expense({:ok, task, payload, actor}, params, socket) do
-    Accounts.ensure_for_purchase(socket.assigns.tenant, actor, payload["lines"] || [])
+    unless qonto_handles_vat_account?(socket) do
+      Accounts.ensure_for_purchase(socket.assigns.tenant, actor, payload["lines"] || [])
+    end
 
     case approve_document(task, params, :expense, payload, actor, socket) do
       {:ok, result} ->
@@ -812,7 +814,8 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
 
   defp approve_and_report(socket, params, kind, payload, label) do
     # Fork: before the approval transaction, where Ash notifications (audit) would be lost.
-    if kind == :vendor_bill and not attachment_only_qonto?(socket) do
+    # Skip when Qonto handles the attachment or manages 44566 after VAT-switch preflight.
+    if kind == :vendor_bill and not qonto_handles_vat_account?(socket) do
       Accounts.ensure_for_purchase(
         socket.assigns.tenant,
         socket.assigns.actor,
@@ -864,6 +867,14 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
   defp attachment_only_qonto?(socket) do
     match?(
       %{action: action} when action in [:attach_expense, :attach_bill],
+      socket.assigns[:qonto_match]
+    )
+  end
+
+  defp qonto_handles_vat_account?(socket) do
+    match?(
+      %{action: action}
+      when action in [:attach_expense, :attach_bill, :vat_switch, :vat_deduction_unset],
       socket.assigns[:qonto_match]
     )
   end
@@ -1161,6 +1172,10 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
   end
 
   defp approval_error_message({:missing_posting_slots, _slots} = reason) do
+    VendorBillAutoPost.error_message(reason)
+  end
+
+  defp approval_error_message({:period_closed, _date} = reason) do
     VendorBillAutoPost.error_message(reason)
   end
 

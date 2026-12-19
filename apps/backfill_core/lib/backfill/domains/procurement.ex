@@ -23,6 +23,7 @@ defmodule Backfill.Domains.Procurement do
       define(:approve_vendor_bill, action: :approve)
       define(:reject_vendor_bill, action: :reject)
       define(:void_vendor_bill, action: :void)
+      define(:upgrade_vendor_bill_proof, action: :upgrade_proof)
     end
 
     resource Backfill.Resources.Finance.BillPayment do

@@ -270,6 +270,15 @@ defmodule BackfillWeb.Api.Documents.Controller do
     )
   end
 
+  defp render_approval_error(conn, {:period_closed, %Date{} = date}) do
+    error(
+      conn,
+      :unprocessable_entity,
+      "period_closed",
+      "Cannot post: accounting period for #{Date.to_iso8601(date)} is closed."
+    )
+  end
+
   defp render_approval_error(conn, :bill_payment_allocation_valuation_unsupported) do
     error(
       conn,

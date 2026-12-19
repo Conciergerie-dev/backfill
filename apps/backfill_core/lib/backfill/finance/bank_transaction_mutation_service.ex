@@ -2111,13 +2111,52 @@ defmodule Backfill.Finance.BankTransactionMutationService do
   end
 
   # Preflight every batch item (standard plans and matched bills) before auto-posting any draft bill.
+  # Always rejects duplicate pending bill targets up front, then short-circuits when no matched
+  # bill requires auto-posting (standard batches, already-approved bills, or idempotent retries).
   defp prepare_batch_matched_bills(transactions, tenant, opts) do
     {matched_items, standard_items} = split_batch_items(transactions)
 
-    with :ok <- preflight_batch_standard_items(standard_items, tenant, opts),
-         {:ok, validated} <- preflight_batch_matched_bills(matched_items, tenant, opts) do
-      auto_post_batch_bills(validated, tenant, opts)
+    with :ok <- check_unique_pending_batch_bills(matched_items) do
+      if matched_items == [] or not any_pending_unposted_bill?(matched_items, tenant) do
+        :ok
+      else
+        with :ok <- preflight_batch_standard_items(standard_items, tenant, opts),
+             {:ok, validated} <- preflight_batch_matched_bills(matched_items, tenant, opts) do
+          auto_post_batch_bills(validated, tenant, opts)
+        end
+      end
     end
+  end
+
+  defp check_unique_pending_batch_bills(matched_items) do
+    Enum.reduce_while(matched_items, {:ok, MapSet.new()}, fn
+      {%BankTransaction{status: :pending} = txn, bill_id, _amount}, {:ok, seen} ->
+        case check_unique_batch_bill(seen, bill_id) do
+          :ok -> {:cont, {:ok, MapSet.put(seen, bill_id)}}
+          {:error, reason} -> {:halt, {:error, {txn.id, reason}}}
+        end
+
+      _non_pending, acc ->
+        {:cont, acc}
+    end)
+    |> case do
+      {:ok, _seen} -> :ok
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp any_pending_unposted_bill?(matched_items, tenant) do
+    Enum.any?(matched_items, fn {transaction, bill_id, _amount} ->
+      transaction.status == :pending and
+        case tenant_resource(VendorBill, bill_id, tenant.id) do
+          {:ok, %VendorBill{approval_status: status}}
+          when status in [:draft, :pending_approval] ->
+            true
+
+          _other ->
+            false
+        end
+    end)
   end
 
   defp split_batch_items(transactions) do
@@ -2134,12 +2173,32 @@ defmodule Backfill.Finance.BankTransactionMutationService do
     Enum.reduce_while(standard_items, :ok, fn transaction, :ok ->
       categorization = categorization_from_transaction(transaction)
 
-      case posting_plan(transaction, categorization, :standard, tenant, opts) do
-        {:ok, _plan} -> {:cont, :ok}
+      with :ok <- validate_tenant(transaction, tenant),
+           :ok <- require_pending_batch_transaction(transaction, tenant.id),
+           :ok <- VendorBillAutoPost.check_period_open(tenant, transaction.posted_at),
+           {:ok, _plan} <- posting_plan(transaction, categorization, :standard, tenant, opts) do
+        {:cont, :ok}
+      else
         {:error, reason} -> {:halt, {:error, {transaction.id, reason}}}
       end
     end)
   end
+
+  defp require_pending_batch_transaction(%BankTransaction{status: :pending} = txn, tenant_id) do
+    case Ash.get(BankTransaction, txn.id,
+           tenant: tenant_id,
+           authorize?: false,
+           not_found_error?: false
+         ) do
+      {:ok, %BankTransaction{status: :pending}} -> :ok
+      {:ok, %BankTransaction{}} -> {:error, :bank_transaction_not_pending}
+      {:ok, nil} -> {:error, :bank_transaction_not_found}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp require_pending_batch_transaction(_txn, _tenant_id),
+    do: {:error, :bank_transaction_not_pending}
 
   defp auto_post_batch_bills(validated, tenant, opts) do
     Enum.reduce_while(validated, :ok, fn {transaction, bill}, :ok ->
@@ -2167,6 +2226,7 @@ defmodule Backfill.Finance.BankTransactionMutationService do
 
       with :ok <- check_unique_batch_bill(seen_bills, bill_id),
            :ok <- validate_tenant(transaction, tenant),
+           :ok <- require_pending_batch_transaction(transaction, tenant.id),
            {:ok, bill} <- tenant_resource(VendorBill, bill_id, tenant.id),
            :ok <-
              preflight_matched_bill_plan(transaction, categorization, bill, amount, tenant, opts) do

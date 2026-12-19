@@ -181,6 +181,12 @@ defmodule Backfill.Finance.VendorBillAutoPost do
   def error_message(:bank_posting_attempt_missing),
     do: "Cannot unpost payment: bank posting attempt metadata is missing."
 
+  def error_message(:bank_unpost_target_head_changed),
+    do: "Cannot unpost payment: the linked expense was modified after posting."
+
+  def error_message({:invalid_payload, _errors}),
+    do: "Cannot post: the supplier bill dates or amounts are invalid."
+
   def error_message(:bank_transaction_vendor_mismatch),
     do: "Cannot post payment: bank transaction vendor does not match the linked supplier bill."
 

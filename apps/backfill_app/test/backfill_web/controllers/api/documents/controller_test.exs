@@ -473,7 +473,7 @@ defmodule BackfillWeb.Api.Documents.ControllerTest do
          %{client: client, tenant: tenant} do
       alias Backfill.AccountsFixtures
       alias Backfill.Actor
-      alias Backfill.Domains.Banking
+      alias Backfill.Domains.{Banking, Ledger}
       alias Backfill.Finance.BankTransactionMutationService
       alias Backfill.Platform.ConnectionDefaults
       alias Backfill.Repo
@@ -729,6 +729,87 @@ defmodule BackfillWeb.Api.Documents.ControllerTest do
 
       closed_err = client |> approve(upload_closed.id) |> json_response(422)
       assert closed_err["code"] == "period_closed"
+
+      # 5) Malformed OCR date & missing supplier during VAT switch -> 422 (not 500)
+      Repo.query!("UPDATE tenants SET books_closed_through = NULL WHERE id = $1", [
+        Ecto.UUID.dump!(tenant.id)
+      ])
+
+      upload_bad_date =
+        deposited!(
+          tenant,
+          extracted_invoice(%{
+            "invoice_number" => "F-BAD-DATE-1",
+            "invoice_date" => "18/12/2026",
+            "total_amount" => 120.0,
+            "subtotal" => 100.0,
+            "tax_amount" => 20.0,
+            "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+          }),
+          "qonto:http-bad-date"
+        )
+
+      link_qonto.(upload_bad_date, txn_closed)
+
+      bad_date_err = client |> approve(upload_bad_date.id) |> json_response(422)
+      assert bad_date_err["code"] == "invalid_payload"
+
+      upload_no_vendor =
+        deposited!(
+          tenant,
+          extracted_invoice(%{
+            "vendor_name" => nil,
+            "invoice_number" => "F-NO-VENDOR-1",
+            "invoice_date" => "2026-12-01",
+            "total_amount" => 120.0,
+            "subtotal" => 100.0,
+            "tax_amount" => 20.0,
+            "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+          }),
+          "qonto:http-no-vendor"
+        )
+
+      link_qonto.(upload_no_vendor, txn_closed)
+
+      no_vendor_err = client |> approve(upload_no_vendor.id) |> json_response(422)
+      assert no_vendor_err["code"] == "document_approval_party_required"
+
+      # 6) Ambiguous supplier name -> 409 document_approval_reference_changed
+      for suffix <- ["a", "b"] do
+        {:ok, _v} =
+          Ledger.create_canonical_vendor(
+            %{
+              tenant_id: tenant.id,
+              canonical: %{
+                "source_system" => "manual",
+                "source_id" => "ambiguous-vendor-#{suffix}",
+                "name" => "Ambiguous SAS"
+              }
+            },
+            tenant: tenant.id,
+            actor: ui_actor
+          )
+      end
+
+      upload_ambiguous =
+        deposited!(
+          tenant,
+          extracted_invoice(%{
+            "vendor_name" => "Ambiguous SAS",
+            "invoice_number" => "F-AMB-1",
+            "invoice_date" => "2026-12-01",
+            "total_amount" => 120.0,
+            "subtotal" => 100.0,
+            "tax_amount" => 20.0,
+            "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+          }),
+          "qonto:http-ambiguous"
+        )
+
+      link_qonto.(upload_ambiguous, txn_closed)
+
+      ambiguous_err = client |> approve(upload_ambiguous.id) |> json_response(409)
+      assert ambiguous_err["code"] == "document_approval_reference_changed"
     end
   end
 

@@ -351,6 +351,42 @@ defmodule BackfillWeb.Api.Documents.Controller do
     )
   end
 
+  defp render_approval_error(conn, :bank_unpost_target_head_changed) do
+    error(
+      conn,
+      :conflict,
+      "bank_unpost_target_head_changed",
+      "The linked expense was modified after posting and cannot be unposted automatically."
+    )
+  end
+
+  defp render_approval_error(conn, :document_approval_party_required) do
+    error(
+      conn,
+      :unprocessable_entity,
+      "document_approval_party_required",
+      "A supplier or merchant name is required to create the supplier bill."
+    )
+  end
+
+  defp render_approval_error(conn, :document_approval_reference_changed) do
+    error(
+      conn,
+      :conflict,
+      "document_approval_reference_changed",
+      "The referenced supplier is ambiguous or changed during approval."
+    )
+  end
+
+  defp render_approval_error(conn, {:invalid_payload, _errors}) do
+    error(
+      conn,
+      :unprocessable_entity,
+      "invalid_payload",
+      "The extracted document payload has invalid or missing fields (check dates and amounts)."
+    )
+  end
+
   defp render_approval_error(conn, :forbidden) do
     error(conn, :forbidden, "forbidden", "This endpoint requires the documents:write scope")
   end

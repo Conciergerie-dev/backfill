@@ -13,7 +13,7 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
   alias Backfill.Documents.{Approval, Status}
   alias Backfill.Domains.{Banking, Finance, Inbox, Ledger, Procurement}
   alias Backfill.Finance.{BankTransactionMutationService, VendorBillAutoPost}
-  alias Backfill.Inbound.Finance.VendorBillWorkflow
+  alias Backfill.Inbound.Finance.{ExpenseWorkflow, VendorBillWorkflow}
   alias Backfill.Inbox.DocumentApproval
   alias Backfill.Inbox.DocumentApproval.QontoMatch
   alias Backfill.Matching.RuleMatcher
@@ -1215,6 +1215,132 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
       assert reloaded_txn.status == :pending
       assert reloaded_txn.metadata["matched_vendor_bill_id"] == bill_id
       assert count_records(context.tenant.id, VendorBill) == 1
+    end
+
+    test "posted Expense matched via edge_type :matches only attaches receipt and never triggers a VAT switch",
+         context do
+      set_vat(context.tenant.id, %{"deduction" => "full"})
+
+      # Create an existing standalone Expense and match it to a bank transaction (:matches edge)
+      {:ok, exp_result} =
+        ExpenseWorkflow.process(
+          context.tenant,
+          %{
+            "source_system" => "api",
+            "source_id" => "standalone-exp-#{System.unique_integer([:positive])}",
+            "expense_id" => "standalone-exp-#{System.unique_integer([:positive])}",
+            "amount" => "120.00",
+            "currency" => "EUR",
+            "expense_date" => "2026-12-01",
+            "description" => "Standalone OVH expense",
+            "approval_status" => "approved",
+            "expense_account_id" => context.expense_account.id,
+            "payment_account_id" => context.bank_gl.id,
+            "metadata" => %{}
+          },
+          actor: context.ui_actor,
+          actor_provenance: [
+            surface: :ui,
+            action: :create,
+            idempotency_key: "standalone-exp-#{System.unique_integer([:positive])}",
+            idempotency_scope: "expense:test:standalone",
+            executor_id: "DocumentApprovalQontoTest/standalone"
+          ],
+          quarantine?: false,
+          reactor_async?: false,
+          workflow_tracking?: false
+        )
+
+      expense_id = exp_result.document_id
+      txn = create_bank_txn!(context, "-120.00", "EUR", "bill_payment")
+
+      {:ok, %{bank_transaction: matched_txn}} =
+        BankTransactionMutationService.apply_to_expense(
+          txn,
+          expense_id,
+          context.tenant,
+          actor: context.ui_actor,
+          surface: :ui
+        )
+
+      {_task, upload} =
+        qonto_document_task!(
+          context.tenant,
+          invoice(%{
+            "invoice_date" => "2026-12-01",
+            "total_amount" => 120.0,
+            "subtotal" => 100.0,
+            "tax_amount" => 20.0,
+            "tax_breakdown" => [
+              %{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}
+            ]
+          }),
+          matched_txn
+        )
+
+      preview =
+        QontoMatch.preview(
+          context.tenant,
+          upload,
+          "120.00",
+          "EUR",
+          [%{"line_type" => "tax", "amount" => "20.00"}],
+          "shared",
+          "20.00"
+        )
+
+      assert preview.action == :attach_expense
+      assert preview.target.id == expense_id
+
+      assert {:ok, %{record_type: "expense", record_id: ^expense_id, merged: true}} =
+               api_approve(context, upload, "matched-expense-no-vat-switch")
+
+      assert count_records(context.tenant.id, VendorBill) == 0
+      assert count_records(context.tenant.id, BillPayment) == 0
+
+      expense = TenantRecords.get!(context.tenant.id, Expense, expense_id)
+      assert expense.approval_status == :approved
+      assert length(attachments(context.tenant.id, expense_id)) == 1
+    end
+
+    test "VAT switch rejects malformed OCR invoice_date during preflight without unposting or creating 44566",
+         context do
+      set_vat(context.tenant.id, %{"deduction" => "full"})
+
+      txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+      post_expense!(context, txn)
+
+      {_task, upload} =
+        qonto_document_task!(
+          context.tenant,
+          invoice(%{
+            "invoice_date" => "18/12/2026",
+            "due_date" => "31/12/2026",
+            "total_amount" => 120.0,
+            "subtotal" => 100.0,
+            "tax_amount" => 20.0,
+            "tax_breakdown" => [
+              %{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}
+            ]
+          }),
+          txn
+        )
+
+      assert {:error, {:invalid_payload, errors}} =
+               api_approve(context, upload, "bad-ocr-date")
+
+      assert Map.has_key?(errors, :bill_date) or Map.has_key?(errors, :document_date)
+
+      assert Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false).status ==
+               :posted
+
+      assert count_records(context.tenant.id, VendorBill) == 0
+
+      assert is_nil(
+               Account
+               |> Ash.Query.for_read(:by_slot, %{slot: "tax_recoverable"})
+               |> Ash.read_one!(tenant: context.tenant.id)
+             )
     end
   end
 

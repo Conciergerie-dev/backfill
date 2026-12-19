@@ -728,6 +728,193 @@ defmodule Backfill.Finance.BankMatchedBillPostTest do
              :draft
   end
 
+  test "post_batch/3 refuses mixed batch with closed-period or non-pending standard item without auto-posting draft bill",
+       context do
+    {txn_matched, bill_draft} = create_matched_pending!(context, "75.00")
+
+    {:ok, txn_closed_std} =
+      Banking.ingest_bank_transaction(
+        %{
+          tenant_id: context.tenant.id,
+          bank_account_id: context.bank_account.id,
+          canonical: %{
+            "source_system" => "qonto",
+            "source_id" => "qonto-std-closed-batch",
+            "amount" => Decimal.new("-30.00"),
+            "currency" => "EUR",
+            "posted_at" => ~U[2026-11-15 12:00:00Z],
+            "description" => "Closed period expense",
+            "transaction_type" => "expense"
+          }
+        },
+        tenant: context.tenant.id,
+        authorize?: false
+      )
+
+    {:ok, txn_closed_std} =
+      Banking.categorize_bank_transaction(
+        txn_closed_std,
+        %{transaction_type: "expense", expense_account_id: context.expense_account.id},
+        tenant: context.tenant.id,
+        actor: context.actor
+      )
+
+    Repo.query!(
+      "UPDATE tenants SET books_closed_through = $1, closing_date_enforcement = 'hard_block' WHERE id = $2",
+      [~D[2026-11-30], Ecto.UUID.dump!(context.tenant.id)]
+    )
+
+    assert {:error, {failed_id, {:period_closed, ~D[2026-11-15]}}} =
+             BankTransactionMutationService.post_batch(
+               [txn_matched, txn_closed_std],
+               context.tenant,
+               actor: context.actor,
+               surface: :ui
+             )
+
+    assert failed_id == txn_closed_std.id
+    assert count_records(context.tenant.id, BillPayment) == 0
+
+    assert Procurement.get_canonical_vendor_bill!(bill_draft.id, tenant: context.tenant.id).approval_status ==
+             :draft
+
+    # Open books back up, post a standard transaction, then include it in a mixed batch
+    Repo.query!("UPDATE tenants SET books_closed_through = NULL WHERE id = $1", [
+      Ecto.UUID.dump!(context.tenant.id)
+    ])
+
+    {:ok, %{bank_transaction: already_posted_std}} =
+      BankTransactionMutationService.post(txn_closed_std, context.tenant,
+        actor: context.actor,
+        surface: :ui
+      )
+
+    assert {:error, {failed_non_pending_id, :bank_transaction_not_pending}} =
+             BankTransactionMutationService.post_batch(
+               [txn_matched, already_posted_std],
+               context.tenant,
+               actor: context.actor,
+               surface: :ui
+             )
+
+    assert failed_non_pending_id == already_posted_std.id
+
+    assert Procurement.get_canonical_vendor_bill!(bill_draft.id, tenant: context.tenant.id).approval_status ==
+             :draft
+  end
+
+  test "post_batch/3 idempotent retry succeeds on already-posted batch containing a matched vendor bill",
+       context do
+    {txn_matched, bill} = create_matched_pending!(context, "92.00")
+
+    {:ok, txn_std} =
+      Banking.ingest_bank_transaction(
+        %{
+          tenant_id: context.tenant.id,
+          bank_account_id: context.bank_account.id,
+          canonical: %{
+            "source_system" => "qonto",
+            "source_id" => "qonto-std-retry-batch",
+            "amount" => Decimal.new("-18.00"),
+            "currency" => "EUR",
+            "posted_at" => ~U[2026-12-01 12:00:00Z],
+            "description" => "Standard expense in retry batch",
+            "transaction_type" => "expense"
+          }
+        },
+        tenant: context.tenant.id,
+        authorize?: false
+      )
+
+    {:ok, txn_std} =
+      Banking.categorize_bank_transaction(
+        txn_std,
+        %{transaction_type: "expense", expense_account_id: context.expense_account.id},
+        tenant: context.tenant.id,
+        actor: context.actor
+      )
+
+    opts = [actor: context.actor, surface: :ui, idempotency_key: "batch-matched-retry-1"]
+
+    assert {:ok, first_results} =
+             BankTransactionMutationService.post_batch(
+               [txn_matched, txn_std],
+               context.tenant,
+               opts
+             )
+
+    posted_txns = Enum.map(first_results, & &1.bank_transaction)
+    assert Enum.all?(posted_txns, &(&1.status == :posted))
+
+    # Retry with reloaded :posted transactions must replay accepted_retry cleanly
+    assert {:ok, retry_results} =
+             BankTransactionMutationService.post_batch(posted_txns, context.tenant, opts)
+
+    assert Enum.map(retry_results, & &1.mutation_id) ==
+             Enum.map(first_results, & &1.mutation_id)
+
+    # Retry with initial stale :pending structs must also replay accepted_retry cleanly
+    assert {:ok, stale_retry_results} =
+             BankTransactionMutationService.post_batch(
+               [txn_matched, txn_std],
+               context.tenant,
+               opts
+             )
+
+    assert Enum.map(stale_retry_results, & &1.mutation_id) ==
+             Enum.map(first_results, & &1.mutation_id)
+
+    assert count_records(context.tenant.id, BillPayment) == 1
+
+    assert Procurement.get_canonical_vendor_bill!(bill.id, tenant: context.tenant.id).payment_status ==
+             :paid
+  end
+
+  test "post_batch/3 rejects two pending transactions targeting the same already-approved bill up front",
+       context do
+    {txn1, bill} = create_matched_pending!(context, "64.00")
+
+    {:ok, _approved} =
+      VendorBillAutoPost.ensure_posted(bill, context.tenant,
+        actor: context.actor,
+        surface: :ui
+      )
+
+    {:ok, txn2} =
+      Banking.ingest_bank_transaction(
+        %{
+          tenant_id: context.tenant.id,
+          bank_account_id: context.bank_account.id,
+          canonical: %{
+            "source_system" => "qonto",
+            "source_id" => "qonto-dup-approved-bill",
+            "amount" => Decimal.new("-64.00"),
+            "currency" => "EUR",
+            "posted_at" => ~U[2026-12-01 12:00:00Z],
+            "description" => "Duplicate approved bill match",
+            "transaction_type" => "bill_payment"
+          }
+        },
+        tenant: context.tenant.id,
+        authorize?: false
+      )
+
+    :ok =
+      QontoMatch.link_pending_bank_transaction(context.tenant.id, txn2, bill.id, context.actor)
+
+    txn2 =
+      Banking.get_bank_transaction!(txn2.id, tenant: context.tenant.id, authorize?: false)
+
+    assert {:error, {failed_id, :duplicate_matched_vendor_bill}} =
+             BankTransactionMutationService.post_batch([txn1, txn2], context.tenant,
+               actor: context.actor,
+               surface: :ui
+             )
+
+    assert failed_id == txn2.id
+    assert count_records(context.tenant.id, BillPayment) == 0
+  end
+
   # Helpers
 
   defp create_matched_pending!(context, amount_str, opts \\ []) do

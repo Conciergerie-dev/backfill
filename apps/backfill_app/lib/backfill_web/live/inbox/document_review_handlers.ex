@@ -1166,7 +1166,8 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
               :bank_transaction_bank_account_inactive,
               :bank_transaction_bank_account_currency_mismatch,
               :api_connection_required,
-              :bank_posting_attempt_missing
+              :bank_posting_attempt_missing,
+              :bank_unpost_target_head_changed
             ] do
     VendorBillAutoPost.error_message(reason)
   end
@@ -1176,6 +1177,10 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
   end
 
   defp approval_error_message({:period_closed, _date} = reason) do
+    VendorBillAutoPost.error_message(reason)
+  end
+
+  defp approval_error_message({:invalid_payload, _errors} = reason) do
     VendorBillAutoPost.error_message(reason)
   end
 

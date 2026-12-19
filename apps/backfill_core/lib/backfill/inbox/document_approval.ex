@@ -31,6 +31,8 @@ defmodule Backfill.Inbox.DocumentApproval do
     VendorBillWorkflow
   }
 
+  alias Backfill.Inbound.Payloads.VendorBill, as: VendorBillPayload
+
   alias Backfill.LedgerCI.CanonicalJSON
   alias Backfill.Platform.ConnectionDefaults
   alias Backfill.Provenance.Codecs.Expense, as: ExpenseCodec
@@ -1088,28 +1090,7 @@ defmodule Backfill.Inbox.DocumentApproval do
            ),
          {:ok, vendor} <-
            ensure_party(tenant, task, Vendor, payload["vendor_id"], payload["vendor_name"], actor) do
-      bill_date = presence(payload["bill_date"])
-
-      workflow_payload =
-        payload
-        |> Map.take(
-          ~w(source_system source_id connection_id document_number currency total_amount metadata)
-        )
-        |> Map.merge(%{
-          "bill_id" => payload["source_id"],
-          "vendor_id" => vendor.id,
-          "document_date" => bill_date,
-          "effective_date" => bill_date,
-          "bill_date" => bill_date,
-          "due_date" => presence(payload["due_date"]) || bill_date,
-          # Without VAT lines, the subtotal is the total.
-          "subtotal" => presence(payload["subtotal"]) || payload["total_amount"],
-          "tax_amount" => presence(payload["tax_amount"]),
-          # Posting stays the bill's own lifecycle step (journal entries, approval settings).
-          "status" => "draft",
-          "approval_status" => "draft",
-          "lines" => Enum.map(lines, &direct_line(&1, ["account_id"]))
-        })
+      workflow_payload = vendor_bill_workflow_payload(payload, lines, vendor.id)
 
       VendorBillWorkflow.process(
         tenant,
@@ -1148,6 +1129,30 @@ defmodule Backfill.Inbox.DocumentApproval do
 
       QuoteWorkflow.process(tenant, workflow_payload, direct_opts(:quote, actor, command_key, []))
     end
+  end
+
+  defp vendor_bill_workflow_payload(payload, lines, vendor_id) do
+    bill_date = presence(payload["bill_date"])
+
+    payload
+    |> Map.take(
+      ~w(source_system source_id connection_id document_number currency total_amount metadata)
+    )
+    |> Map.merge(%{
+      "bill_id" => payload["source_id"],
+      "vendor_id" => vendor_id,
+      "document_date" => bill_date,
+      "effective_date" => bill_date,
+      "bill_date" => bill_date,
+      "due_date" => presence(payload["due_date"]) || bill_date,
+      # Without VAT lines, the subtotal is the total.
+      "subtotal" => presence(payload["subtotal"]) || payload["total_amount"],
+      "tax_amount" => presence(payload["tax_amount"]),
+      # Posting stays the bill's own lifecycle step (journal entries, approval settings).
+      "status" => "draft",
+      "approval_status" => "draft",
+      "lines" => Enum.map(lines, &direct_line(&1, ["account_id"]))
+    })
   end
 
   defp valid_lines?(lines), do: is_list(lines) and lines != [] and Enum.all?(lines, &is_map/1)
@@ -2107,10 +2112,40 @@ defmodule Backfill.Inbox.DocumentApproval do
            true <-
              (not is_nil(party) or presence(payload["vendor_name"]) != nil) ||
                {:error, :document_approval_party_required} do
-        :ok
+        validate_vat_switch_bill_payload(payload, lines, party)
       end
     end)
   end
+
+  defp validate_vat_switch_bill_payload(payload, lines, party) do
+    vendor_id = if party, do: party.id, else: "preflight-vendor"
+    workflow_payload = vendor_bill_workflow_payload(payload, lines, vendor_id)
+
+    with {:ok, validated} <- VendorBillPayload.validate(workflow_payload),
+         :ok <- require_bill_date(validated.bill_date) do
+      validate_decimal_fields(validated)
+    end
+  end
+
+  defp require_bill_date(%Date{}), do: :ok
+
+  defp require_bill_date(_missing),
+    do: {:error, {:invalid_payload, %{bill_date: ["can't be blank"]}}}
+
+  defp validate_decimal_fields(validated) do
+    invalid =
+      [
+        total_amount: validated.total_amount,
+        subtotal: validated.subtotal,
+        tax_amount: validated.tax_amount
+      ]
+      |> Enum.reject(fn {_field, value} -> is_nil(value) or valid_decimal?(value) end)
+      |> Map.new(fn {field, _value} -> {field, ["is invalid"]} end)
+
+    if invalid == %{}, do: :ok, else: {:error, {:invalid_payload, invalid}}
+  end
+
+  defp valid_decimal?(value), do: match?({:ok, _dec}, Decimal.cast(value))
 
   defp create_vat_switch_bill(ctx, payload) do
     Repo.transaction(fn ->

@@ -252,8 +252,8 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
   defp classify_transaction(tenant_id, %BankTransaction{status: status} = txn)
        when status in [:posted, :reconciled] do
     case linked_target(tenant_id, txn) do
-      {:expense, expense_id} ->
-        resolve_expense(tenant_id, txn, expense_id)
+      {:expense, expense_id, edge_type} ->
+        resolve_expense(tenant_id, txn, expense_id, edge_type)
 
       {:bill_payment, bill_payment_id} ->
         resolve_bill_payment(tenant_id, txn, bill_payment_id)
@@ -314,8 +314,8 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
       end
 
     case query |> limit(1) |> Repo.one() do
-      %DocumentEdge{target_document_type: type, target_document_id: id} ->
-        classify_document_type(type, id)
+      %DocumentEdge{target_document_type: type, target_document_id: id, edge_type: edge_type} ->
+        classify_document_type(type, id, edge_type)
 
       nil ->
         nil
@@ -330,22 +330,24 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
     |> Repo.one()
     |> case do
       %CanonicalVersion{document_type: type, document_id: id} ->
-        classify_document_type(type, id)
+        # Without an active :causes DocumentEdge, treat expenses as attach-only to avoid double charges.
+        classify_document_type(type, id, :matches)
 
       nil ->
         nil
     end
   end
 
-  defp classify_document_type(type, id) when type in ["expense", "finance.expense"],
-    do: {:expense, id}
+  defp classify_document_type(type, id, edge_type) when type in ["expense", "finance.expense"],
+    do: {:expense, id, edge_type}
 
-  defp classify_document_type(type, id) when type in ["bill_payment", "finance.bill_payment"],
-    do: {:bill_payment, id}
+  defp classify_document_type(type, id, _edge_type)
+       when type in ["bill_payment", "finance.bill_payment"],
+       do: {:bill_payment, id}
 
-  defp classify_document_type(_type, _id), do: nil
+  defp classify_document_type(_type, _id, _edge_type), do: nil
 
-  defp resolve_expense(tenant_id, txn, expense_id) do
+  defp resolve_expense(tenant_id, txn, expense_id, edge_type) do
     Expense
     |> where(
       [e],
@@ -354,7 +356,13 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
     |> Repo.one()
     |> case do
       %Expense{} = expense ->
-        tag = if txn.status == :reconciled, do: :reconciled_expense, else: :posted_expense
+        # Only bank-created expenses (:causes) are voided on unpost; matched standalone expenses
+        # (:matches) stay active on unpost, so they must never trigger a VAT switch.
+        tag =
+          if txn.status == :posted and edge_type == :causes,
+            do: :posted_expense,
+            else: :reconciled_expense
+
         {:ok, {tag, txn, expense}}
 
       nil ->

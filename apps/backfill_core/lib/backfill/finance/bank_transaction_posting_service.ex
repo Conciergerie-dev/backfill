@@ -10,9 +10,12 @@ defmodule Backfill.Finance.BankTransactionPostingService do
   committed together; stale posted-version links are never cleared as a repair
   side effect.
 
-  Invoice payments and bill payments are intentionally not handled here —
-  they require match selection and flow through `InvoiceMatcher` /
-  `BillMatcher` in the banking UI.
+  Invoice payments and unmatched bill payments are intentionally not handled
+  here — they require match selection and flow through `InvoiceMatcher` /
+  `BillMatcher` in the banking UI. Pre-matched `bill_payment` transactions
+  carrying a `matched_vendor_bill_id` delegate to
+  `BankTransactionMutationService.post/3` (auto-posting the draft bill when
+  needed).
   """
 
   alias Backfill.Finance.BankTransactionMutationService
@@ -123,9 +126,14 @@ defmodule Backfill.Finance.BankTransactionPostingService do
       )
 
     result =
-      if fetch(categorize_params, :transaction_type) == "bill_payment" and
+      if transaction.transaction_type == "bill_payment" and
+           fetch(categorize_params, :transaction_type) == "bill_payment" and
            is_binary(QontoMatch.matched_vendor_bill_id(transaction)) do
-        BankTransactionMutationService.post(transaction, tenant, command_opts)
+        BankTransactionMutationService.post(
+          transaction,
+          tenant,
+          Keyword.put_new(command_opts, :categorization, categorize_params)
+        )
       else
         BankTransactionMutationService.categorize_and_post(
           transaction,

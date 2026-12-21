@@ -910,17 +910,12 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
 
   defp handle_standard_expense_approve(params, socket) do
     case prepare_expense_approval(params, socket) do
-      {:ok, _task, payload, _actor} = ready ->
-        if Accounts.deduction_missing?(socket.assigns.tenant, payload["lines"] || []) do
-          {:noreply,
-           put_flash(
-             socket,
-             :error,
-             "Choose whether this company deducts VAT in Settings > Accounting before posting."
-           )}
-        else
-          approve_expense(ready, params, socket)
-        end
+      {:ok, _task, _payload, _actor} = ready ->
+        approve_expense(ready, params, socket)
+
+      {:error, :vat_deduction_unset} ->
+        {:noreply,
+         put_flash(socket, :error, VendorBillAutoPost.error_message(:vat_deduction_unset))}
 
       {:error, reason} ->
         {:noreply,
@@ -1064,24 +1059,34 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
     tenant = socket.assigns.tenant
     actor = socket.assigns.actor
     metadata = socket.assigns.detail.metadata || %{}
+    merchant = review_value(params, metadata, "merchant_name")
+    currency = resolved_currency(%{}, metadata, tenant)
+    vat = vat_payload(params, metadata, "receipt_total", merchant || "Receipt total", currency)
     payment_method = review_value(params, metadata, "payment_method")
     payment_slot = if payment_method in ["credit", "credit_card"], do: "credit_card", else: "cash"
-    currency = resolved_currency(%{}, metadata, tenant)
 
-    with {:ok, %Account{} = expense_account} <-
-           account_for_slot("expense", tenant, actor),
-         {:ok, %Account{} = payment_account} <-
-           account_for_slot(payment_slot, tenant, actor) do
-      {:ok, socket.assigns.detail,
-       expense_review_payload(
-         params,
-         metadata,
-         payment_method,
-         expense_account,
-         payment_account,
-         currency
-       ), actor}
+    with :ok <- check_expense_vat_deduction(tenant, vat),
+         {:ok, %Account{} = expense_account} <- account_for_slot("expense", tenant, actor),
+         {:ok, %Account{} = payment_account} <- account_for_slot(payment_slot, tenant, actor) do
+      payload =
+        expense_review_payload(
+          params,
+          metadata,
+          payment_method,
+          expense_account,
+          payment_account,
+          currency
+        )
+        |> merge_expense_vat(vat, expense_account)
+
+      {:ok, socket.assigns.detail, payload, actor}
     end
+  end
+
+  defp check_expense_vat_deduction(tenant, vat) do
+    if Accounts.deduction_missing?(tenant, vat["lines"] || []),
+      do: {:error, :vat_deduction_unset},
+      else: :ok
   end
 
   defp expense_review_payload(
@@ -1114,14 +1119,11 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
         "filename" => metadata["filename"]
       }
     }
-    |> merge_expense_vat(params, metadata, merchant, expense_account, currency)
   end
 
   # Fork: HT charge lines and one tax line per rate (an expense has no subtotal field);
   # an expense's VAT allocation is always shared.
-  defp merge_expense_vat(payload, params, metadata, merchant, expense_account, currency) do
-    vat = vat_payload(params, metadata, "receipt_total", merchant || "Receipt total", currency)
-
+  defp merge_expense_vat(payload, vat, expense_account) do
     lines =
       Enum.map(vat["lines"], fn line ->
         {account_id, line} = Map.pop(line, "account_id")

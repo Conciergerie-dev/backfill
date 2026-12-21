@@ -14,7 +14,7 @@ defmodule BackfillWeb.InboxLiveQontoTest do
   alias Backfill.Platform.ConnectionDefaults
   alias Backfill.Repo
   alias Backfill.Resources.{Attachment, Upload}
-  alias Backfill.Resources.Finance.{Account, VendorBill}
+  alias Backfill.Resources.Finance.{Account, Expense, VendorBill}
   alias Backfill.TenantsFixtures
   alias Backfill.Test.TenantRecords
 
@@ -624,6 +624,56 @@ defmodule BackfillWeb.InboxLiveQontoTest do
       )
 
     assert bill.metadata["vat_allocation"] == "taxed"
+  end
+
+  test "Qonto credit-card receipt with VAT and :unset setting reports VAT setting error even without credit_card slot",
+       context do
+    Repo.query!("UPDATE tenants SET vat_settings = $1 WHERE id = $2", [
+      %{},
+      Ecto.UUID.dump!(context.tenant.id)
+    ])
+
+    Repo.with_tenant(context.tenant.id, fn ->
+      Repo.query!(
+        "UPDATE finance_accounts SET slot = NULL WHERE tenant_id = $1 AND slot = 'credit_card'",
+        [Ecto.UUID.dump!(context.tenant.id)]
+      )
+    end)
+
+    txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+    %{bank_transaction: posted_txn} = post_expense!(context, txn)
+
+    extracted = %{
+      "document_type" => "receipt",
+      "merchant_name" => "OVH",
+      "receipt_date" => "2026-12-01",
+      "currency" => "EUR",
+      "payment_method" => "credit_card",
+      "receipt_total" => 120.0,
+      "subtotal" => 100.0,
+      "tax_amount" => 20.0,
+      "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+    }
+
+    {task, _upload} = qonto_document_task!(context.tenant, extracted, posted_txn)
+
+    {:ok, view, html} = live(context.conn, ~p"/inbox?id=#{task.id}")
+    assert html =~ ~r/id="doc-review-receipt-as-expense"[^>]*checked/
+
+    submit_html =
+      view
+      |> form("#doc-review-form", %{})
+      |> render_submit()
+
+    assert has_element?(
+             view,
+             "#flash-error",
+             "Choose whether this company deducts VAT in Settings"
+           )
+
+    refute submit_html =~ "Required expense account is unavailable"
+    assert count_records(context.tenant.id, VendorBill) == 0
+    assert count_records(context.tenant.id, Expense) == 1
   end
 
   # Helpers

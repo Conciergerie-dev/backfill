@@ -5,8 +5,12 @@ defmodule Backfill.Finance.BankTransactionPostingServiceTest do
 
   import Backfill.TenantsFixtures
 
+  alias Backfill.AccountsFixtures
+  alias Backfill.Actor
   alias Backfill.Domains.Banking
   alias Backfill.Finance.BankTransactionPostingService, as: Service
+  alias Backfill.Platform.ConnectionDefaults
+  alias Backfill.Resources.Finance.Account
 
   describe "validate_required_account/1" do
     test "requires an expense account for expense-type transactions" do
@@ -131,6 +135,80 @@ defmodule Backfill.Finance.BankTransactionPostingServiceTest do
       {:ok, reloaded} = Banking.get_bank_transaction(transaction.id, tenant: tenant.id)
       assert is_nil(reloaded.canonical_document_version_id)
       assert reloaded.status == :pending
+    end
+
+    test "does not bypass categorize_params when an expense transaction carries a stale matched_vendor_bill_id" do
+      tenant = tenant_fixture(%{with_default_chart: true, functional_currency: "EUR"})
+      _conn = ConnectionDefaults.ensure_api_connection_id!(tenant)
+      {user, _tenant, tenant_user} = AccountsFixtures.user_with_tenant_fixture(%{tenant: tenant})
+      actor = Actor.new(user, tenant, tenant_user)
+
+      bank_gl =
+        Account
+        |> Ash.Query.for_read(:by_slot, %{slot: "cash"})
+        |> Ash.read_one!(tenant: tenant.id)
+
+      expense_account =
+        Account
+        |> Ash.Query.for_read(:by_slot, %{slot: "expense"})
+        |> Ash.read_one!(tenant: tenant.id)
+
+      {:ok, bank_account} =
+        Banking.create_bank_account(
+          %{
+            tenant_id: tenant.id,
+            source_system: "test",
+            source_id: "acc_#{System.unique_integer([:positive])}",
+            institution_name: "Test Bank",
+            name: "Test Checking",
+            account_type: "checking",
+            currency: "EUR",
+            gl_account_id: bank_gl.id,
+            status: :active
+          },
+          tenant: tenant.id
+        )
+
+      {:ok, txn} =
+        Banking.create_bank_transaction(
+          %{
+            tenant_id: tenant.id,
+            bank_account_id: bank_account.id,
+            source_system: "qonto",
+            source_id: "txn_#{System.unique_integer([:positive])}",
+            amount: Decimal.new("-42.00"),
+            currency: "EUR",
+            posted_at: DateTime.utc_now(),
+            description: "OVH SAS",
+            merchant_name: "OVH",
+            transaction_type: "bill_payment",
+            metadata: %{"matched_vendor_bill_id" => Ecto.UUID.generate()},
+            status: :pending
+          },
+          tenant: tenant.id
+        )
+
+      {:ok, txn} =
+        Banking.categorize_bank_transaction(
+          txn,
+          %{transaction_type: "expense", expense_account_id: expense_account.id},
+          tenant: tenant.id,
+          actor: actor
+        )
+
+      assert {:error, {:post, _txn, reason}} =
+               Service.categorize_and_post(
+                 txn,
+                 %{transaction_type: "bill_payment"},
+                 tenant,
+                 actor: actor
+               )
+
+      assert reason == :bank_transaction_posting_target_required
+
+      {:ok, reloaded} = Banking.get_bank_transaction(txn.id, tenant: tenant.id)
+      assert reloaded.status == :pending
+      assert reloaded.transaction_type == "expense"
     end
   end
 

@@ -810,6 +810,32 @@ defmodule BackfillWeb.Api.Documents.ControllerTest do
 
       ambiguous_err = client |> approve(upload_ambiguous.id) |> json_response(409)
       assert ambiguous_err["code"] == "document_approval_reference_changed"
+
+      # 7) Inactive bank GL account during VAT switch -> 422 bank_transaction_account_dependency_inactive
+      Repo.query!(
+        "UPDATE finance_accounts SET active = false WHERE id = $1",
+        [Ecto.UUID.dump!(bank_gl.id)]
+      )
+
+      upload_inactive_gl =
+        deposited!(
+          tenant,
+          extracted_invoice(%{
+            "vendor_name" => "OVH",
+            "invoice_number" => "F-INACTIVE-GL-1",
+            "invoice_date" => "2026-12-01",
+            "total_amount" => 120.0,
+            "subtotal" => 100.0,
+            "tax_amount" => 20.0,
+            "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+          }),
+          "qonto:http-inactive-gl"
+        )
+
+      link_qonto.(upload_inactive_gl, txn_closed)
+
+      inactive_gl_err = client |> approve(upload_inactive_gl.id) |> json_response(422)
+      assert inactive_gl_err["code"] == "bank_transaction_account_dependency_inactive"
     end
   end
 

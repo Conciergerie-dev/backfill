@@ -1176,11 +1176,14 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
               :vendor_bill_approval_required,
               :bill_payment_allocation_valuation_unsupported,
               :bank_account_gl_account_id_required,
+              :bank_transaction_account_dependency_inactive,
+              :bank_transaction_account_dependency_missing,
               :bank_transaction_bank_account_inactive,
               :bank_transaction_bank_account_currency_mismatch,
               :api_connection_required,
               :bank_posting_attempt_missing,
-              :bank_unpost_target_head_changed
+              :bank_unpost_target_head_changed,
+              :forbidden
             ] do
     VendorBillAutoPost.error_message(reason)
   end

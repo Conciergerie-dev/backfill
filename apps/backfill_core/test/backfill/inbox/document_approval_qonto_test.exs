@@ -1447,6 +1447,80 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
 
       assert count_records(context.tenant.id, VendorBill) == 1
     end
+
+    test "UI VAT switch rejects :accountant without finance:write before provisioning 44566 or unposting",
+         context do
+      set_vat(context.tenant.id, %{"deduction" => "full"})
+
+      txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+      post_expense!(context, txn)
+
+      {accountant_user, _t, accountant_tu} =
+        AccountsFixtures.user_with_tenant_fixture(%{tenant: context.tenant, role: :accountant})
+
+      accountant_actor = Actor.new(accountant_user, context.tenant, accountant_tu)
+
+      {task, _upload} =
+        qonto_document_task!(
+          context.tenant,
+          invoice(%{
+            "invoice_number" => "F-ACC-1",
+            "invoice_date" => "2026-12-01",
+            "total_amount" => 120.0,
+            "subtotal" => 100.0,
+            "tax_amount" => 20.0,
+            "tax_breakdown" => [
+              %{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}
+            ]
+          }),
+          txn
+        )
+
+      payload = %{
+        "vendor_name" => "OVH",
+        "currency" => "EUR",
+        "total_amount" => "120.00",
+        "subtotal" => "100.00",
+        "tax_amount" => "20.00",
+        "bill_date" => "2026-12-01",
+        "metadata" => %{"vat_allocation" => "shared"},
+        "lines" => [
+          %{
+            "line_key" => "l1",
+            "description" => "OVH",
+            "amount" => "100.00",
+            "account_id" => context.expense_account.id
+          },
+          %{
+            "line_key" => "l2",
+            "line_type" => "tax",
+            "description" => "TVA 20%",
+            "amount" => "20.00"
+          }
+        ]
+      }
+
+      assert {:error, :forbidden} =
+               DocumentApproval.approve(
+                 context.tenant,
+                 task.id,
+                 :vendor_bill,
+                 payload,
+                 accountant_actor,
+                 @ui_request
+               )
+
+      assert Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false).status ==
+               :posted
+
+      assert count_records(context.tenant.id, VendorBill) == 0
+
+      assert is_nil(
+               Account
+               |> Ash.Query.for_read(:by_slot, %{slot: "tax_recoverable"})
+               |> Ash.read_one!(tenant: context.tenant.id)
+             )
+    end
   end
 
   # Helpers

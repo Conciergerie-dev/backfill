@@ -1226,6 +1226,86 @@ defmodule Backfill.Finance.BankMatchedBillPostTest do
              :draft
   end
 
+  test "VendorBillAutoPost.ensure_posted/3 and preflight_bank_settlement/5 reject :viewer and cross-tenant actors without provisioning 44566",
+       context do
+    set_vat(context.tenant.id, %{"deduction" => "full"})
+    {txn_vat, bill_vat} = create_matched_pending!(context, "120.00", with_vat?: true)
+
+    {viewer_user, _t, viewer_tu} =
+      AccountsFixtures.user_with_tenant_fixture(%{tenant: context.tenant, role: :viewer})
+
+    viewer_actor = Actor.new(viewer_user, context.tenant, viewer_tu)
+
+    other_tenant =
+      TenantsFixtures.tenant_fixture(%{with_default_chart: false, name: "Other Tenant"})
+
+    {other_user, _ot, other_tu} =
+      AccountsFixtures.user_with_tenant_fixture(%{tenant: other_tenant, role: :admin})
+
+    other_actor = Actor.new(other_user, other_tenant, other_tu)
+
+    write_only_api_actor =
+      Actor.for_api_client(context.tenant,
+        scopes: ["finance:write"],
+        api_client_id: Ecto.UUID.generate(),
+        api_client_name: "Write Only Client"
+      )
+
+    for unauthorized <- [viewer_actor, other_actor, write_only_api_actor, nil] do
+      assert {:error, :forbidden} =
+               VendorBillAutoPost.preflight_bank_settlement(
+                 context.tenant,
+                 bill_vat,
+                 txn_vat,
+                 Decimal.new("120.00"),
+                 actor: unauthorized
+               )
+
+      assert {:error, :forbidden} =
+               VendorBillAutoPost.ensure_posted(bill_vat, context.tenant,
+                 actor: unauthorized,
+                 surface: :ui
+               )
+    end
+
+    assert {:error, :forbidden} =
+             BankTransactionMutationService.post(txn_vat, context.tenant,
+               actor: viewer_actor,
+               surface: :ui
+             )
+
+    assert Procurement.get_canonical_vendor_bill!(bill_vat.id, tenant: context.tenant.id).approval_status ==
+             :draft
+
+    assert is_nil(
+             Account
+             |> Ash.Query.for_read(:by_slot, %{slot: "tax_recoverable"})
+             |> Ash.read_one!(tenant: context.tenant.id)
+           )
+  end
+
+  test "VendorBillAutoPost.check_bank_account_ready/2 rejects inactive bank GL account before auto-post",
+       context do
+    {txn, bill} = create_matched_pending!(context, "77.00")
+
+    Repo.query!(
+      "UPDATE finance_accounts SET active = false WHERE id = $1",
+      [Ecto.UUID.dump!(context.bank_account.gl_account_id)]
+    )
+
+    assert {:error, :bank_transaction_account_dependency_inactive} =
+             VendorBillAutoPost.check_bank_account_ready(context.tenant.id, txn)
+
+    assert {:error, :bank_transaction_account_dependency_inactive} =
+             VendorBillAutoPost.preflight_bank_settlement(
+               context.tenant,
+               bill,
+               txn,
+               Decimal.new("77.00"),
+               actor: context.actor
+             )
+  end
+
   # Helpers
 
   defp create_matched_pending!(context, amount_str, opts \\ []) do

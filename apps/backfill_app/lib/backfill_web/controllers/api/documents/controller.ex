@@ -297,6 +297,24 @@ defmodule BackfillWeb.Api.Documents.Controller do
     )
   end
 
+  defp render_approval_error(conn, :bank_transaction_account_dependency_inactive) do
+    error(
+      conn,
+      :unprocessable_entity,
+      "bank_transaction_account_dependency_inactive",
+      "The linked bank GL account is inactive."
+    )
+  end
+
+  defp render_approval_error(conn, :bank_transaction_account_dependency_missing) do
+    error(
+      conn,
+      :unprocessable_entity,
+      "bank_transaction_account_dependency_missing",
+      "The linked bank GL account could not be found."
+    )
+  end
+
   defp render_approval_error(conn, :bank_transaction_bank_account_inactive) do
     error(
       conn,

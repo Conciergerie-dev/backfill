@@ -15,12 +15,13 @@ defmodule Backfill.Finance.VendorBillAutoPost do
   alias Backfill.Inbox.DocumentApproval.QontoMatch
   alias Backfill.Ledger.PeriodLock
   alias Backfill.Money.Currency
+  alias Backfill.Permissions
   alias Backfill.Platform.ConnectionDefaults
   alias Backfill.Policies.Config
   alias Backfill.Provenance.BankTransactionMutationCompanion
   alias Backfill.Repo
   alias Backfill.Resources.{CanonicalVersion, Tenant}
-  alias Backfill.Resources.Finance.{BankAccount, BankTransaction, VendorBill}
+  alias Backfill.Resources.Finance.{Account, BankAccount, BankTransaction, VendorBill}
   alias Backfill.Vat.{Accounts, Deduction}
 
   @doc "Validates all posting prerequisites before creating and auto-posting a new VendorBill."
@@ -82,7 +83,8 @@ defmodule Backfill.Finance.VendorBillAutoPost do
       ) do
     tenant = fresh_tenant(tenant)
 
-    with {:ok, fresh_txn} <- load_bank_transaction(transaction.id, tenant.id),
+    with :ok <- maybe_authorize_actor(opts, tenant.id),
+         {:ok, fresh_txn} <- load_bank_transaction(transaction.id, tenant.id),
          {:ok, fresh_bill} <- load_bill(bill.id, tenant.id),
          :ok <- check_transaction_pending(fresh_txn),
          :ok <- check_transaction_head_unchanged(transaction, fresh_txn),
@@ -123,7 +125,8 @@ defmodule Backfill.Finance.VendorBillAutoPost do
     surface = Keyword.get(opts, :surface, :ui)
     tenant = fresh_tenant(tenant)
 
-    with {:ok, %VendorBill{} = bill} <- load_bill(bill_or_id, tenant.id),
+    with :ok <- authorize_actor(actor, tenant.id),
+         {:ok, %VendorBill{} = bill} <- load_bill(bill_or_id, tenant.id),
          :ok <- check_bill_payable_status(bill) do
       case bill.approval_status do
         :approved ->
@@ -166,6 +169,15 @@ defmodule Backfill.Finance.VendorBillAutoPost do
 
   def error_message(:bank_account_gl_account_id_required),
     do: "Cannot post payment: the bank account has no linked GL account."
+
+  def error_message(:bank_transaction_account_dependency_inactive),
+    do: "Cannot post payment: the linked bank GL account is inactive."
+
+  def error_message(:bank_transaction_account_dependency_missing),
+    do: "Cannot post payment: the linked bank GL account could not be found."
+
+  def error_message(:forbidden),
+    do: "You do not have permission to post supplier bills or bank transactions."
 
   def error_message(:bank_transaction_bank_account_inactive),
     do: "Cannot post payment: the bank account is inactive."
@@ -423,20 +435,73 @@ defmodule Backfill.Finance.VendorBillAutoPost do
   defp bill_entry_date(%VendorBill{} = bill),
     do: bill.document_date || bill.bill_date || bill.effective_date
 
+  @doc "Verifies that `actor` can read and write finance records in `tenant_id`."
+  @spec authorize_actor(term(), Ecto.UUID.t()) :: :ok | {:error, :forbidden}
+  def authorize_actor(%Actor{is_system_admin: true}, _tenant_id), do: :ok
+
+  def authorize_actor(%Actor{} = actor, tenant_id) do
+    if Permissions.permitted_in_tenant?(actor, tenant_id, "finance:write") and
+         Permissions.permitted_in_tenant?(actor, tenant_id, "finance:read"),
+       do: :ok,
+       else: {:error, :forbidden}
+  end
+
+  def authorize_actor(_other, _tenant_id), do: {:error, :forbidden}
+
+  defp maybe_authorize_actor(opts, tenant_id) do
+    if Keyword.has_key?(opts, :actor),
+      do: authorize_actor(Keyword.get(opts, :actor), tenant_id),
+      else: :ok
+  end
+
   @doc "Validates that the bank transaction's bank account is active, GL-linked, and matches currency."
   @spec check_bank_account_ready(Ecto.UUID.t(), BankTransaction.t()) :: :ok | {:error, term()}
-  def check_bank_account_ready(tenant_id, %BankTransaction{} = txn) do
-    case Ash.get(BankAccount, txn.bank_account_id,
+  def check_bank_account_ready(
+        tenant_id,
+        %BankTransaction{bank_account_id: bank_account_id} = txn
+      )
+      when is_binary(bank_account_id) do
+    case Ash.get(BankAccount, bank_account_id,
            tenant: tenant_id,
            authorize?: false,
            not_found_error?: false
          ) do
       {:ok, %BankAccount{tenant_id: ^tenant_id, gl_account_id: gl_id} = account}
       when is_binary(gl_id) ->
-        verify_bank_account_status_and_currency(account, txn.currency)
+        verify_bank_account_ready(tenant_id, account, gl_id, txn.currency)
 
       {:ok, _account} ->
         {:error, :bank_account_gl_account_id_required}
+
+      {:error, reason} ->
+        {:error, reason}
+    end
+  end
+
+  def check_bank_account_ready(_tenant_id, %BankTransaction{}),
+    do: {:error, :bank_account_gl_account_id_required}
+
+  defp verify_bank_account_ready(tenant_id, account, gl_id, txn_currency) do
+    case verify_bank_account_status_and_currency(account, txn_currency) do
+      :ok -> verify_gl_account_active(tenant_id, gl_id)
+      {:error, _reason} = error -> error
+    end
+  end
+
+  defp verify_gl_account_active(tenant_id, gl_account_id) do
+    case Ash.get(Account, gl_account_id,
+           tenant: tenant_id,
+           authorize?: false,
+           not_found_error?: false
+         ) do
+      {:ok, %Account{tenant_id: ^tenant_id, active: true}} ->
+        :ok
+
+      {:ok, %Account{tenant_id: ^tenant_id}} ->
+        {:error, :bank_transaction_account_dependency_inactive}
+
+      {:ok, _missing} ->
+        {:error, :bank_transaction_account_dependency_missing}
 
       {:error, reason} ->
         {:error, reason}

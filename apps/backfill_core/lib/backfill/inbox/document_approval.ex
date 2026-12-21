@@ -1994,7 +1994,7 @@ defmodule Backfill.Inbox.DocumentApproval do
 
   defp run_vat_switch_steps(%{tenant: tenant, actor: actor, txn: txn} = ctx) do
     with {:ok, payload} <- prepare_vat_switch_payload(ctx),
-         :ok <- preflight_vat_switch(tenant, txn, payload),
+         :ok <- preflight_vat_switch(tenant, actor, txn, payload),
          {:ok, %{bank_transaction: unposted_txn}} <-
            BankTransactionMutationService.unpost(txn, tenant,
              actor: actor,
@@ -2056,11 +2056,12 @@ defmodule Backfill.Inbox.DocumentApproval do
 
   defp prepare_vat_switch_payload(%{payload: payload}), do: {:ok, payload}
 
-  defp preflight_vat_switch(tenant, txn, payload) do
+  defp preflight_vat_switch(tenant, actor, txn, payload) do
     lines = Map.get(payload, "lines", [])
     opts = vat_switch_preflight_opts(payload)
 
-    with :ok <- verify_unpostable_txn(tenant.id, txn),
+    with :ok <- VendorBillAutoPost.authorize_actor(actor, tenant.id),
+         :ok <- verify_unpostable_txn(tenant.id, txn),
          :ok <- VendorBillAutoPost.check_period_open(tenant, txn.posted_at),
          {:ok, _conn_id} <- ConnectionDefaults.api_connection_id(tenant),
          :ok <- verify_vat_switch_bill_inputs(tenant.id, payload, lines) do

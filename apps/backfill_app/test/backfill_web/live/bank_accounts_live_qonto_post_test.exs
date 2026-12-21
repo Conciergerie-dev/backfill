@@ -135,6 +135,36 @@ defmodule BackfillWeb.BankAccountsLiveQontoPostTest do
              :draft
   end
 
+  test "Banking detail Save & Post refuses inactive bank GL account without auto-posting the draft VendorBill",
+       context do
+    {txn, bill} = create_matched_pending!(context, "83.00")
+
+    Repo.query!(
+      "UPDATE finance_accounts SET active = false WHERE id = $1",
+      [Ecto.UUID.dump!(context.bank_account.gl_account_id)]
+    )
+
+    {:ok, view, _html} = live(context.conn, ~p"/banking/#{context.bank_account.id}")
+
+    view
+    |> element(~s(tr[phx-click="select_record"][phx-value-id="#{txn.id}"]))
+    |> render_click()
+
+    html =
+      view
+      |> element(~s(button[phx-click="post_transaction"][phx-value-id="#{txn.id}"]))
+      |> render_click()
+
+    assert html =~ "linked bank GL account is inactive"
+    assert count_records(context.tenant.id, BillPayment) == 0
+
+    assert Procurement.get_canonical_vendor_bill!(bill.id, tenant: context.tenant.id).approval_status ==
+             :draft
+
+    assert Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false).status ==
+             :pending
+  end
+
   test "Banking quick_post and bulk_post auto-post linked draft VendorBill and pay it", context do
     {txn1, bill1} = create_matched_pending!(context, "40.00")
     {txn2, bill2} = create_matched_pending!(context, "65.00")

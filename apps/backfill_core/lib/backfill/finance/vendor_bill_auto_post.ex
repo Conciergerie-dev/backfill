@@ -435,18 +435,31 @@ defmodule Backfill.Finance.VendorBillAutoPost do
   defp bill_entry_date(%VendorBill{} = bill),
     do: bill.document_date || bill.bill_date || bill.effective_date
 
-  @doc "Verifies that `actor` can read and write finance records in `tenant_id`."
+  @doc "Verifies that `actor` is an authenticated actor in `tenant_id` with finance read/write access."
   @spec authorize_actor(term(), Ecto.UUID.t()) :: :ok | {:error, :forbidden}
-  def authorize_actor(%Actor{is_system_admin: true}, _tenant_id), do: :ok
-
-  def authorize_actor(%Actor{} = actor, tenant_id) do
-    if Permissions.permitted_in_tenant?(actor, tenant_id, "finance:write") and
-         Permissions.permitted_in_tenant?(actor, tenant_id, "finance:read"),
-       do: :ok,
-       else: {:error, :forbidden}
+  def authorize_actor(%Actor{} = actor, tenant_id) when is_binary(tenant_id) do
+    if Actor.tenant_id(actor) == tenant_id and identified_actor?(actor) and
+         permitted_finance_actor?(actor, tenant_id) do
+      :ok
+    else
+      {:error, :forbidden}
+    end
   end
 
   def authorize_actor(_other, _tenant_id), do: {:error, :forbidden}
+
+  defp identified_actor?(actor) do
+    non_empty_binary?(Actor.user_id(actor)) or non_empty_binary?(actor.api_client_id)
+  end
+
+  defp permitted_finance_actor?(%Actor{is_system_admin: true}, _tenant_id), do: true
+
+  defp permitted_finance_actor?(actor, tenant_id) do
+    Permissions.permitted_in_tenant?(actor, tenant_id, "finance:write") and
+      Permissions.permitted_in_tenant?(actor, tenant_id, "finance:read")
+  end
+
+  defp non_empty_binary?(value), do: is_binary(value) and value != ""
 
   defp maybe_authorize_actor(opts, tenant_id) do
     if Keyword.has_key?(opts, :actor),

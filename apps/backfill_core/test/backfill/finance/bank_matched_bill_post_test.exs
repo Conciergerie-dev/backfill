@@ -1251,7 +1251,20 @@ defmodule Backfill.Finance.BankMatchedBillPostTest do
         api_client_name: "Write Only Client"
       )
 
-    for unauthorized <- [viewer_actor, other_actor, write_only_api_actor, nil] do
+    cross_tenant_sysadmin = %{other_actor | is_system_admin: true}
+
+    unidentified_api_actor =
+      Actor.for_api_client(context.tenant, scopes: ["finance:read", "finance:write"])
+
+    for unauthorized <- [
+          viewer_actor,
+          other_actor,
+          cross_tenant_sysadmin,
+          write_only_api_actor,
+          unidentified_api_actor,
+          Actor.system(),
+          nil
+        ] do
       assert {:error, :forbidden} =
                VendorBillAutoPost.preflight_bank_settlement(
                  context.tenant,

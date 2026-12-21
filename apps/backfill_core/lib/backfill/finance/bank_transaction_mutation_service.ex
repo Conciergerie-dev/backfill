@@ -178,14 +178,8 @@ defmodule Backfill.Finance.BankTransactionMutationService do
              amount,
              actor: Keyword.get(opts, :actor)
            ),
-         :ok <- require_transaction_direction(transaction, :outflow),
-         :ok <- require_resource_currency([bill], transaction.currency),
-         {:ok, bank_account, _bank_account_read} <- bank_account(transaction, tenant.id),
-         {:ok, _account_reads} <- account_reads(tenant.id, [bank_account.gl_account_id]),
          {:ok, _resource_heads} <-
-           selected_heads(tenant.id, [bill], ["finance.vendor_bill", "vendor_bill"]),
-         {:ok, amount} <- positive_amount(amount),
-         :ok <- require_full_application_amount(amount, transaction.amount) do
+           selected_heads(tenant.id, [bill], ["finance.vendor_bill", "vendor_bill"]) do
       validate_bill_vendor(tenant.id, categorization["vendor_id"], bill)
     end
   end

@@ -327,6 +327,97 @@ defmodule BackfillWeb.InboxLiveQontoTest do
     assert bill.payment_status == :paid
   end
 
+  test "Qonto receipt without extracted currency falls back to tenant functional currency when approved as supplier bill",
+       context do
+    txn = create_bank_txn!(context, "-42.50", "EUR", "expense")
+
+    extracted = %{
+      "document_type" => "receipt",
+      "merchant_name" => "Boulangerie Paris",
+      "receipt_date" => "2026-12-01",
+      "receipt_total" => 42.5
+    }
+
+    {task, _upload} = qonto_document_task!(context.tenant, extracted, txn)
+
+    {:ok, view, html} = live(context.conn, ~p"/inbox?id=#{task.id}")
+
+    assert html =~ "id=\"doc-review-qonto-banner\""
+    assert html =~ ~r/id="doc-review-receipt-as-vendor-bill"[^>]*checked/
+
+    submit_html =
+      view
+      |> form("#doc-review-form", %{
+        "merchant_name" => "Boulangerie Paris",
+        "receipt_date" => "2026-12-01",
+        "receipt_total" => "42.50",
+        "expense_account_id" => context.expense_account.id
+      })
+      |> render_submit()
+
+    assert submit_html =~ "Bill created"
+
+    [bill] =
+      TenantRecords.all(
+        context.tenant.id,
+        from(b in VendorBill, where: b.tenant_id == ^context.tenant.id)
+      )
+
+    assert bill.currency == "EUR"
+    assert bill.approval_status == :draft
+
+    matched_txn =
+      Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false)
+
+    assert matched_txn.transaction_type == "bill_payment"
+    assert matched_txn.metadata["matched_vendor_bill_id"] == bill.id
+  end
+
+  test "Qonto receipt with empty currency string on non-EUR tenant uses tenant functional_currency",
+       context do
+    Repo.query!("UPDATE tenants SET functional_currency = 'USD' WHERE id = $1", [
+      Ecto.UUID.dump!(context.tenant.id)
+    ])
+
+    tenant_usd = %{context.tenant | functional_currency: "USD"}
+    txn = create_bank_txn!(context, "-33.00", "USD", "expense")
+
+    extracted = %{
+      "document_type" => "receipt",
+      "merchant_name" => "NYC Coffee",
+      "receipt_date" => "2026-12-01",
+      "currency" => "",
+      "receipt_total" => 33.0
+    }
+
+    {task, _upload} = qonto_document_task!(tenant_usd, extracted, txn)
+
+    {:ok, view, html} = live(context.conn, ~p"/inbox?id=#{task.id}")
+
+    assert html =~ "id=\"doc-review-qonto-banner\""
+    assert html =~ ~r/id="doc-review-receipt-as-vendor-bill"[^>]*checked/
+
+    submit_html =
+      view
+      |> form("#doc-review-form", %{
+        "merchant_name" => "NYC Coffee",
+        "receipt_date" => "2026-12-01",
+        "receipt_total" => "33.00",
+        "expense_account_id" => context.expense_account.id
+      })
+      |> render_submit()
+
+    assert submit_html =~ "Bill created"
+
+    [bill] =
+      TenantRecords.all(
+        context.tenant.id,
+        from(b in VendorBill, where: b.tenant_id == ^context.tenant.id)
+      )
+
+    assert bill.currency == "USD"
+  end
+
   # Helpers
 
   defp create_bank_txn!(context, amount, currency, type) do

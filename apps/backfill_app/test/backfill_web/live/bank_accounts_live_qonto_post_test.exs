@@ -9,6 +9,7 @@ defmodule BackfillWeb.BankAccountsLiveQontoPostTest do
 
   alias Backfill.Actor
   alias Backfill.Domains.{Banking, Procurement}
+  alias Backfill.Inbound.Finance.VendorBillWorkflow
   alias Backfill.Inbox.DocumentApproval
   alias Backfill.Platform.ConnectionDefaults
   alias Backfill.Repo
@@ -180,6 +181,139 @@ defmodule BackfillWeb.BankAccountsLiveQontoPostTest do
     updated_bill = Procurement.get_canonical_vendor_bill!(bill.id, tenant: context.tenant.id)
     assert updated_bill.approval_status == :approved
     assert updated_bill.payment_status == :paid
+  end
+
+  test "Bulk Post shows human-readable error without posting other rows when a linked bill is void",
+       context do
+    {:ok, txn_std} =
+      Banking.ingest_bank_transaction(
+        %{
+          tenant_id: context.tenant.id,
+          bank_account_id: context.bank_account.id,
+          canonical: %{
+            "source_system" => "qonto",
+            "source_id" => "qonto-live-std-before-void",
+            "amount" => Decimal.new("-19.00"),
+            "currency" => "EUR",
+            "posted_at" => ~U[2026-12-01 12:00:00Z],
+            "description" => "Standard row alongside void bill",
+            "transaction_type" => "expense"
+          }
+        },
+        tenant: context.tenant.id,
+        authorize?: false
+      )
+
+    {:ok, txn_std} =
+      Banking.categorize_bank_transaction(
+        txn_std,
+        %{transaction_type: "expense", expense_account_id: context.expense_account.id},
+        tenant: context.tenant.id,
+        actor: context.actor
+      )
+
+    {txn_void, bill} = create_matched_pending!(context, "58.00")
+
+    {:ok, _voided} =
+      VendorBillWorkflow.process(
+        context.tenant,
+        bill,
+        actor: context.actor,
+        actor_provenance: [
+          surface: :ui,
+          action: :void,
+          target_document_id: bill.id,
+          idempotency_key: "void-live-#{bill.id}",
+          idempotency_scope: "vendor_bill:ui:lifecycle",
+          executor_id: "test/void"
+        ],
+        quarantine?: false,
+        reactor_async?: false,
+        workflow_tracking?: false
+      )
+
+    {:ok, view, _html} = live(context.conn, ~p"/banking/#{context.bank_account.id}")
+
+    render_click(view, "toggle_select", %{"id" => txn_std.id})
+    render_click(view, "toggle_select", %{"id" => txn_void.id})
+    html = render_click(view, "bulk_post", %{})
+
+    assert html =~ "linked supplier bill is void"
+    refute html =~ "bank_transaction_batch_failed"
+
+    assert Banking.get_bank_transaction!(txn_std.id,
+             tenant: context.tenant.id,
+             authorize?: false
+           ).status == :pending
+
+    assert Banking.get_bank_transaction!(txn_void.id,
+             tenant: context.tenant.id,
+             authorize?: false
+           ).status == :pending
+  end
+
+  test "Bulk Post formats partial batch failure and reloads posted transactions", context do
+    # Create two standard transactions; sort by ID (matching BulkOperations.handle_bulk_post)
+    # so the first runs in an open period and the second fails mid-batch in a closed period.
+    txns =
+      for idx <- [1, 2] do
+        {:ok, txn} =
+          Banking.ingest_bank_transaction(
+            %{
+              tenant_id: context.tenant.id,
+              bank_account_id: context.bank_account.id,
+              canonical: %{
+                "source_system" => "qonto",
+                "source_id" => "qonto-live-partial-#{idx}",
+                "amount" => Decimal.new("-15.00"),
+                "currency" => "EUR",
+                "posted_at" => ~U[2026-12-05 12:00:00Z],
+                "description" => "Partial batch row #{idx}",
+                "transaction_type" => "expense"
+              }
+            },
+            tenant: context.tenant.id,
+            authorize?: false
+          )
+
+        {:ok, txn} =
+          Banking.categorize_bank_transaction(
+            txn,
+            %{transaction_type: "expense", expense_account_id: context.expense_account.id},
+            tenant: context.tenant.id,
+            actor: context.actor
+          )
+
+        txn
+      end
+
+    [first_txn, second_txn] = Enum.sort_by(txns, & &1.id)
+
+    # Give the second transaction an invalid repost predecessor so item 1 posts and item 2 fails
+    # mid-batch with {:bank_transaction_batch_failed, :bank_transaction_repost_predecessor_invalid, [item1]}.
+    Repo.query!(
+      "UPDATE finance_bank_transactions SET metadata = $1 WHERE id = $2",
+      [%{"bank_unpost_attempt_id" => Ecto.UUID.generate()}, Ecto.UUID.dump!(second_txn.id)]
+    )
+
+    {:ok, view, _html} = live(context.conn, ~p"/banking/#{context.bank_account.id}")
+
+    render_click(view, "toggle_select", %{"id" => first_txn.id})
+    render_click(view, "toggle_select", %{"id" => second_txn.id})
+    html = render_click(view, "bulk_post", %{})
+
+    assert html =~ "Posted 1 transaction before stopping:"
+    refute html =~ "bank_transaction_batch_failed"
+
+    assert Banking.get_bank_transaction!(first_txn.id,
+             tenant: context.tenant.id,
+             authorize?: false
+           ).status == :posted
+
+    assert Banking.get_bank_transaction!(second_txn.id,
+             tenant: context.tenant.id,
+             authorize?: false
+           ).status == :pending
   end
 
   # Helpers

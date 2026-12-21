@@ -2154,21 +2154,32 @@ defmodule Backfill.Finance.BankTransactionMutationService do
     )
   end
 
-  # Preflight every batch item (standard plans and matched bills) before auto-posting any draft bill.
-  # Always rejects duplicate pending bill targets up front, then short-circuits when no matched
-  # bill requires auto-posting (standard batches, already-approved bills, or idempotent retries).
+  # Preflight every persisted-pending matched bill (including already-approved bills that may have
+  # been voided, rejected, or paid) before running the batch, and preflight every standard item
+  # before auto-posting any draft bill. Already-posted retries bypass preflight so accepted_retry
+  # replays cleanly.
   defp prepare_batch_matched_bills(transactions, tenant, opts) do
     {matched_items, standard_items} = split_batch_items(transactions)
 
-    with :ok <- check_unique_pending_batch_bills(matched_items) do
-      if matched_items == [] or not any_pending_unposted_bill?(matched_items, tenant) do
-        :ok
-      else
-        with :ok <- preflight_batch_standard_items(standard_items, tenant, opts),
-             {:ok, validated} <- preflight_batch_matched_bills(matched_items, tenant, opts) do
-          auto_post_batch_bills(validated, tenant, opts)
-        end
+    if matched_items == [] do
+      :ok
+    else
+      with :ok <- check_unique_pending_batch_bills(matched_items),
+           {:ok, drafts, non_pending} <-
+             preflight_persisted_pending_matched_bills(matched_items, tenant, opts) do
+        maybe_auto_post_batch_drafts(drafts, non_pending, standard_items, tenant, opts)
       end
+    end
+  end
+
+  defp maybe_auto_post_batch_drafts([], _non_pending, _standard_items, _tenant, _opts), do: :ok
+
+  defp maybe_auto_post_batch_drafts(_drafts, [first | _], _standard_items, _tenant, _opts),
+    do: {:error, {first.id, :bank_transaction_not_pending}}
+
+  defp maybe_auto_post_batch_drafts(drafts, [], standard_items, tenant, opts) do
+    with :ok <- preflight_batch_standard_items(standard_items, tenant, opts) do
+      auto_post_batch_bills(drafts, tenant, opts)
     end
   end
 
@@ -2189,19 +2200,114 @@ defmodule Backfill.Finance.BankTransactionMutationService do
     end
   end
 
-  defp any_pending_unposted_bill?(matched_items, tenant) do
-    Enum.any?(matched_items, fn {transaction, bill_id, _amount} ->
-      transaction.status == :pending and
-        case tenant_resource(VendorBill, bill_id, tenant.id) do
-          {:ok, %VendorBill{approval_status: status}}
-          when status in [:draft, :pending_approval] ->
-            true
-
-          _other ->
-            false
-        end
+  defp preflight_persisted_pending_matched_bills(matched_items, tenant, opts) do
+    Enum.reduce_while(matched_items, {:ok, [], []}, fn item, {:ok, drafts, non_pending} ->
+      classify_batch_matched_item(item, drafts, non_pending, tenant, opts)
     end)
+    |> case do
+      {:ok, drafts, non_pending} ->
+        {:ok, Enum.reverse(drafts), Enum.reverse(non_pending)}
+
+      {:error, _reason} = error ->
+        error
+    end
   end
+
+  defp classify_batch_matched_item(
+         {transaction, bill_id, amount},
+         drafts,
+         non_pending,
+         tenant,
+         opts
+       ) do
+    case validate_tenant(transaction, tenant) do
+      :ok ->
+        dispatch_batch_matched_item(
+          transaction,
+          bill_id,
+          amount,
+          drafts,
+          non_pending,
+          tenant,
+          opts
+        )
+
+      {:error, reason} ->
+        {:halt, {:error, {transaction.id, reason}}}
+    end
+  end
+
+  defp dispatch_batch_matched_item(
+         transaction,
+         bill_id,
+         amount,
+         drafts,
+         non_pending,
+         tenant,
+         opts
+       ) do
+    case persisted_matched_bill_state(transaction, tenant.id) do
+      :pending ->
+        preflight_pending_matched_item(
+          transaction,
+          bill_id,
+          amount,
+          drafts,
+          non_pending,
+          tenant,
+          opts
+        )
+
+      :posted ->
+        {:cont, {:ok, drafts, [transaction | non_pending]}}
+
+      {:error, reason} ->
+        {:halt, {:error, {transaction.id, reason}}}
+    end
+  end
+
+  defp preflight_pending_matched_item(
+         transaction,
+         bill_id,
+         amount,
+         drafts,
+         non_pending,
+         tenant,
+         opts
+       ) do
+    categorization = categorization_from_transaction(transaction)
+
+    with {:ok, bill} <- tenant_resource(VendorBill, bill_id, tenant.id),
+         :ok <-
+           preflight_matched_bill_plan(transaction, categorization, bill, amount, tenant, opts) do
+      next_drafts =
+        if bill.approval_status in [:draft, :pending_approval],
+          do: [{transaction, bill} | drafts],
+          else: drafts
+
+      {:cont, {:ok, next_drafts, non_pending}}
+    else
+      {:error, reason} -> {:halt, {:error, {transaction.id, reason}}}
+    end
+  end
+
+  defp persisted_matched_bill_state(%BankTransaction{status: :posted}, _tenant_id), do: :posted
+
+  defp persisted_matched_bill_state(%BankTransaction{status: :pending} = txn, tenant_id) do
+    case Ash.get(BankTransaction, txn.id,
+           tenant: tenant_id,
+           authorize?: false,
+           not_found_error?: false
+         ) do
+      {:ok, %BankTransaction{status: :pending}} -> :pending
+      {:ok, %BankTransaction{status: :posted}} -> :posted
+      {:ok, %BankTransaction{}} -> {:error, :bank_transaction_not_pending}
+      {:ok, nil} -> {:error, :bank_transaction_not_found}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp persisted_matched_bill_state(_txn, _tenant_id), do: {:error, :bank_transaction_not_pending}
 
   defp split_batch_items(transactions) do
     Enum.reduce(transactions, {[], []}, fn transaction, {matched, standard} ->
@@ -2273,28 +2379,6 @@ defmodule Backfill.Finance.BankTransactionMutationService do
         {:error, reason} -> {:halt, {:error, {transaction.id, reason}}}
       end
     end)
-  end
-
-  defp preflight_batch_matched_bills(matched_items, tenant, opts) do
-    Enum.reduce_while(matched_items, {:ok, [], MapSet.new()}, fn {transaction, bill_id, amount},
-                                                                 {:ok, acc, seen_bills} ->
-      categorization = categorization_from_transaction(transaction)
-
-      with :ok <- check_unique_batch_bill(seen_bills, bill_id),
-           :ok <- validate_tenant(transaction, tenant),
-           :ok <- require_pending_batch_transaction(transaction, tenant.id),
-           {:ok, bill} <- tenant_resource(VendorBill, bill_id, tenant.id),
-           :ok <-
-             preflight_matched_bill_plan(transaction, categorization, bill, amount, tenant, opts) do
-        {:cont, {:ok, [{transaction, bill} | acc], MapSet.put(seen_bills, bill_id)}}
-      else
-        {:error, reason} -> {:halt, {:error, {transaction.id, reason}}}
-      end
-    end)
-    |> case do
-      {:ok, items, _seen} -> {:ok, Enum.reverse(items)}
-      {:error, _reason} = error -> error
-    end
   end
 
   defp maybe_put_bill_vendor_uuid(%{"vendor_id" => vendor_id} = categorization, _tenant_id, _bill)

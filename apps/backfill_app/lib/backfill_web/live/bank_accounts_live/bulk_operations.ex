@@ -276,8 +276,14 @@ defmodule BackfillWeb.BankAccountsLive.BulkOperations do
             {:error, {_txn_id, reason}} ->
               {:noreply, put_flash(socket, :error, VendorBillAutoPost.error_message(reason))}
 
+            {:error, {:bank_transaction_batch_failed, reason, completed}} ->
+              {:noreply,
+               socket
+               |> put_flash(:error, format_batch_failure(reason, completed))
+               |> maybe_reload_partial_batch(completed)}
+
             {:error, reason} ->
-              {:noreply, put_flash(socket, :error, "Bulk posting failed: #{inspect(reason)}")}
+              {:noreply, put_flash(socket, :error, VendorBillAutoPost.error_message(reason))}
           end
 
         {:error, {id, reason}} ->
@@ -507,4 +513,20 @@ defmodule BackfillWeb.BankAccountsLive.BulkOperations do
   end
 
   defp has_account_id?(id), do: not is_nil(id) and id != ""
+
+  defp format_batch_failure(reason, []), do: VendorBillAutoPost.error_message(reason)
+
+  defp format_batch_failure(reason, completed) when is_list(completed) do
+    count = length(completed)
+    noun = if count == 1, do: "transaction", else: "transactions"
+    "Posted #{count} #{noun} before stopping: #{VendorBillAutoPost.error_message(reason)}"
+  end
+
+  defp maybe_reload_partial_batch(socket, []), do: socket
+
+  defp maybe_reload_partial_batch(socket, _completed) do
+    socket
+    |> assign(:selected_ids, MapSet.new())
+    |> Data.load_filtered_transactions()
+  end
 end

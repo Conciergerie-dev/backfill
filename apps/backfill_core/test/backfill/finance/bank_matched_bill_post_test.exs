@@ -1074,6 +1074,158 @@ defmodule Backfill.Finance.BankMatchedBillPostTest do
              )
   end
 
+  test "post_batch/3 rejects mixed batch up front when a matched bill is void or already paid without posting earlier standard transactions",
+       context do
+    {:ok, txn_std} =
+      Banking.ingest_bank_transaction(
+        %{
+          tenant_id: context.tenant.id,
+          bank_account_id: context.bank_account.id,
+          canonical: %{
+            "source_system" => "qonto",
+            "source_id" => "qonto-std-before-void-bill",
+            "amount" => Decimal.new("-25.00"),
+            "currency" => "EUR",
+            "posted_at" => ~U[2026-12-01 12:00:00Z],
+            "description" => "Standard expense before void bill",
+            "transaction_type" => "expense"
+          }
+        },
+        tenant: context.tenant.id,
+        authorize?: false
+      )
+
+    {:ok, txn_std} =
+      Banking.categorize_bank_transaction(
+        txn_std,
+        %{transaction_type: "expense", expense_account_id: context.expense_account.id},
+        tenant: context.tenant.id,
+        actor: context.actor
+      )
+
+    # 1) Void bill (not draft/pending_approval)
+    {txn_void_bill, bill_to_void} = create_matched_pending!(context, "55.00")
+
+    {:ok, _voided} =
+      VendorBillWorkflow.process(
+        context.tenant,
+        bill_to_void,
+        actor: context.actor,
+        actor_provenance: [
+          surface: :ui,
+          action: :void,
+          target_document_id: bill_to_void.id,
+          idempotency_key: "void-batch-#{bill_to_void.id}",
+          idempotency_scope: "vendor_bill:ui:lifecycle",
+          executor_id: "test/void"
+        ],
+        quarantine?: false,
+        reactor_async?: false,
+        workflow_tracking?: false
+      )
+
+    assert {:error, {failed_void_id, :vendor_bill_void}} =
+             BankTransactionMutationService.post_batch(
+               [txn_std, txn_void_bill],
+               context.tenant,
+               actor: context.actor,
+               surface: :ui
+             )
+
+    assert failed_void_id == txn_void_bill.id
+
+    assert Banking.get_bank_transaction!(txn_std.id,
+             tenant: context.tenant.id,
+             authorize?: false
+           ).status == :pending
+
+    assert count_records(context.tenant.id, BillPayment) == 0
+
+    # 2) Already-paid bill (linked while unpaid, then paid via another transaction)
+    {txn_paid_first, bill_paid} = create_matched_pending!(context, "67.00")
+
+    {:ok, txn_second_for_paid} =
+      Banking.ingest_bank_transaction(
+        %{
+          tenant_id: context.tenant.id,
+          bank_account_id: context.bank_account.id,
+          canonical: %{
+            "source_system" => "qonto",
+            "source_id" => "qonto-second-paid-bill",
+            "amount" => Decimal.new("-67.00"),
+            "currency" => "EUR",
+            "posted_at" => ~U[2026-12-01 12:00:00Z],
+            "description" => "Second txn pointing to paid bill",
+            "transaction_type" => "expense"
+          }
+        },
+        tenant: context.tenant.id,
+        authorize?: false
+      )
+
+    :ok =
+      QontoMatch.link_pending_bank_transaction(
+        context.tenant.id,
+        txn_second_for_paid,
+        bill_paid.id,
+        context.actor
+      )
+
+    txn_second_for_paid =
+      Banking.get_bank_transaction!(txn_second_for_paid.id,
+        tenant: context.tenant.id,
+        authorize?: false
+      )
+
+    assert txn_second_for_paid.metadata["matched_vendor_bill_id"] == bill_paid.id
+
+    assert {:ok, _paid} =
+             BankTransactionMutationService.post(txn_paid_first, context.tenant,
+               actor: context.actor,
+               surface: :ui
+             )
+
+    assert {:error, {failed_paid_id, :vendor_bill_already_paid}} =
+             BankTransactionMutationService.post_batch(
+               [txn_std, txn_second_for_paid],
+               context.tenant,
+               actor: context.actor,
+               surface: :ui
+             )
+
+    assert failed_paid_id == txn_second_for_paid.id
+
+    assert Banking.get_bank_transaction!(txn_std.id,
+             tenant: context.tenant.id,
+             authorize?: false
+           ).status == :pending
+  end
+
+  test "post_batch/3 rejects batch mixing a draft matched bill with an already-posted matched transaction without auto-posting the draft",
+       context do
+    {txn_draft, bill_draft} = create_matched_pending!(context, "48.00")
+    {txn_posted_raw, _bill_posted} = create_matched_pending!(context, "52.00")
+
+    {:ok, %{bank_transaction: txn_already_posted}} =
+      BankTransactionMutationService.post(txn_posted_raw, context.tenant,
+        actor: context.actor,
+        surface: :ui
+      )
+
+    assert {:error, {failed_id, :bank_transaction_not_pending}} =
+             BankTransactionMutationService.post_batch(
+               [txn_draft, txn_already_posted],
+               context.tenant,
+               actor: context.actor,
+               surface: :ui
+             )
+
+    assert failed_id == txn_already_posted.id
+
+    assert Procurement.get_canonical_vendor_bill!(bill_draft.id, tenant: context.tenant.id).approval_status ==
+             :draft
+  end
+
   # Helpers
 
   defp create_matched_pending!(context, amount_str, opts \\ []) do

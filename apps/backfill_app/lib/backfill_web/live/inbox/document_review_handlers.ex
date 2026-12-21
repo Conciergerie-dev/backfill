@@ -583,17 +583,18 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
     metadata = socket.assigns.detail.metadata || %{}
     bill_date = review_value(params, metadata, "invoice_date")
     vendor_name = review_value(params, metadata, "vendor_name")
+    currency = resolved_currency(params, metadata, socket.assigns.tenant)
 
     payload =
       %{
         "vendor_name" => vendor_name,
         "document_number" => review_value(params, metadata, "invoice_number"),
-        "currency" => review_value(params, metadata, "currency"),
+        "currency" => currency,
         "total_amount" => review_value(params, metadata, "total_amount"),
         "bill_date" => bill_date,
         "due_date" => presence(params["due_date"]) || metadata["due_date"]
       }
-      |> Map.merge(vat_payload(params, metadata, "total_amount", vendor_name))
+      |> Map.merge(vat_payload(params, metadata, "total_amount", vendor_name, currency))
 
     approve_and_report(socket, params, :vendor_bill, payload, "Bill")
   end
@@ -601,15 +602,16 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
   def handle_approve(%{"action" => "create_receipt_bill"} = params, socket) do
     metadata = socket.assigns.detail.metadata || %{}
     vendor_name = review_value(params, metadata, "merchant_name")
+    currency = resolved_currency(params, metadata, socket.assigns.tenant)
 
     payload =
       %{
         "vendor_name" => vendor_name,
-        "currency" => review_value(params, metadata, "currency"),
+        "currency" => currency,
         "total_amount" => review_value(params, metadata, "receipt_total"),
         "bill_date" => review_value(params, metadata, "receipt_date")
       }
-      |> Map.merge(vat_payload(params, metadata, "receipt_total", vendor_name))
+      |> Map.merge(vat_payload(params, metadata, "receipt_total", vendor_name, currency))
 
     approve_and_report(socket, params, :vendor_bill, payload, "Bill")
   end
@@ -723,10 +725,16 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
     end
   end
 
+  defp resolved_currency(params, metadata, tenant) do
+    presence(Map.get(params, "currency")) ||
+      presence(Map.get(metadata, "currency")) ||
+      presence(Map.get(tenant, :functional_currency)) ||
+      "EUR"
+  end
+
   # Fork: charge lines at HT and one tax line per rate, from the reviewer's VAT fields.
-  defp vat_payload(params, metadata, total_key, vendor_name) do
+  defp vat_payload(params, metadata, total_key, vendor_name, currency) do
     form = DocumentReview.vat_form(metadata, params, total_key)
-    currency = review_value(params, metadata, "currency") || "EUR"
 
     vat =
       form
@@ -907,8 +915,7 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
     amount = review_value(params, metadata, "receipt_total")
     merchant = review_value(params, metadata, "merchant_name")
 
-    currency =
-      review_value(params, metadata, "currency") || Map.get(tenant, :functional_currency) || "EUR"
+    currency = resolved_currency(params, metadata, tenant)
 
     payload =
       %{
@@ -916,7 +923,7 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
         "total_amount" => amount,
         "currency" => currency
       }
-      |> Map.merge(vat_payload(params, metadata, "receipt_total", merchant))
+      |> Map.merge(vat_payload(params, metadata, "receipt_total", merchant, currency))
 
     case approve_document(task, params, :expense, payload, actor, socket) do
       {:ok, result} ->
@@ -984,9 +991,7 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
   defp preview_qonto(tenant, upload, metadata, document_form, total_key, doc_type) do
     total = document_form[total_key] || metadata[total_key]
 
-    currency =
-      document_form["currency"] || metadata["currency"] || Map.get(tenant, :functional_currency) ||
-        "EUR"
+    currency = resolved_currency(document_form, metadata, tenant)
 
     vat_form = DocumentReview.vat_form(metadata, document_form, total_key)
     vat = vat_form |> Amounts.from_form("invoice") |> Lines.build(currency, "Purchase")
@@ -1002,9 +1007,10 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
   defp prepare_expense_approval(params, socket) do
     tenant = socket.assigns.tenant
     actor = socket.assigns.actor
-    metadata = socket.assigns.detail.metadata
+    metadata = socket.assigns.detail.metadata || %{}
     payment_method = review_value(params, metadata, "payment_method")
     payment_slot = if payment_method in ["credit", "credit_card"], do: "credit_card", else: "cash"
+    currency = resolved_currency(%{}, metadata, tenant)
 
     with {:ok, %Account{} = expense_account} <-
            account_for_slot("expense", tenant, actor),
@@ -1016,13 +1022,20 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
          metadata,
          payment_method,
          expense_account,
-         payment_account
-       )
-       |> Map.update!("currency", &(&1 || Map.get(tenant, :functional_currency) || "EUR")), actor}
+         payment_account,
+         currency
+       ), actor}
     end
   end
 
-  defp expense_review_payload(params, metadata, payment_method, expense_account, payment_account) do
+  defp expense_review_payload(
+         params,
+         metadata,
+         payment_method,
+         expense_account,
+         payment_account,
+         currency
+       ) do
     amount = review_value(params, metadata, "receipt_total")
     merchant = review_value(params, metadata, "merchant_name")
     description = merchant || "Expense from receipt"
@@ -1031,7 +1044,7 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
       "amount" => amount,
       "total_amount" => amount,
       # Fork: a receipt without a printed currency is in the company's currency, not USD.
-      "currency" => review_value(%{}, metadata, "currency"),
+      "currency" => currency,
       "vendor_id" => presence(params["vendor_id"]),
       "vendor_name" => merchant,
       "category" => review_value(params, metadata, "category"),
@@ -1045,13 +1058,13 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
         "filename" => metadata["filename"]
       }
     }
-    |> merge_expense_vat(params, metadata, merchant, expense_account)
+    |> merge_expense_vat(params, metadata, merchant, expense_account, currency)
   end
 
   # Fork: HT charge lines and one tax line per rate (an expense has no subtotal field);
   # an expense's VAT allocation is always shared.
-  defp merge_expense_vat(payload, params, metadata, merchant, expense_account) do
-    vat = vat_payload(params, metadata, "receipt_total", merchant || "Receipt total")
+  defp merge_expense_vat(payload, params, metadata, merchant, expense_account, currency) do
+    vat = vat_payload(params, metadata, "receipt_total", merchant || "Receipt total", currency)
 
     lines =
       Enum.map(vat["lines"], fn line ->
@@ -1258,9 +1271,14 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
       else: line
   end
 
-  defp presence(nil), do: nil
-  defp presence(""), do: nil
-  defp presence(s) when is_binary(s), do: s
+  defp presence(s) when is_binary(s) do
+    case String.trim(s) do
+      "" -> nil
+      trimmed -> trimmed
+    end
+  end
+
+  defp presence(_other), do: nil
 
   defp format_validation_errors(errors) when is_map(errors) do
     Enum.map_join(errors, "; ", fn {field, messages} ->

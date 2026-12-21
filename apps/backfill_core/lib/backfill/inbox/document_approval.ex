@@ -1030,10 +1030,21 @@ defmodule Backfill.Inbox.DocumentApproval do
 
   defp prepare_direct_payload(payload, tenant, task, kind) do
     payload
+    |> maybe_default_direct_currency(tenant, kind)
     |> Map.put("source_system", "ui")
     |> Map.put("source_id", "document-review:#{task.id}:#{kind}")
     |> ConnectionDefaults.put_api_connection_id(tenant)
   end
+
+  defp maybe_default_direct_currency(payload, tenant, :vendor_bill) do
+    if presence(payload["currency"]) do
+      payload
+    else
+      Map.put(payload, "currency", presence(Map.get(tenant, :functional_currency)) || "EUR")
+    end
+  end
+
+  defp maybe_default_direct_currency(payload, _tenant, _kind), do: payload
 
   # The UI surface rewrites source_id, so a retry finds its record through the completion state.
   defp direct_target(tenant, task, kind, payload, actor, command_key) do

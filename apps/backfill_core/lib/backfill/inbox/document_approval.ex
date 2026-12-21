@@ -1908,10 +1908,11 @@ defmodule Backfill.Inbox.DocumentApproval do
   defp maybe_run_vat_switch(other), do: other
 
   # Orchestrated outside any wrapping transaction so 44566 creation, unpost, bill posting,
-  # and bill payment each own their transaction and Ash notifications. Serialized per task
-  # so concurrent retries observe the resolved task instead of duplicating work.
+  # and bill payment each own their transaction and Ash notifications. Serialized per bank
+  # transaction so concurrent retries or competing documents on the same transaction observe
+  # the settled state instead of racing on unpost/repost.
   defp execute_vat_switch(ctx) do
-    :global.trans({{:qonto_vat_switch, ctx.tenant.id, ctx.task.id}, self()}, fn ->
+    :global.trans({{:qonto_vat_switch, ctx.tenant.id, ctx.txn.id}, self()}, fn ->
       case recheck_vat_switch_state(ctx) do
         {:already_completed, result} ->
           {:ok, result}

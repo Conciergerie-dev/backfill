@@ -107,8 +107,35 @@ defmodule Backfill.Finance.BankTransactionMutationService do
       |> normalize_categorization()
       |> Map.put("transaction_type", "bill_payment")
 
+    selection = {:vendor_bill, bill_id, amount}
+
     with :ok <- validate_tenant(transaction, tenant),
-         {:ok, bill} <- tenant_resource(VendorBill, bill_id, tenant.id),
+         {:ok, accepted} <-
+           accepted_post_retry(transaction, categorization, selection, tenant, opts) do
+      if accepted do
+        {:ok, accepted}
+      else
+        execute_matched_vendor_bill_post(
+          transaction,
+          bill_id,
+          amount,
+          categorization,
+          tenant,
+          opts
+        )
+      end
+    end
+  end
+
+  defp execute_matched_vendor_bill_post(
+         transaction,
+         bill_id,
+         amount,
+         categorization,
+         tenant,
+         opts
+       ) do
+    with {:ok, bill} <- tenant_resource(VendorBill, bill_id, tenant.id),
          :ok <-
            preflight_matched_bill_plan(transaction, categorization, bill, amount, tenant, opts),
          {:ok, posted_bill} <-
@@ -143,22 +170,23 @@ defmodule Backfill.Finance.BankTransactionMutationService do
   defp matched_bill_selection(_transaction), do: :standard
 
   defp preflight_matched_bill_plan(transaction, categorization, bill, amount, tenant, opts) do
-    with :ok <- require_transaction_direction(transaction, :outflow),
+    with :ok <-
+           VendorBillAutoPost.preflight_bank_settlement(
+             tenant,
+             bill,
+             transaction,
+             amount,
+             actor: Keyword.get(opts, :actor)
+           ),
+         :ok <- require_transaction_direction(transaction, :outflow),
          :ok <- require_resource_currency([bill], transaction.currency),
          {:ok, bank_account, _bank_account_read} <- bank_account(transaction, tenant.id),
          {:ok, _account_reads} <- account_reads(tenant.id, [bank_account.gl_account_id]),
          {:ok, _resource_heads} <-
            selected_heads(tenant.id, [bill], ["finance.vendor_bill", "vendor_bill"]),
          {:ok, amount} <- positive_amount(amount),
-         :ok <- require_full_application_amount(amount, transaction.amount),
-         :ok <- validate_bill_vendor(tenant.id, categorization["vendor_id"], bill) do
-      VendorBillAutoPost.preflight_bank_settlement(
-        tenant,
-        bill,
-        transaction,
-        amount,
-        actor: Keyword.get(opts, :actor)
-      )
+         :ok <- require_full_application_amount(amount, transaction.amount) do
+      validate_bill_vendor(tenant.id, categorization["vendor_id"], bill)
     end
   end
 
@@ -681,7 +709,9 @@ defmodule Backfill.Finance.BankTransactionMutationService do
         end
 
       nil ->
-        attempt_id = get_in(transaction.metadata || %{}, ["bank_mutation_attempt_id"])
+        attempt_id =
+          get_in(transaction.metadata || %{}, ["bank_mutation_attempt_id"]) ||
+            persisted_posting_attempt_id(tenant_id, transaction.id)
 
         with id when is_binary(id) <- attempt_id,
              %BankTransactionMutationAttempt{} = attempt <- posting_attempt(tenant_id, id),
@@ -738,6 +768,20 @@ defmodule Backfill.Finance.BankTransactionMutationService do
       )
       |> Repo.one()
     end)
+  end
+
+  defp persisted_posting_attempt_id(tenant_id, transaction_id) do
+    case Ash.get(BankTransaction, transaction_id,
+           tenant: tenant_id,
+           authorize?: false,
+           not_found_error?: false
+         ) do
+      {:ok, %BankTransaction{tenant_id: ^tenant_id, metadata: metadata}} ->
+        get_in(metadata || %{}, ["bank_mutation_attempt_id"])
+
+      _other ->
+        nil
+    end
   end
 
   defp execute_plan(transaction, plan, context, item, tenant, opts) do
@@ -2190,10 +2234,22 @@ defmodule Backfill.Finance.BankTransactionMutationService do
            authorize?: false,
            not_found_error?: false
          ) do
-      {:ok, %BankTransaction{status: :pending}} -> :ok
-      {:ok, %BankTransaction{}} -> {:error, :bank_transaction_not_pending}
-      {:ok, nil} -> {:error, :bank_transaction_not_found}
-      {:error, reason} -> {:error, reason}
+      {:ok, %BankTransaction{status: :pending} = current} ->
+        if BankTransactionMutationCompanion.bank_head(txn) ==
+             BankTransactionMutationCompanion.bank_head(current) do
+          :ok
+        else
+          {:error, :bank_transaction_dependency_changed}
+        end
+
+      {:ok, %BankTransaction{}} ->
+        {:error, :bank_transaction_not_pending}
+
+      {:ok, nil} ->
+        {:error, :bank_transaction_not_found}
+
+      {:error, reason} ->
+        {:error, reason}
     end
   end
 

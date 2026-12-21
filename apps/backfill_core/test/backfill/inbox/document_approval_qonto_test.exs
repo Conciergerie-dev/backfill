@@ -1342,6 +1342,111 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
                |> Ash.read_one!(tenant: context.tenant.id)
              )
     end
+
+    test "QontoMatch.resolve_vendor_uuid/3 verifies Vendor.id existence and falls back to source_id for external UUIDs",
+         context do
+      external_uuid = Ecto.UUID.generate()
+
+      {:ok, xero_vendor} =
+        Ledger.create_canonical_vendor(
+          %{
+            tenant_id: context.tenant.id,
+            canonical: %{
+              "source_system" => "xero",
+              "source_id" => external_uuid,
+              "name" => "Xero Supplier"
+            }
+          },
+          tenant: context.tenant.id,
+          actor: context.ui_actor
+        )
+
+      # Existing internal Vendor.id resolves directly
+      assert QontoMatch.resolve_vendor_uuid(context.tenant.id, xero_vendor.id) == xero_vendor.id
+
+      # External UUID stored as source_id resolves to the internal Vendor.id (not the raw external UUID)
+      assert QontoMatch.resolve_vendor_uuid(context.tenant.id, external_uuid,
+               source_system: "xero"
+             ) == xero_vendor.id
+
+      # Unknown UUID not present in finance_vendors returns nil instead of risking an FK violation
+      assert is_nil(QontoMatch.resolve_vendor_uuid(context.tenant.id, Ecto.UUID.generate()))
+
+      # Vendor.id belonging to another tenant is isolated and returns nil
+      other_tenant =
+        TenantsFixtures.tenant_fixture(%{with_default_chart: false, name: "Other Tenant"})
+
+      assert is_nil(QontoMatch.resolve_vendor_uuid(other_tenant.id, xero_vendor.id))
+    end
+
+    test "execute_vat_switch serializes two competing documents on the same posted bank transaction",
+         context do
+      set_vat(context.tenant.id, %{"deduction" => "full"})
+
+      txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+      post_expense!(context, txn)
+
+      vat_doc = fn number ->
+        invoice(%{
+          "invoice_number" => number,
+          "invoice_date" => "2026-12-01",
+          "total_amount" => 120.0,
+          "subtotal" => 100.0,
+          "tax_amount" => 20.0,
+          "tax_breakdown" => [
+            %{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}
+          ]
+        })
+      end
+
+      {_task1, upload1} = qonto_document_task!(context.tenant, vat_doc.("F-LOCK-1"), txn)
+      {_task2, upload2} = qonto_document_task!(context.tenant, vat_doc.("F-LOCK-2"), txn)
+
+      parent = self()
+      lock_id = {:qonto_vat_switch, context.tenant.id, txn.id}
+
+      holder =
+        spawn_link(fn ->
+          :global.trans({lock_id, self()}, fn ->
+            send(parent, :lock_acquired)
+
+            receive do
+              :release_lock -> :ok
+            end
+          end)
+        end)
+
+      assert_receive :lock_acquired, 1_000
+
+      # Both competing tasks enter execute_vat_switch concurrently and wait on the txn lock
+      t1 = Task.async(fn -> api_approve(context, upload1, "txn-race-1") end)
+      t2 = Task.async(fn -> api_approve(context, upload2, "txn-race-2") end)
+
+      refute Task.yield(t1, 100)
+      refute Task.yield(t2, 100)
+
+      send(holder, :release_lock)
+
+      results = [
+        {upload1, Task.await(t1, 5_000)},
+        {upload2, Task.await(t2, 5_000)}
+      ]
+
+      assert [{_winner_upload, {:ok, %{record_type: "vendor_bill", record_id: bill_id}}}] =
+               Enum.filter(results, fn {_u, res} -> match?({:ok, _}, res) end)
+
+      assert [{loser_upload, {:error, :document_approval_target_changed}}] =
+               Enum.filter(results, fn {_u, res} -> match?({:error, _}, res) end)
+
+      assert count_records(context.tenant.id, VendorBill) == 1
+      assert count_records(context.tenant.id, BillPayment) == 1
+
+      # Retrying the losing document now cleanly attaches it to the newly created bill
+      assert {:ok, %{record_type: "vendor_bill", record_id: ^bill_id, merged: true}} =
+               api_approve(context, loser_upload, "txn-race-retry")
+
+      assert count_records(context.tenant.id, VendorBill) == 1
+    end
   end
 
   # Helpers

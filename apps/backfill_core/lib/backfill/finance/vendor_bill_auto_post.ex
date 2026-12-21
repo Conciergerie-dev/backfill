@@ -17,6 +17,7 @@ defmodule Backfill.Finance.VendorBillAutoPost do
   alias Backfill.Money.Currency
   alias Backfill.Platform.ConnectionDefaults
   alias Backfill.Policies.Config
+  alias Backfill.Provenance.BankTransactionMutationCompanion
   alias Backfill.Repo
   alias Backfill.Resources.{CanonicalVersion, Tenant}
   alias Backfill.Resources.Finance.{BankAccount, BankTransaction, VendorBill}
@@ -81,12 +82,15 @@ defmodule Backfill.Finance.VendorBillAutoPost do
       ) do
     tenant = fresh_tenant(tenant)
 
-    with :ok <- check_transaction_pending(transaction),
-         {:ok, allocated} <- check_outflow_and_exact_amount(transaction, txn_abs_amount),
-         :ok <- check_period_open(tenant, transaction.posted_at),
-         :ok <- check_bank_account_ready(tenant.id, transaction),
+    with {:ok, fresh_txn} <- load_bank_transaction(transaction.id, tenant.id),
+         {:ok, fresh_bill} <- load_bill(bill.id, tenant.id),
+         :ok <- check_transaction_pending(fresh_txn),
+         :ok <- check_transaction_head_unchanged(transaction, fresh_txn),
+         {:ok, allocated} <- check_outflow_and_exact_amount(fresh_txn, txn_abs_amount),
+         :ok <- check_period_open(tenant, fresh_txn.posted_at),
+         :ok <- check_bank_account_ready(tenant.id, fresh_txn),
          {:ok, _conn_id} <- ConnectionDefaults.api_connection_id(tenant) do
-      preflight_existing_bill(tenant, bill, transaction.currency, allocated, opts)
+      preflight_existing_bill(tenant, fresh_bill, fresh_txn.currency, allocated, opts)
     end
   end
 
@@ -178,6 +182,13 @@ defmodule Backfill.Finance.VendorBillAutoPost do
   def error_message(:bank_transaction_not_pending),
     do: "Cannot post payment: the bank transaction is no longer pending."
 
+  def error_message(:bank_transaction_not_found),
+    do: "Cannot post payment: the bank transaction could not be found."
+
+  def error_message(:bank_transaction_dependency_changed),
+    do:
+      "Cannot post payment: the bank transaction changed since it was loaded. Refresh and try again."
+
   def error_message(:bank_posting_attempt_missing),
     do: "Cannot unpost payment: bank posting attempt metadata is missing."
 
@@ -257,6 +268,21 @@ defmodule Backfill.Finance.VendorBillAutoPost do
     end
   end
 
+  defp load_bank_transaction(txn_id, tenant_id) when is_binary(txn_id) do
+    case Ash.get(BankTransaction, txn_id,
+           tenant: tenant_id,
+           authorize?: false,
+           not_found_error?: false
+         ) do
+      {:ok, %BankTransaction{tenant_id: ^tenant_id} = txn} -> {:ok, txn}
+      {:ok, %BankTransaction{}} -> {:error, :tenant_mismatch}
+      {:ok, nil} -> {:error, :bank_transaction_not_found}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  defp load_bank_transaction(_other, _tenant_id), do: {:error, :bank_transaction_not_found}
+
   defp load_bill(%VendorBill{} = bill, tenant_id) do
     load_bill(bill.id, tenant_id)
   end
@@ -328,6 +354,15 @@ defmodule Backfill.Finance.VendorBillAutoPost do
 
   defp check_transaction_pending(%BankTransaction{status: :pending}), do: :ok
   defp check_transaction_pending(_txn), do: {:error, :bank_transaction_not_pending}
+
+  defp check_transaction_head_unchanged(caller_txn, fresh_txn) do
+    if BankTransactionMutationCompanion.bank_head(caller_txn) ==
+         BankTransactionMutationCompanion.bank_head(fresh_txn) do
+      :ok
+    else
+      {:error, :bank_transaction_dependency_changed}
+    end
+  end
 
   @doc "Validates that the accounting period for `date` is open for `tenant`."
   @spec check_period_open(map(), Date.t() | DateTime.t() | String.t() | nil) ::

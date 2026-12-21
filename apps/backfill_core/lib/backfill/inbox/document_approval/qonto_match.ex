@@ -514,25 +514,40 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
   def resolve_vendor_uuid(_tenant_id, ref, _opts) when ref in [nil, ""], do: nil
 
   def resolve_vendor_uuid(tenant_id, vendor_ref, opts) when is_binary(vendor_ref) do
-    case Ecto.UUID.cast(vendor_ref) do
-      {:ok, uuid} -> uuid
-      :error -> lookup_vendor_uuid_by_source(tenant_id, vendor_ref, opts)
-    end
+    Repo.with_tenant(tenant_id, fn ->
+      do_resolve_vendor_uuid(tenant_id, vendor_ref, opts)
+    end)
   end
 
   def resolve_vendor_uuid(_tenant_id, _vendor_ref, _opts), do: nil
 
+  defp do_resolve_vendor_uuid(tenant_id, vendor_ref, opts) do
+    case Ecto.UUID.cast(vendor_ref) do
+      {:ok, uuid} ->
+        if vendor_exists_by_id?(tenant_id, uuid),
+          do: uuid,
+          else: lookup_vendor_uuid_by_source(tenant_id, vendor_ref, opts)
+
+      :error ->
+        lookup_vendor_uuid_by_source(tenant_id, vendor_ref, opts)
+    end
+  end
+
+  defp vendor_exists_by_id?(tenant_id, uuid) do
+    Vendor
+    |> where([v], v.tenant_id == ^tenant_id and v.id == ^uuid)
+    |> Repo.exists?()
+  end
+
   defp lookup_vendor_uuid_by_source(tenant_id, source_id, opts) do
-    Repo.with_tenant(tenant_id, fn ->
-      base = where(Vendor, [v], v.tenant_id == ^tenant_id and v.source_id == ^source_id)
+    base = where(Vendor, [v], v.tenant_id == ^tenant_id and v.source_id == ^source_id)
 
-      scoped =
-        base
-        |> maybe_filter_source_system(Keyword.get(opts, :source_system))
-        |> maybe_filter_connection_id(Keyword.get(opts, :connection_id))
+    scoped =
+      base
+      |> maybe_filter_source_system(Keyword.get(opts, :source_system))
+      |> maybe_filter_connection_id(Keyword.get(opts, :connection_id))
 
-      unique_vendor_id(scoped) || unique_vendor_id(base)
-    end)
+    unique_vendor_id(scoped) || unique_vendor_id(base)
   end
 
   defp maybe_filter_source_system(query, system) when is_binary(system) and system != "",

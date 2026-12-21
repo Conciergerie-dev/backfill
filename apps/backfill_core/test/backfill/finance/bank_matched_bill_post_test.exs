@@ -638,7 +638,24 @@ defmodule Backfill.Finance.BankMatchedBillPostTest do
                actor: context.actor
              )
 
-    inflow_txn = %{txn | amount: Decimal.new("80.00")}
+    {:ok, inflow_txn} =
+      Banking.ingest_bank_transaction(
+        %{
+          tenant_id: context.tenant.id,
+          bank_account_id: context.bank_account.id,
+          canonical: %{
+            "source_system" => "qonto",
+            "source_id" => "qonto-inflow-preflight-test",
+            "amount" => Decimal.new("80.00"),
+            "currency" => "EUR",
+            "posted_at" => ~U[2026-12-01 12:00:00Z],
+            "description" => "Inflow",
+            "transaction_type" => "deposit"
+          }
+        },
+        tenant: context.tenant.id,
+        authorize?: false
+      )
 
     assert {:error, :bank_transaction_direction_invalid} =
              VendorBillAutoPost.preflight_bank_settlement(
@@ -913,6 +930,148 @@ defmodule Backfill.Finance.BankMatchedBillPostTest do
 
     assert failed_id == txn2.id
     assert count_records(context.tenant.id, BillPayment) == 0
+  end
+
+  test "post/3 idempotent retry succeeds when caller replays the initial :pending struct (with or without idempotency_key) and rejects mismatched retries",
+       context do
+    {txn_pending, bill} = create_matched_pending!(context, "71.00")
+
+    opts = [actor: context.actor, surface: :ui, idempotency_key: "post-matched-stale-retry-1"]
+
+    assert {:ok, first} =
+             BankTransactionMutationService.post(txn_pending, context.tenant, opts)
+
+    assert first.bank_transaction.status == :posted
+
+    # Replay with the original stale :pending struct and same idempotency_key
+    assert {:ok, retry} =
+             BankTransactionMutationService.post(txn_pending, context.tenant, opts)
+
+    assert retry.mutation_id == first.mutation_id
+    assert retry.bank_transaction.status == :posted
+    assert count_records(context.tenant.id, BillPayment) == 1
+
+    # Replay with a different idempotency_key must fail without touching the bill
+    assert {:error, :bank_transaction_not_pending} =
+             BankTransactionMutationService.post(
+               txn_pending,
+               context.tenant,
+               Keyword.put(opts, :idempotency_key, "post-matched-different-key")
+             )
+
+    # Replay with same idempotency_key but altered vendor_id must fail authority check
+    assert {:error, :bank_transaction_retry_authority_mismatch} =
+             BankTransactionMutationService.post(
+               txn_pending,
+               context.tenant,
+               Keyword.put(opts, :categorization, %{"vendor_id" => Ecto.UUID.generate()})
+             )
+
+    # After unpost, replaying the original idempotency_key must fail authority check
+    assert {:ok, _unposted} =
+             BankTransactionMutationService.unpost(first.bank_transaction, context.tenant,
+               actor: context.actor,
+               surface: :ui
+             )
+
+    assert {:error, :bank_transaction_retry_authority_mismatch} =
+             BankTransactionMutationService.post(txn_pending, context.tenant, opts)
+
+    # Replay without explicit idempotency_key (e.g. handle_quick_post double click)
+    {txn_no_key, bill_no_key} = create_matched_pending!(context, "47.00")
+    no_key_opts = [actor: context.actor, surface: :ui]
+
+    assert {:ok, first_no_key} =
+             BankTransactionMutationService.post(txn_no_key, context.tenant, no_key_opts)
+
+    assert {:ok, retry_no_key} =
+             BankTransactionMutationService.post(txn_no_key, context.tenant, no_key_opts)
+
+    assert retry_no_key.mutation_id == first_no_key.mutation_id
+
+    assert Procurement.get_canonical_vendor_bill!(bill_no_key.id, tenant: context.tenant.id).payment_status ==
+             :paid
+
+    assert Procurement.get_canonical_vendor_bill!(bill.id, tenant: context.tenant.id).approval_status ==
+             :approved
+  end
+
+  test "VendorBillAutoPost.preflight_bank_settlement and post/3 reject stale pending BankTransaction and VendorBill without orphan posting",
+       context do
+    {stale_txn, stale_bill} = create_matched_pending!(context, "88.00")
+
+    # Exclude the transaction in DB while keeping stale_txn (:pending) in memory
+    {:ok, _excluded} =
+      Banking.exclude_bank_transaction(stale_txn, tenant: context.tenant.id, actor: context.actor)
+
+    assert {:error, :bank_transaction_not_pending} =
+             VendorBillAutoPost.preflight_bank_settlement(
+               context.tenant,
+               stale_bill,
+               stale_txn,
+               Decimal.new("88.00"),
+               actor: context.actor
+             )
+
+    # Modify the transaction in DB while keeping it :pending (recategorized to expense)
+    {stale_pending_txn, draft_bill_preserved} = create_matched_pending!(context, "61.00")
+
+    {:ok, _recategorized} =
+      Banking.categorize_bank_transaction(
+        stale_pending_txn,
+        %{transaction_type: "expense", expense_account_id: context.expense_account.id},
+        tenant: context.tenant.id,
+        actor: context.actor
+      )
+
+    assert {:error, :bank_transaction_dependency_changed} =
+             VendorBillAutoPost.preflight_bank_settlement(
+               context.tenant,
+               draft_bill_preserved,
+               stale_pending_txn,
+               Decimal.new("61.00"),
+               actor: context.actor
+             )
+
+    assert {:error, :bank_transaction_dependency_changed} =
+             BankTransactionMutationService.post(stale_pending_txn, context.tenant,
+               actor: context.actor,
+               surface: :ui
+             )
+
+    assert Procurement.get_canonical_vendor_bill!(draft_bill_preserved.id,
+             tenant: context.tenant.id
+           ).approval_status == :draft
+
+    # Also verify stale VendorBill: void the bill in DB while keeping stale_bill2 (:draft) in memory
+    {fresh_txn2, stale_bill2} = create_matched_pending!(context, "93.00")
+
+    {:ok, _voided} =
+      VendorBillWorkflow.process(
+        context.tenant,
+        stale_bill2,
+        actor: context.actor,
+        actor_provenance: [
+          surface: :ui,
+          action: :void,
+          target_document_id: stale_bill2.id,
+          idempotency_key: "void-#{stale_bill2.id}",
+          idempotency_scope: "vendor_bill:ui:lifecycle",
+          executor_id: "test/void"
+        ],
+        quarantine?: false,
+        reactor_async?: false,
+        workflow_tracking?: false
+      )
+
+    assert {:error, :vendor_bill_void} =
+             VendorBillAutoPost.preflight_bank_settlement(
+               context.tenant,
+               stale_bill2,
+               fresh_txn2,
+               Decimal.new("93.00"),
+               actor: context.actor
+             )
   end
 
   # Helpers

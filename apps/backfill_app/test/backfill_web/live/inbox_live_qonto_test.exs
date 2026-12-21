@@ -418,6 +418,214 @@ defmodule BackfillWeb.InboxLiveQontoTest do
     assert bill.currency == "USD"
   end
 
+  test "Qonto receipt switches to Supplier bill when OCR amount is corrected to match pending transaction",
+       context do
+    txn = create_bank_txn!(context, "-42.50", "EUR", "expense")
+
+    # Initial OCR total (35.0) does not match the -42.50 Qonto transaction
+    extracted = %{
+      "document_type" => "receipt",
+      "merchant_name" => "Boulangerie",
+      "receipt_date" => "2026-12-01",
+      "currency" => "EUR",
+      "receipt_total" => 35.0
+    }
+
+    {task, _upload} = qonto_document_task!(context.tenant, extracted, txn)
+
+    {:ok, view, html} = live(context.conn, ~p"/inbox?id=#{task.id}")
+
+    refute html =~ "id=\"doc-review-qonto-banner\""
+    assert html =~ ~r/id="doc-review-receipt-as-expense"[^>]*checked/
+
+    # Reviewer corrects the OCR total to match the Qonto transaction
+    changed_html =
+      view
+      |> form("#doc-review-form", %{"receipt_total" => "42.50"})
+      |> render_change()
+
+    assert changed_html =~ "id=\"doc-review-qonto-banner\""
+    assert changed_html =~ ~r/id="doc-review-receipt-as-vendor-bill"[^>]*checked/
+
+    submit_html =
+      view
+      |> form("#doc-review-form", %{
+        "merchant_name" => "Boulangerie",
+        "receipt_date" => "2026-12-01",
+        "receipt_total" => "42.50",
+        "expense_account_id" => context.expense_account.id
+      })
+      |> render_submit()
+
+    assert submit_html =~ "Bill created"
+
+    [bill] =
+      TenantRecords.all(
+        context.tenant.id,
+        from(b in VendorBill, where: b.tenant_id == ^context.tenant.id)
+      )
+
+    matched_txn =
+      Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false)
+
+    assert matched_txn.transaction_type == "bill_payment"
+    assert matched_txn.metadata["matched_vendor_bill_id"] == bill.id
+  end
+
+  test "Qonto credit-card receipt in VAT switch succeeds even when receipt_as is Expense and no credit_card slot exists",
+       context do
+    Repo.query!("UPDATE tenants SET vat_settings = $1 WHERE id = $2", [
+      %{"deduction" => "full"},
+      Ecto.UUID.dump!(context.tenant.id)
+    ])
+
+    # Ensure tenant has no credit_card slot
+    Repo.query!(
+      "UPDATE finance_accounts SET slot = NULL WHERE tenant_id = $1 AND slot = 'credit_card'",
+      [Ecto.UUID.dump!(context.tenant.id)]
+    )
+
+    txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+    %{bank_transaction: posted_txn} = post_expense!(context, txn)
+
+    extracted = %{
+      "document_type" => "receipt",
+      "merchant_name" => "OVH",
+      "receipt_date" => "2026-12-01",
+      "currency" => "EUR",
+      "payment_method" => "credit_card",
+      "receipt_total" => 120.0,
+      "subtotal" => 100.0,
+      "tax_amount" => 20.0,
+      "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+    }
+
+    {task, _upload} = qonto_document_task!(context.tenant, extracted, posted_txn)
+
+    {:ok, view, _html} = live(context.conn, ~p"/inbox?id=#{task.id}")
+
+    # User switches radio to Expense; expense_account_field must stay visible for VAT switch
+    switched_html =
+      view
+      |> form("#doc-review-form", %{"receipt_as" => "expense"})
+      |> render_change()
+
+    assert switched_html =~ "Replace Expense with Bill (VAT)"
+    assert switched_html =~ "id=\"doc-review-expense-account\""
+
+    submit_html =
+      view
+      |> form("#doc-review-form", %{"expense_account_id" => context.expense_account.id})
+      |> render_submit()
+
+    assert submit_html =~ "Expense replaced with supplier bill and VAT"
+
+    [bill] =
+      TenantRecords.all(
+        context.tenant.id,
+        from(b in VendorBill, where: b.tenant_id == ^context.tenant.id)
+      )
+
+    assert bill.approval_status == :approved
+    assert bill.payment_status == :paid
+  end
+
+  test "Qonto receipt respects manual Expense radio click on :link_pending without bouncing back",
+       context do
+    txn = create_bank_txn!(context, "-42.50", "EUR", "expense")
+
+    extracted = %{
+      "document_type" => "receipt",
+      "merchant_name" => "Boulangerie",
+      "receipt_date" => "2026-12-01",
+      "currency" => "EUR",
+      "receipt_total" => 42.5
+    }
+
+    {task, _upload} = qonto_document_task!(context.tenant, extracted, txn)
+
+    {:ok, view, html} = live(context.conn, ~p"/inbox?id=#{task.id}")
+    assert html =~ ~r/id="doc-review-receipt-as-vendor-bill"[^>]*checked/
+
+    changed_html =
+      view
+      |> form("#doc-review-form", %{"receipt_as" => "expense"})
+      |> render_change(%{"_target" => ["receipt_as"]})
+
+    assert changed_html =~ ~r/id="doc-review-receipt-as-expense"[^>]*checked/
+  end
+
+  test "Qonto receipt in partial VAT handles exempt -> Expense click without bouncing and preserves taxed allocation on submit",
+       context do
+    Repo.query!("UPDATE tenants SET vat_settings = $1 WHERE id = $2", [
+      %{"deduction" => "partial", "coefficient" => "50"},
+      Ecto.UUID.dump!(context.tenant.id)
+    ])
+
+    txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+    %{bank_transaction: posted_txn} = post_expense!(context, txn)
+
+    extracted = %{
+      "document_type" => "receipt",
+      "merchant_name" => "OVH",
+      "receipt_date" => "2026-12-01",
+      "currency" => "EUR",
+      "receipt_total" => 120.0,
+      "subtotal" => 100.0,
+      "tax_amount" => 20.0,
+      "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+    }
+
+    {task, _upload} = qonto_document_task!(context.tenant, extracted, posted_txn)
+
+    {:ok, view, html} = live(context.conn, ~p"/inbox?id=#{task.id}")
+    assert html =~ ~r/id="doc-review-receipt-as-vendor-bill"[^>]*checked/
+    assert html =~ "Replace Expense with Bill (VAT)"
+
+    # Switch allocation to exempt -> becomes attach_expense
+    exempt_html =
+      view
+      |> form("#doc-review-form", %{"vat_allocation" => "exempt"})
+      |> render_change(%{"_target" => ["vat_allocation"]})
+
+    assert exempt_html =~ "Attach to Expense"
+
+    # Clicking Expense radio must NOT bounce back to vendor_bill
+    expense_html =
+      view
+      |> form("#doc-review-form", %{"receipt_as" => "expense"})
+      |> render_change(%{"_target" => ["receipt_as"]})
+
+    assert expense_html =~ ~r/id="doc-review-receipt-as-expense"[^>]*checked/
+
+    # Choosing vat_allocation = taxed switches back to vendor_bill and preserves "taxed" on submit
+    taxed_html =
+      view
+      |> form("#doc-review-form", %{"vat_allocation" => "taxed"})
+      |> render_change(%{"_target" => ["vat_allocation"]})
+
+    assert taxed_html =~ ~r/id="doc-review-receipt-as-vendor-bill"[^>]*checked/
+    assert taxed_html =~ "Replace Expense with Bill (VAT)"
+
+    submit_html =
+      view
+      |> form("#doc-review-form", %{
+        "vat_allocation" => "taxed",
+        "expense_account_id" => context.expense_account.id
+      })
+      |> render_submit()
+
+    assert submit_html =~ "Expense replaced with supplier bill and VAT"
+
+    [bill] =
+      TenantRecords.all(
+        context.tenant.id,
+        from(b in VendorBill, where: b.tenant_id == ^context.tenant.id)
+      )
+
+    assert bill.metadata["vat_allocation"] == "taxed"
+  end
+
   # Helpers
 
   defp create_bank_txn!(context, amount, currency, type) do

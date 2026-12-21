@@ -119,46 +119,8 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
   (matching `lines + tax == total`).
   """
   @spec carries_vat?([map()] | nil, term(), term()) :: boolean()
-  def carries_vat?(lines, tax_amount \\ nil, total_amount \\ nil) do
-    has_tax_line?(lines) or header_outside_lines?(lines, tax_amount, total_amount)
-  end
-
-  defp has_tax_line?(lines) do
-    lines
-    |> List.wrap()
-    |> Enum.any?(fn line ->
-      tax_line?(line) and non_zero?(line["amount"] || line[:amount])
-    end)
-  end
-
-  defp header_outside_lines?(lines, tax_amount, total_amount) do
-    charges = Enum.reject(List.wrap(lines), &tax_line?/1)
-
-    positive_decimal?(tax_amount) and
-      not is_nil(total_amount) and
-      charges != [] and
-      header_matches_total?(charges, tax_amount, total_amount)
-  end
-
-  defp header_matches_total?(charges, tax_amount, total_amount) do
-    with {:ok, header_tax} <- Decimal.cast(tax_amount),
-         {:ok, total} <- Decimal.cast(total_amount) do
-      charges
-      |> Enum.reduce(header_tax, &add_line_amount/2)
-      |> Decimal.equal?(total)
-    else
-      _other -> false
-    end
-  end
-
-  defp add_line_amount(line, acc) do
-    case Decimal.cast(line["amount"] || line[:amount] || 0) do
-      {:ok, amount} -> Decimal.add(acc, amount)
-      :error -> acc
-    end
-  end
-
-  defp tax_line?(line), do: to_string(line["line_type"] || line[:line_type]) == "tax"
+  def carries_vat?(lines, tax_amount \\ nil, total_amount \\ nil),
+    do: Deduction.carries_vat?(lines, tax_amount, total_amount)
 
   @doc """
   Read-only preview of the Qonto reconciliation action for the Inbox review UI.
@@ -440,17 +402,6 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
   end
 
   defp positive_decimal(_value), do: :error
-
-  defp positive_decimal?(value), do: match?({:ok, _}, positive_decimal(value))
-
-  defp non_zero?(nil), do: false
-
-  defp non_zero?(amount) do
-    case Decimal.cast(amount) do
-      {:ok, decimal} -> not Decimal.equal?(decimal, 0)
-      :error -> false
-    end
-  end
 
   @doc """
   Links a pending Qonto outflow transaction to a created/merged draft `VendorBill` as a

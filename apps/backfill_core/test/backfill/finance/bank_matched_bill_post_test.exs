@@ -566,6 +566,18 @@ defmodule Backfill.Finance.BankMatchedBillPostTest do
                actor: context.actor
              )
 
+    assert {:ok, posted} =
+             BankTransactionMutationService.post(txn, context.tenant,
+               actor: context.actor,
+               surface: :ui
+             )
+
+    assert posted.bank_transaction.status == :posted
+
+    final_bill = Procurement.get_canonical_vendor_bill!(bill.id, tenant: context.tenant.id)
+    assert final_bill.approval_status == :approved
+    assert final_bill.payment_status == :paid
+
     # 44566 must not have been created because exempt allocation has 0% deductible VAT
     assert is_nil(
              Account
@@ -1317,6 +1329,58 @@ defmodule Backfill.Finance.BankMatchedBillPostTest do
                Decimal.new("77.00"),
                actor: context.actor
              )
+  end
+
+  test "VendorBillAutoPost.ensure_posted/3 recovers a :pending_approval bill with the same fixed idempotency_key after a partial :post failure",
+       context do
+    {_txn, bill} = create_matched_pending!(context, "63.00")
+    fixed_key = "bank-txn-auto-post:recovery-test:#{bill.id}"
+
+    # Force :submit to succeed and :approve to fail via PostingReadiness (missing "ap" slot),
+    # simulating a partial :post group on "#{fixed_key}:post".
+    ap_account =
+      Account
+      |> Ash.Query.for_read(:by_slot, %{slot: "ap"})
+      |> Ash.read_one!(tenant: context.tenant.id)
+
+    Repo.query!("UPDATE finance_accounts SET slot = NULL WHERE id = $1", [
+      Ecto.UUID.dump!(ap_account.id)
+    ])
+
+    assert {:error, _failed_approve} =
+             VendorBillWorkflow.process(
+               context.tenant,
+               bill,
+               actor: context.actor,
+               actor_provenance: [
+                 surface: :ui,
+                 action: :post,
+                 target_document_id: bill.id,
+                 idempotency_key: "#{fixed_key}:post",
+                 idempotency_scope: "vendor_bill:ui:auto_post",
+                 executor_id: "Backfill.Finance.VendorBillAutoPost/post"
+               ],
+               quarantine?: false,
+               reactor_async?: false,
+               workflow_tracking?: false
+             )
+
+    pending_bill = Procurement.get_canonical_vendor_bill!(bill.id, tenant: context.tenant.id)
+    assert pending_bill.approval_status == :pending_approval
+
+    # Restore "ap" slot and retry ensure_posted/3 with the exact same caller idempotency_key
+    Repo.query!("UPDATE finance_accounts SET slot = 'ap' WHERE id = $1", [
+      Ecto.UUID.dump!(ap_account.id)
+    ])
+
+    assert {:ok, approved_bill} =
+             VendorBillAutoPost.ensure_posted(pending_bill, context.tenant,
+               actor: context.actor,
+               surface: :ui,
+               idempotency_key: fixed_key
+             )
+
+    assert approved_bill.approval_status == :approved
   end
 
   # Helpers

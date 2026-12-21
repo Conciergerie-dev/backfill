@@ -234,6 +234,8 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
         document_form
       end
 
+    document_form = sync_receipt_form_target(document_form, params)
+
     socket = assign(socket, :document_form, document_form)
 
     # Sync line_items assign for LiveView
@@ -252,8 +254,16 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
         socket
       end
 
-    {:noreply, refresh_qonto_match(socket)}
+    {:noreply, refresh_qonto_match(socket, auto_switch?: params["_target"] != ["receipt_as"])}
   end
+
+  defp sync_receipt_form_target(form, %{"_target" => ["receipt_as"], "receipt_as" => "expense"}),
+    do: Map.delete(form, "vat_allocation")
+
+  defp sync_receipt_form_target(form, %{"_target" => ["vat_allocation"]}),
+    do: Map.put(form, "receipt_as", "vendor_bill")
+
+  defp sync_receipt_form_target(form, _params), do: form
 
   # ============================================================================
   # Line Item Handlers
@@ -572,10 +582,21 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
   end
 
   def handle_approve(%{"action" => "create_expense"} = params, socket) do
-    if attachment_only_qonto?(socket) do
-      approve_qonto_expense_attachment(params, socket)
-    else
-      handle_standard_expense_approve(params, socket)
+    cond do
+      attachment_only_qonto?(socket) ->
+        approve_qonto_expense_attachment(params, socket)
+
+      vat_switch_qonto?(socket) ->
+        handle_approve(
+          params
+          |> Map.put("action", "create_receipt_bill")
+          |> Map.put_new("expense_account_id", socket.assigns.document_form["expense_account_id"])
+          |> Map.put_new("vat_allocation", socket.assigns.document_form["vat_allocation"]),
+          socket
+        )
+
+      true ->
+        handle_standard_expense_approve(params, socket)
     end
   end
 
@@ -952,23 +973,58 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
 
   defp load_qonto_upload(_tenant_id, _upload_id), do: nil
 
-  defp refresh_qonto_match(socket) do
+  defp refresh_qonto_match(socket, opts \\ []) do
     case {socket.assigns[:detail], socket.assigns[:qonto_upload]} do
       {%{task_type: :document_review} = task, %Upload{} = upload} ->
-        match =
-          compute_qonto_match(
-            socket.assigns.tenant,
-            task,
-            upload,
-            socket.assigns.document_form
-          )
+        prev_match = socket.assigns[:qonto_match]
+        form = socket.assigns.document_form
+        match = compute_qonto_match(socket.assigns.tenant, task, upload, form)
 
-        assign(socket, :qonto_match, match)
+        apply_refreshed_qonto_match(
+          socket,
+          task,
+          upload,
+          form,
+          prev_match,
+          match,
+          Keyword.get(opts, :auto_switch?, true)
+        )
 
       _other ->
         socket
     end
   end
+
+  defp apply_refreshed_qonto_match(socket, task, upload, form, prev_match, match, auto_switch?) do
+    if auto_switch? and switch_receipt_to_vendor_bill?(task.metadata, prev_match, match, form) do
+      updated_form = Map.put(form, "receipt_as", "vendor_bill")
+      updated_match = compute_qonto_match(socket.assigns.tenant, task, upload, updated_form)
+
+      socket
+      |> assign(:document_form, updated_form)
+      |> assign(:qonto_match, updated_match)
+    else
+      assign(socket, :qonto_match, match)
+    end
+  end
+
+  defp switch_receipt_to_vendor_bill?(
+         %{"document_type" => "receipt"},
+         prev_match,
+         %{action: action},
+         form
+       )
+       when action in [:link_pending, :vat_switch] do
+    not bill_qonto_match?(prev_match) and DocumentReview.receipt_as(form) == :expense
+  end
+
+  defp switch_receipt_to_vendor_bill?(_metadata, _prev_match, _match, _form), do: false
+
+  defp bill_qonto_match?(%{action: action}) when action in [:link_pending, :vat_switch], do: true
+  defp bill_qonto_match?(_other), do: false
+
+  defp vat_switch_qonto?(socket),
+    do: match?(%{action: :vat_switch}, socket.assigns[:qonto_match])
 
   defp compute_qonto_match(_tenant, _task, nil, _document_form), do: nil
 

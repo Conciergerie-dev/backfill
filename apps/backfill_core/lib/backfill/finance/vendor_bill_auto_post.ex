@@ -12,7 +12,6 @@ defmodule Backfill.Finance.VendorBillAutoPost do
   alias Backfill.ApprovalSettings
   alias Backfill.Domains.Procurement
   alias Backfill.Inbound.Finance.VendorBillWorkflow
-  alias Backfill.Inbox.DocumentApproval.QontoMatch
   alias Backfill.Ledger.PeriodLock
   alias Backfill.Money.Currency
   alias Backfill.Permissions
@@ -256,7 +255,7 @@ defmodule Backfill.Finance.VendorBillAutoPost do
   defp process_auto_post_bill(bill, status, tenant, required, actor, surface, opts) do
     with :ok <- check_slots(tenant.id, required) do
       action = if status == :draft, do: :post, else: :approve
-      command_key = Keyword.get(opts, :idempotency_key, "auto-post:#{bill.id}:#{action}")
+      command_key = auto_post_command_key(opts, bill.id, action)
 
       executor_id =
         Keyword.get(opts, :executor_id, "Backfill.Finance.VendorBillAutoPost/#{action}")
@@ -277,6 +276,13 @@ defmodule Backfill.Finance.VendorBillAutoPost do
         reactor_async?: false,
         workflow_tracking?: false
       )
+    end
+  end
+
+  defp auto_post_command_key(opts, bill_id, action) do
+    case Keyword.get(opts, :idempotency_key) do
+      key when is_binary(key) and key != "" -> "#{key}:#{action}"
+      _missing -> "auto-post:#{bill_id}:#{action}"
     end
   end
 
@@ -540,7 +546,7 @@ defmodule Backfill.Finance.VendorBillAutoPost do
     # BillPaymentPack requires "ap" and "cash".
     base = base_slots(lines)
 
-    if QontoMatch.carries_vat?(lines, vat_ctx.tax_amount, vat_ctx.total_amount) do
+    if Deduction.carries_vat?(lines, vat_ctx.tax_amount, vat_ctx.total_amount) do
       vat_required_slots(tenant, base, vat_ctx.vat_allocation)
     else
       {:ok, base}
@@ -560,22 +566,10 @@ defmodule Backfill.Finance.VendorBillAutoPost do
   end
 
   defp base_slots(lines) do
-    if needs_default_expense_slot?(lines),
+    if Deduction.needs_default_expense_slot?(lines),
       do: ["expense", "ap", "cash"],
       else: ["ap", "cash"]
   end
-
-  defp needs_default_expense_slot?(lines) do
-    charges = Enum.reject(List.wrap(lines), &tax_line?/1)
-
-    charges == [] or
-      Enum.any?(charges, fn line ->
-        account_id = line["account_id"] || line[:account_id]
-        not (is_binary(account_id) and account_id != "")
-      end)
-  end
-
-  defp tax_line?(line), do: to_string(line["line_type"] || line[:line_type]) == "tax"
 
   defp maybe_ensure_recoverable_account(tenant_id, required_slots) do
     if "tax_recoverable" in required_slots do
@@ -635,7 +629,7 @@ defmodule Backfill.Finance.VendorBillAutoPost do
       )
 
     case Repo.with_tenant(tenant_id, fn -> Repo.all(query) end) do
-      [payload | _] -> Map.get(payload || %{}, "lines", [])
+      [payload | _] -> Map.get(payload || %{}, "lines") || []
       [] -> []
     end
   end

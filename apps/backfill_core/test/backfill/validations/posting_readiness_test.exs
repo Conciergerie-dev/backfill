@@ -5,6 +5,7 @@ defmodule Backfill.Validations.PostingReadinessTest do
 
   alias Backfill.Domains.Finance
   alias Backfill.Domains.Procurement
+  alias Backfill.Resources.CanonicalVersion
   alias Backfill.TenantsFixtures
 
   import Backfill.FinanceFixtures
@@ -308,6 +309,42 @@ defmodule Backfill.Validations.PostingReadinessTest do
       assert {:ok, approved} = approve_bill_with_tax(tenant, "0")
       assert approved.approval_status == :approved
     end
+
+    test "skips expense and tax_recoverable slots when bill lines are TTC with explicit account_id" do
+      tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
+      Backfill.Repo.put_tenant(tenant.id)
+      set_vat(tenant.id, %{"deduction" => "full"})
+
+      expense_acc_id = get_slot_account_id(tenant.id, "expense")
+      remove_slot_account(tenant.id, "expense")
+
+      {:ok, bill} =
+        create_canonical_vendor_bill(
+          %{
+            tenant_id: tenant.id,
+            source_system: "test",
+            source_id: "bill-ttc-#{System.unique_integer([:positive])}",
+            vendor_id: "vendor-1",
+            currency: "EUR",
+            total_amount: Decimal.new("120.00"),
+            tax_amount: Decimal.new("20.00")
+          },
+          tenant: tenant.id
+        )
+
+      insert_latest_version!(tenant.id, bill.id, "finance.vendor_bill", [
+        %{"description" => "TTC line", "amount" => "120.00", "account_id" => expense_acc_id}
+      ])
+
+      {:ok, submitted} = Procurement.submit_vendor_bill(bill, tenant: tenant.id)
+
+      assert {:ok, approved} =
+               Procurement.approve_vendor_bill(submitted, %{approved_by: "test@example.com"},
+                 tenant: tenant.id
+               )
+
+      assert approved.approval_status == :approved
+    end
   end
 
   describe "sales receipt approval" do
@@ -527,9 +564,74 @@ defmodule Backfill.Validations.PostingReadinessTest do
 
       assert Exception.message(error) =~ "'expense'"
     end
+
+    test "aligns vendor_credit with canonical lines (requires VAT on tax line and skips expense slot when explicit)" do
+      tenant = TenantsFixtures.tenant_fixture(%{with_default_chart: true})
+      Backfill.Repo.put_tenant(tenant.id)
+
+      expense_acc_id = get_slot_account_id(tenant.id, "expense")
+      remove_slot_account(tenant.id, "expense")
+
+      {:ok, credit} =
+        create_vendor_credit(
+          %{
+            tenant_id: tenant.id,
+            currency: "EUR",
+            total_amount: Decimal.new("120.00"),
+            tax_amount: Decimal.new("0.00")
+          },
+          tenant: tenant.id
+        )
+
+      insert_latest_version!(tenant.id, credit.id, "finance.vendor_credit", [
+        %{"description" => "Credit HT", "amount" => "100.00", "account_id" => expense_acc_id},
+        %{"line_type" => "tax", "description" => "TVA 20%", "amount" => "20.00"}
+      ])
+
+      {:ok, submitted} = Procurement.submit_vendor_credit(credit, tenant: tenant.id)
+
+      # VAT setting unset -> rejected because canonical lines carry a tax line
+      assert {:error, unset_err} =
+               Procurement.approve_vendor_credit(submitted, %{approved_by: "test@example.com"},
+                 tenant: tenant.id
+               )
+
+      assert Exception.message(unset_err) =~ "Choose whether this company deducts VAT"
+
+      # With deduction = none and explicit account_id, succeeds without expense or 44566 slot
+      set_vat(tenant.id, %{"deduction" => "none"})
+
+      assert {:ok, approved} =
+               Procurement.approve_vendor_credit(submitted, %{approved_by: "test@example.com"},
+                 tenant: tenant.id
+               )
+
+      assert approved.approval_status == :approved
+    end
   end
 
   # Helpers
+
+  defp insert_latest_version!(tenant_id, doc_id, doc_type, lines) do
+    payload = %{"document_date" => "2026-12-01", "currency" => "EUR", "lines" => lines}
+    hash = :crypto.hash(:sha256, Jason.encode!(payload)) |> Base.encode16(case: :lower)
+
+    CanonicalVersion
+    |> Ash.Changeset.for_create(
+      :create_from_canonical,
+      %{
+        tenant_id: tenant_id,
+        document_id: doc_id,
+        document_type: doc_type,
+        canonical: payload,
+        payload_map: payload,
+        payload_hash: hash
+      },
+      tenant: tenant_id,
+      authorize?: false
+    )
+    |> Ash.create!(tenant: tenant_id, authorize?: false)
+  end
 
   defp approve_bill_with_tax(tenant, tax) do
     Backfill.Repo.put_tenant(tenant.id)

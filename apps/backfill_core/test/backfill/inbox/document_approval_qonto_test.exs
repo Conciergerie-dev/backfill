@@ -1521,6 +1521,77 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
                |> Ash.read_one!(tenant: context.tenant.id)
              )
     end
+
+    test "UI VAT switch succeeds end-to-end when default expense slot is unset but charge line has explicit account_id",
+         context do
+      set_vat(context.tenant.id, %{"deduction" => "full"})
+
+      # Remove default expense slot before posting while lines carry an explicit account_id
+      Repo.query!(
+        "UPDATE finance_accounts SET slot = NULL WHERE tenant_id = $1 AND slot = 'expense'",
+        [Ecto.UUID.dump!(context.tenant.id)]
+      )
+
+      txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+      post_expense!(context, txn)
+
+      {task, _upload} =
+        qonto_document_task!(
+          context.tenant,
+          invoice(%{
+            "invoice_number" => "F-NO-EXP-SLOT-1",
+            "invoice_date" => "2026-12-01",
+            "total_amount" => 120.0,
+            "subtotal" => 100.0,
+            "tax_amount" => 20.0,
+            "tax_breakdown" => [
+              %{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}
+            ]
+          }),
+          txn
+        )
+
+      payload = %{
+        "vendor_name" => "OVH",
+        "currency" => "EUR",
+        "total_amount" => "120.00",
+        "subtotal" => "100.00",
+        "tax_amount" => "20.00",
+        "bill_date" => "2026-12-01",
+        "metadata" => %{"vat_allocation" => "shared"},
+        "lines" => [
+          %{
+            "line_key" => "l1",
+            "description" => "OVH",
+            "amount" => "100.00",
+            "account_id" => context.expense_account.id
+          },
+          %{
+            "line_key" => "l2",
+            "line_type" => "tax",
+            "description" => "TVA 20%",
+            "amount" => "20.00"
+          }
+        ]
+      }
+
+      assert {:ok, %{qonto_action: :vat_switched, document_id: bill_id}} =
+               DocumentApproval.approve(
+                 context.tenant,
+                 task.id,
+                 :vendor_bill,
+                 payload,
+                 context.ui_actor,
+                 @ui_request
+               )
+
+      bill = Procurement.get_canonical_vendor_bill!(bill_id, tenant: context.tenant.id)
+      assert bill.approval_status == :approved
+      assert bill.payment_status == :paid
+
+      assert Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false).status ==
+               :posted
+    end
   end
 
   # Helpers

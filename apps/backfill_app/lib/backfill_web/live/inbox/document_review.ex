@@ -931,14 +931,17 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
             />
           </div>
           <.expense_account_field
-            :if={@receipt_as == :vendor_bill and not attachment_only_qonto?(@qonto_match)}
+            :if={
+              (@receipt_as == :vendor_bill or match?(%{action: :vat_switch}, @qonto_match)) and
+                not attachment_only_qonto?(@qonto_match)
+            }
             expense_accounts={@expense_accounts}
             selected={@selected_expense_account}
           />
         </div>
         <.vat_fields
           form={vat_form(@metadata, @document_form, "receipt_total")}
-          allocation={@receipt_as == :vendor_bill}
+          allocation={@receipt_as == :vendor_bill or match?(%{action: :vat_switch}, @qonto_match)}
         />
 
         <.source_attachment

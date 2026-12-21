@@ -55,6 +55,86 @@ defmodule Backfill.Vat.Deduction do
 
   def from_form(_params), do: {:error, :invalid_deduction}
 
+  @doc """
+  True when a purchase carries VAT that `VatPurchaseLines` will split: either a non-zero
+  `line_type == "tax"` line, or a positive header `tax_amount` outside HT charge lines
+  (matching `lines + tax == total`).
+  """
+  @spec carries_vat?([map()] | nil, term(), term()) :: boolean()
+  def carries_vat?(lines, tax_amount \\ nil, total_amount \\ nil) do
+    has_tax_line?(lines) or header_outside_lines?(lines, tax_amount, total_amount)
+  end
+
+  @doc """
+  True when `VendorBillPack` needs the default `"expense"` account slot because the bill has no
+  charge lines or at least one charge line lacks an explicit `account_id`.
+  """
+  @spec needs_default_expense_slot?([map()] | nil) :: boolean()
+  def needs_default_expense_slot?(lines) do
+    charges = Enum.reject(List.wrap(lines), &tax_line?/1)
+
+    charges == [] or
+      Enum.any?(charges, fn line ->
+        account_id = line["account_id"] || line[:account_id]
+        not (is_binary(account_id) and account_id != "")
+      end)
+  end
+
+  defp has_tax_line?(lines) do
+    lines
+    |> List.wrap()
+    |> Enum.any?(fn line ->
+      tax_line?(line) and non_zero_decimal?(line["amount"] || line[:amount])
+    end)
+  end
+
+  defp header_outside_lines?(lines, tax_amount, total_amount) do
+    charges = Enum.reject(List.wrap(lines), &tax_line?/1)
+
+    positive_decimal?(tax_amount) and
+      not is_nil(total_amount) and
+      charges != [] and
+      header_matches_total?(charges, tax_amount, total_amount)
+  end
+
+  defp header_matches_total?(charges, tax_amount, total_amount) do
+    with {:ok, header_tax} <- Decimal.cast(tax_amount),
+         {:ok, total} <- Decimal.cast(total_amount) do
+      charges
+      |> Enum.reduce(header_tax, &add_line_amount/2)
+      |> Decimal.equal?(total)
+    else
+      _other -> false
+    end
+  end
+
+  defp add_line_amount(line, acc) do
+    case Decimal.cast(line["amount"] || line[:amount]) do
+      {:ok, dec} -> Decimal.add(acc, dec)
+      :error -> acc
+    end
+  end
+
+  defp tax_line?(line), do: to_string(line["line_type"] || line[:line_type]) == "tax"
+
+  defp non_zero_decimal?(nil), do: false
+
+  defp non_zero_decimal?(value) do
+    case Decimal.cast(value) do
+      {:ok, dec} -> not Decimal.equal?(dec, 0)
+      :error -> false
+    end
+  end
+
+  defp positive_decimal?(nil), do: false
+
+  defp positive_decimal?(value) do
+    case Decimal.cast(value) do
+      {:ok, dec} -> Decimal.compare(dec, 0) == :gt
+      :error -> false
+    end
+  end
+
   defp value(settings, "deduction"), do: settings["deduction"] || settings[:deduction]
   defp value(settings, "coefficient"), do: settings["coefficient"] || settings[:coefficient]
 

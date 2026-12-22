@@ -229,15 +229,100 @@ defmodule BackfillWeb.InboxLive.DocumentReviewTest do
       assert footer |> LazyHTML.query("button[type=submit]") |> Enum.empty?()
       assert text(footer) =~ "Dismiss"
     end
+
+    test "attachment card reflects the Qonto reconciliation target on bills and receipts" do
+      txn = %{
+        description: "OVH SAS",
+        merchant_name: "OVH",
+        amount: Decimal.new("-24.00"),
+        currency: "EUR",
+        posted_at: ~U[2026-12-01 12:00:00Z],
+        status: :posted
+      }
+
+      pending_txn = %{txn | status: :pending}
+
+      bill_meta =
+        metadata("invoice", %{
+          "vendor_name" => "OVH",
+          "customer_name" => "Conciergerie Dev",
+          "total_amount" => "24.00"
+        })
+
+      receipt_meta = metadata("receipt", %{"merchant_name" => "OVH", "receipt_total" => "24.00"})
+
+      bill_attach_expense =
+        render_purchase(bill_meta, %{}, %{action: :attach_expense, transaction: txn})
+
+      assert bill_attach_expense |> LazyHTML.query_by_id("doc-review-source-attachment") |> text() =~
+               "This file will be attached to the existing expense."
+
+      bill_attach_bill =
+        render_purchase(bill_meta, %{}, %{action: :attach_bill, transaction: txn})
+
+      assert bill_attach_bill |> LazyHTML.query_by_id("doc-review-source-attachment") |> text() =~
+               "This file will be attached to the existing supplier bill."
+
+      receipt_attach_expense =
+        render_purchase(receipt_meta, %{}, %{action: :attach_expense, transaction: txn})
+
+      assert receipt_attach_expense
+             |> LazyHTML.query_by_id("doc-review-source-attachment")
+             |> text() =~
+               "This file will be attached to the existing expense."
+
+      receipt_attach_bill =
+        render_purchase(receipt_meta, %{}, %{action: :attach_bill, transaction: txn})
+
+      assert receipt_attach_bill |> LazyHTML.query_by_id("doc-review-source-attachment") |> text() =~
+               "This file will be attached to the existing supplier bill."
+
+      receipt_vat_switch =
+        render_purchase(receipt_meta, %{}, %{action: :vat_switch, transaction: txn})
+
+      assert receipt_vat_switch |> LazyHTML.query_by_id("doc-review-source-attachment") |> text() =~
+               "This file will be attached to the new supplier bill."
+
+      receipt_vat_unset =
+        render_purchase(receipt_meta, %{}, %{action: :vat_deduction_unset, transaction: txn})
+
+      refute receipt_vat_unset |> LazyHTML.query_by_id("doc-review-source-attachment") |> text() =~
+               "This file will be attached"
+
+      receipt_link_pending_bill =
+        render_purchase(
+          receipt_meta,
+          %{"receipt_as" => "vendor_bill"},
+          %{action: :link_pending, transaction: pending_txn}
+        )
+
+      assert receipt_link_pending_bill
+             |> LazyHTML.query_by_id("doc-review-source-attachment")
+             |> text() =~
+               "This file will be attached to the new supplier bill."
+
+      receipt_link_pending_expense =
+        render_purchase(
+          receipt_meta,
+          %{"receipt_as" => "expense"},
+          %{action: :link_pending, transaction: pending_txn}
+        )
+
+      assert receipt_link_pending_expense
+             |> LazyHTML.query_by_id("doc-review-source-attachment")
+             |> text() =~
+               "This file will be attached to the new expense."
+    end
   end
 
-  defp render_purchase(metadata, document_form \\ %{}) do
+  defp render_purchase(metadata, document_form \\ %{}, qonto_match \\ nil) do
     render_component(&DocumentReview.document_review_form/1,
       task: %{id: Ecto.UUID.generate(), metadata: metadata},
       tenant: @tenant,
       expense_accounts: @expense_accounts,
       document_form: document_form,
-      line_items: []
+      line_items: [],
+      qonto_match: qonto_match
     )
     |> LazyHTML.from_fragment()
   end

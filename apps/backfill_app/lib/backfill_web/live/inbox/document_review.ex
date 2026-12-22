@@ -655,7 +655,11 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
           <.vat_fields form={vat_form(@metadata, @document_form, "total_amount")} />
         </div>
 
-        <.source_attachment metadata={@metadata} record_label="bill" />
+        <.source_attachment
+          metadata={@metadata}
+          record_label="supplier bill"
+          qonto_match={@qonto_match}
+        />
       </form>
     </div>
     """
@@ -946,7 +950,8 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
 
         <.source_attachment
           metadata={@metadata}
-          record_label={if @receipt_as == :vendor_bill, do: "bill", else: "expense"}
+          record_label={if @receipt_as == :vendor_bill, do: "supplier bill", else: "expense"}
+          qonto_match={@qonto_match}
         />
       </form>
     </div>
@@ -1071,21 +1076,20 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
     """
   end
 
-  # Approval attaches the reviewed upload to the created record
+  # Approval attaches the reviewed upload to the created or matched record
   # (`Backfill.Inbox.DocumentApproval`); this card tells the reviewer so.
   attr(:metadata, :map, required: true)
   attr(:record_label, :string, required: true)
+  attr(:qonto_match, :map, default: nil)
 
   defp source_attachment(assigns) do
     byte_size =
       get_in(assigns.metadata, [DocumentExtractionEvidence.metadata_key(), "file", "byte_size"])
 
     assigns =
-      assign(
-        assigns,
-        :size_mb,
-        if(is_integer(byte_size), do: Float.round(byte_size / 1_000_000, 2))
-      )
+      assigns
+      |> assign(:size_mb, if(is_integer(byte_size), do: Float.round(byte_size / 1_000_000, 2)))
+      |> assign(:target_label, attachment_target_label(assigns.qonto_match, assigns.record_label))
 
     ~H"""
     <div id="doc-review-source-attachment" class="bg-base-100 rounded-lg border border-neutral p-4">
@@ -1095,13 +1099,28 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
         <span class="text-sm flex-1 truncate">{@metadata["filename"] || "Uploaded document"}</span>
         <span :if={@size_mb} class="text-xs text-base-content/40">{@size_mb} MB</span>
       </div>
-      <p class="mt-2 flex items-center gap-1.5 text-xs text-base-content/60">
+      <p :if={@target_label} class="mt-2 flex items-center gap-1.5 text-xs text-base-content/60">
         <.icon name="hero-paper-clip" class="size-3.5 shrink-0" />
-        This file will be attached to the new {@record_label}.
+        This file will be attached to the {@target_label}.
       </p>
     </div>
     """
   end
+
+  defp attachment_target_label(%{action: :attach_expense}, _record_label),
+    do: "existing expense"
+
+  defp attachment_target_label(%{action: :attach_bill}, _record_label),
+    do: "existing supplier bill"
+
+  defp attachment_target_label(%{action: :vat_switch}, _record_label),
+    do: "new supplier bill"
+
+  defp attachment_target_label(%{action: :vat_deduction_unset}, _record_label),
+    do: nil
+
+  defp attachment_target_label(_qonto_match, record_label),
+    do: "new #{record_label}"
 
   defp extraction_failed_form(assigns) do
     ~H"""

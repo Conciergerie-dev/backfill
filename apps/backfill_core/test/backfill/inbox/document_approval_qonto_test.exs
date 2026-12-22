@@ -1592,6 +1592,65 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
       assert Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false).status ==
                :posted
     end
+
+    test "VAT switch does not provision account 44566 when unpost fails with bank_unpost_target_head_changed",
+         context do
+      set_vat(context.tenant.id, %{"deduction" => "full"})
+      txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+      %{bank_transaction: posted_txn, linked_document: expense} = post_expense!(context, txn)
+
+      # Edit the linked expense after bank posting so unpost/3 rejects with head-changed.
+      {:ok, _updated} =
+        ExpenseWorkflow.process(
+          context.tenant,
+          %{
+            "source_system" => expense.source_system,
+            "source_id" => expense.source_id,
+            "connection_id" => expense.connection_id,
+            "expense_id" => expense.source_id,
+            "amount" => Decimal.to_string(expense.amount),
+            "currency" => expense.currency,
+            "expense_date" => Date.to_iso8601(expense.expense_date),
+            "description" => "Edited after posting",
+            "approval_status" => "approved",
+            "expense_account_id" => expense.expense_account_id,
+            "payment_account_id" => expense.payment_account_id,
+            "metadata" => expense.metadata || %{}
+          },
+          action: :update,
+          actor: context.ui_actor,
+          actor_provenance: [
+            surface: :ui,
+            action: :update,
+            target_document_id: expense.id,
+            idempotency_key: "edit-exp-#{System.unique_integer([:positive])}",
+            idempotency_scope: "expense:test:edit",
+            executor_id: "DocumentApprovalQontoTest/edit"
+          ],
+          quarantine?: false,
+          reactor_async?: false,
+          workflow_tracking?: false
+        )
+
+      extracted =
+        invoice(%{
+          "total_amount" => 120.0,
+          "subtotal" => 100.0,
+          "tax_amount" => 20.0,
+          "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+        })
+
+      {_task, upload} = qonto_document_task!(context.tenant, extracted, posted_txn)
+
+      assert {:error, :bank_unpost_target_head_changed} =
+               api_approve(context, upload, "unpost-fail")
+
+      assert is_nil(
+               Account
+               |> Ash.Query.for_read(:by_slot, %{slot: "tax_recoverable"})
+               |> Ash.read_one!(tenant: context.tenant.id)
+             )
+    end
   end
 
   # Helpers

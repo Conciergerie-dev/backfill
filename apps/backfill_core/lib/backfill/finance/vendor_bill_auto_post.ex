@@ -12,6 +12,7 @@ defmodule Backfill.Finance.VendorBillAutoPost do
   alias Backfill.ApprovalSettings
   alias Backfill.Domains.Procurement
   alias Backfill.Inbound.Finance.VendorBillWorkflow
+  alias Backfill.Inbox.DocumentApproval.QontoMatch
   alias Backfill.Ledger.PeriodLock
   alias Backfill.Money.Currency
   alias Backfill.Permissions
@@ -39,7 +40,7 @@ defmodule Backfill.Finance.VendorBillAutoPost do
          :ok <- check_period_open(tenant, Keyword.get(opts, :bill_date)),
          :ok <- check_functional_currency(tenant, currency),
          {:ok, required_slots} <- required_slots(tenant, lines, vat_ctx) do
-      check_slots(tenant.id, required_slots)
+      check_slots_for_preflight(tenant.id, required_slots)
     end
   end
 
@@ -56,6 +57,7 @@ defmodule Backfill.Finance.VendorBillAutoPost do
     tenant = fresh_tenant(tenant)
 
     with :ok <- check_bill_payable_status(bill),
+         :ok <- check_bill_vendor(tenant.id, bill),
          :ok <- check_bill_currency(tenant, bill, txn_currency),
          :ok <- check_bill_remaining(bill, txn_abs_amount) do
       preflight_unposted_bill(tenant, bill, opts)
@@ -211,6 +213,15 @@ defmodule Backfill.Finance.VendorBillAutoPost do
 
   def error_message(:bank_transaction_vendor_mismatch),
     do: "Cannot post payment: bank transaction vendor does not match the linked supplier bill."
+
+  def error_message(:bill_payment_vendor_dependency_missing),
+    do: "Cannot post payment: the linked supplier bill's vendor could not be found."
+
+  def error_message(:bill_payment_vendor_dependency_ambiguous),
+    do: "Cannot post payment: the linked supplier bill's vendor is ambiguous."
+
+  def error_message(:bill_payment_vendor_id_required),
+    do: "Cannot post payment: the linked supplier bill has no vendor."
 
   def error_message(:bank_transaction_direction_invalid),
     do: "Cannot post payment: bank transaction must be an outflow."
@@ -471,6 +482,21 @@ defmodule Backfill.Finance.VendorBillAutoPost do
     if Keyword.has_key?(opts, :actor),
       do: authorize_actor(Keyword.get(opts, :actor), tenant_id),
       else: :ok
+  end
+
+  defp check_bill_vendor(_tenant_id, %VendorBill{vendor_id: vendor_id})
+       when vendor_id in [nil, ""],
+       do: {:error, :bill_payment_vendor_id_required}
+
+  defp check_bill_vendor(tenant_id, %VendorBill{} = bill) do
+    case QontoMatch.lookup_vendor_uuid(tenant_id, bill.vendor_id,
+           source_system: bill.source_system,
+           connection_id: bill.connection_id
+         ) do
+      {:ok, _uuid} -> :ok
+      {:error, :ambiguous} -> {:error, :bill_payment_vendor_dependency_ambiguous}
+      {:error, :missing} -> {:error, :bill_payment_vendor_dependency_missing}
+    end
   end
 
   @doc "Validates that the bank transaction's bank account is active, GL-linked, and matches currency."

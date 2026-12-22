@@ -47,7 +47,6 @@ defmodule Backfill.Inbox.DocumentApproval do
   alias Backfill.Storage
   alias Backfill.TenantContext
   alias Backfill.Uploads
-  alias Backfill.Vat.Accounts, as: VatAccounts
 
   @schema_version Evidence.schema_version()
   @completion_key "document_approval_completion"
@@ -2065,7 +2064,13 @@ defmodule Backfill.Inbox.DocumentApproval do
          :ok <- VendorBillAutoPost.check_period_open(tenant, txn.posted_at),
          {:ok, _conn_id} <- ConnectionDefaults.api_connection_id(tenant),
          :ok <- verify_vat_switch_bill_inputs(tenant.id, payload, lines) do
-      preflight_bill_with_recoverable_account(tenant, lines, payload, opts)
+      VendorBillAutoPost.preflight_for_new_bill(
+        tenant,
+        lines,
+        payload["tax_amount"],
+        payload["currency"],
+        opts
+      )
     end
   end
 
@@ -2075,31 +2080,6 @@ defmodule Backfill.Inbox.DocumentApproval do
       vat_allocation: get_in(payload, ["metadata", "vat_allocation"]),
       bill_date: payload["document_date"] || payload["bill_date"] || payload["effective_date"]
     ]
-  end
-
-  # Only provision 44566 when it is the sole missing posting slot so rejected preflights have no side effects.
-  defp preflight_bill_with_recoverable_account(tenant, lines, payload, opts) do
-    case VendorBillAutoPost.preflight_for_new_bill(
-           tenant,
-           lines,
-           payload["tax_amount"],
-           payload["currency"],
-           opts
-         ) do
-      {:error, {:missing_posting_slots, ["tax_recoverable"]}} ->
-        _ = VatAccounts.ensure(tenant.id, "tax_recoverable", Actor.system())
-
-        VendorBillAutoPost.preflight_for_new_bill(
-          tenant,
-          lines,
-          payload["tax_amount"],
-          payload["currency"],
-          opts
-        )
-
-      other ->
-        other
-    end
   end
 
   defp verify_unpostable_txn(tenant_id, txn) do

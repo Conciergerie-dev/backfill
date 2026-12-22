@@ -1383,6 +1383,65 @@ defmodule Backfill.Finance.BankMatchedBillPostTest do
     assert approved_bill.approval_status == :approved
   end
 
+  test "post/3 rejects matched draft bill whose vendor no longer exists without auto-posting it",
+       context do
+    {txn, bill} = create_matched_pending!(context, "65.00")
+    missing_vendor_id = Ecto.UUID.generate()
+
+    Repo.with_tenant(context.tenant.id, fn ->
+      Repo.query!(
+        "UPDATE finance_vendor_bills SET vendor_id = $1 WHERE id = $2",
+        [missing_vendor_id, Ecto.UUID.dump!(bill.id)]
+      )
+
+      Repo.query!(
+        "UPDATE finance_bank_transactions SET vendor_id = NULL WHERE id = $1",
+        [Ecto.UUID.dump!(txn.id)]
+      )
+    end)
+
+    stale_txn =
+      Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false)
+
+    assert {:error, :bill_payment_vendor_dependency_missing} =
+             BankTransactionMutationService.post(stale_txn, context.tenant,
+               actor: context.actor,
+               surface: :ui
+             )
+
+    assert Procurement.get_canonical_vendor_bill!(bill.id, tenant: context.tenant.id).approval_status ==
+             :draft
+
+    assert count_records(context.tenant.id, BillPayment) == 0
+
+    assert Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false).status ==
+             :pending
+
+    message = VendorBillAutoPost.error_message(:bill_payment_vendor_dependency_missing)
+    refute message =~ "Posting failed:"
+    assert message =~ "vendor"
+
+    # Ambiguous vendor source_id across source systems also rejects cleanly before ensure_posted.
+    _v1 = create_vendor!(context, "Dup Vendor A", "dup-source-65", "xero")
+    _v2 = create_vendor!(context, "Dup Vendor B", "dup-source-65", "quickbooks")
+
+    Repo.with_tenant(context.tenant.id, fn ->
+      Repo.query!(
+        "UPDATE finance_vendor_bills SET vendor_id = $1 WHERE id = $2",
+        ["dup-source-65", Ecto.UUID.dump!(bill.id)]
+      )
+    end)
+
+    assert {:error, :bill_payment_vendor_dependency_ambiguous} =
+             BankTransactionMutationService.post(stale_txn, context.tenant,
+               actor: context.actor,
+               surface: :ui
+             )
+
+    assert Procurement.get_canonical_vendor_bill!(bill.id, tenant: context.tenant.id).approval_status ==
+             :draft
+  end
+
   # Helpers
 
   defp create_matched_pending!(context, amount_str, opts \\ []) do

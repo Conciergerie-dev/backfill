@@ -837,7 +837,9 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
 
       {:error, reason} ->
         {:noreply,
-         put_flash(socket, :error, "Failed to create expense. #{approval_error_message(reason)}")}
+         socket
+         |> refresh_qonto_match()
+         |> put_flash(:error, "Failed to create expense. #{approval_error_message(reason)}")}
     end
   end
 
@@ -867,12 +869,16 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
          |> load_tasks_and_advance()}
 
       {:error, :document_approval_party_required} ->
-        {:noreply, put_flash(socket, :error, "Enter the vendor or customer name.")}
+        {:noreply,
+         socket
+         |> refresh_qonto_match()
+         |> put_flash(:error, "Enter the vendor or customer name.")}
 
       {:error, reason} ->
         {:noreply,
-         put_flash(
-           socket,
+         socket
+         |> refresh_qonto_match()
+         |> put_flash(
            :error,
            "Failed to create #{String.downcase(label)}. #{approval_error_message(reason)}"
          )}
@@ -915,11 +921,15 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
 
       {:error, :vat_deduction_unset} ->
         {:noreply,
-         put_flash(socket, :error, VendorBillAutoPost.error_message(:vat_deduction_unset))}
+         socket
+         |> refresh_qonto_match()
+         |> put_flash(:error, VendorBillAutoPost.error_message(:vat_deduction_unset))}
 
       {:error, reason} ->
         {:noreply,
-         put_flash(socket, :error, "Required expense account is unavailable: #{inspect(reason)}")}
+         socket
+         |> refresh_qonto_match()
+         |> put_flash(:error, "Required expense account is unavailable: #{inspect(reason)}")}
     end
   end
 
@@ -950,7 +960,9 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
 
       {:error, reason} ->
         {:noreply,
-         put_flash(socket, :error, "Failed to attach document. #{approval_error_message(reason)}")}
+         socket
+         |> refresh_qonto_match()
+         |> put_flash(:error, "Failed to attach document. #{approval_error_message(reason)}")}
     end
   end
 

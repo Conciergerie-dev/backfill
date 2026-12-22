@@ -676,6 +676,76 @@ defmodule BackfillWeb.InboxLiveQontoTest do
     assert count_records(context.tenant.id, Expense) == 1
   end
 
+  test "Qonto receipt and invoice opened in :attach_expense refresh UI with account selector if unposted before submit",
+       context do
+    # Receipt path (approve_qonto_expense_attachment/2)
+    txn1 = create_bank_txn!(context, "-33.00", "EUR", "expense")
+    %{bank_transaction: posted1} = post_expense!(context, txn1)
+
+    receipt = %{
+      "document_type" => "receipt",
+      "merchant_name" => "OVH",
+      "receipt_date" => "2026-12-01",
+      "currency" => "EUR",
+      "receipt_total" => 33.0
+    }
+
+    {task1, _upload1} = qonto_document_task!(context.tenant, receipt, posted1)
+    {:ok, view1, html1} = live(context.conn, ~p"/inbox?id=#{task1.id}")
+    assert html1 =~ "Attach to Expense"
+    refute has_element?(view1, ~s(select[name="expense_account_id"]))
+
+    {:ok, _unposted1} =
+      BankTransactionMutationService.unpost(posted1, context.tenant,
+        actor: context.actor,
+        surface: :ui
+      )
+
+    submit_html1 =
+      view1
+      |> form("#doc-review-form", %{})
+      |> render_submit()
+
+    assert submit_html1 =~ "Failed to attach document"
+    assert has_element?(view1, ~s(select[name="expense_account_id"]))
+    assert submit_html1 =~ "Create Bill &amp; Match"
+
+    # Invoice path (approve_and_report/5)
+    txn2 = create_bank_txn!(context, "-44.00", "EUR", "expense")
+    %{bank_transaction: posted2} = post_expense!(context, txn2)
+
+    invoice = %{
+      "document_type" => "invoice",
+      "vendor_name" => "OVH",
+      "customer_name" => "Conciergerie Dev",
+      "invoice_number" => "F-UNPOST-44",
+      "invoice_date" => "2026-12-01",
+      "due_date" => "2026-12-31",
+      "currency" => "EUR",
+      "total_amount" => 44.0
+    }
+
+    {task2, _upload2} = qonto_document_task!(context.tenant, invoice, posted2)
+    {:ok, view2, html2} = live(context.conn, ~p"/inbox?id=#{task2.id}")
+    assert html2 =~ "Attach to Expense"
+    refute has_element?(view2, ~s(select[name="expense_account_id"]))
+
+    {:ok, _unposted2} =
+      BankTransactionMutationService.unpost(posted2, context.tenant,
+        actor: context.actor,
+        surface: :ui
+      )
+
+    submit_html2 =
+      view2
+      |> form("#doc-review-form", %{})
+      |> render_submit()
+
+    assert submit_html2 =~ "Failed to create bill"
+    assert has_element?(view2, ~s(select[name="expense_account_id"]))
+    assert submit_html2 =~ "Create Bill &amp; Match"
+  end
+
   # Helpers
 
   defp create_bank_txn!(context, amount, currency, type) do

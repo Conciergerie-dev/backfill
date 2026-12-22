@@ -49,10 +49,11 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
 
   def matched_vendor_bill_id(_txn), do: nil
 
-  @doc "Returns the linked Qonto BankTransaction UUID from an upload's metadata, or nil."
+  @doc "Returns the BankTransaction UUID linked to an upload, by hand first, else by Qonto, or nil."
   @spec bank_transaction_id(map() | nil) :: Ecto.UUID.t() | nil
   def bank_transaction_id(%{meta: meta}) when is_map(meta) do
-    cast_uuid(get_in(meta, ["qonto", "bank_transaction_id"]))
+    cast_uuid(meta["bank_transaction_id"]) ||
+      cast_uuid(get_in(meta, ["qonto", "bank_transaction_id"]))
   end
 
   def bank_transaction_id(_upload), do: nil
@@ -76,6 +77,17 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
       classify_transaction(tenant_id, txn)
     else
       _ineligible -> :none
+    end
+  end
+
+  @doc "True when `txn` is an outflow of exactly the document's total, in its currency."
+  @spec same_purchase?(BankTransaction.t(), term(), String.t() | nil) :: boolean()
+  def same_purchase?(%BankTransaction{} = txn, total_amount, currency) do
+    with {:ok, total} <- positive_decimal(total_amount),
+         currency when is_binary(currency) <- normalize_currency(currency) do
+      eligible_transaction?(txn, total, currency)
+    else
+      _missing -> false
     end
   end
 

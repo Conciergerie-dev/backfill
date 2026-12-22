@@ -60,6 +60,12 @@ defmodule Backfill.Resources.Tenant do
       allow_nil?(false)
     end
 
+    # Fork: what `Backfill.Finance.QontoAutomation` validates alone, and since when.
+    attribute :automation_settings, :map do
+      default(%{})
+      allow_nil?(false)
+    end
+
     attribute :digest_settings, :map do
       default(%{"daily_enabled" => true, "weekly_enabled" => true})
       allow_nil?(false)
@@ -267,6 +273,7 @@ defmodule Backfill.Resources.Tenant do
         :timezone,
         :digest_settings,
         :vat_settings,
+        :automation_settings,
         :fiscal_year_start_month
       ])
     end

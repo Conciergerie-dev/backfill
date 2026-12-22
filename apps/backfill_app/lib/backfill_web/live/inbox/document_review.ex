@@ -48,6 +48,7 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
   attr(:expense_accounts, :list, default: [])
   attr(:tenant, :any, default: nil)
   attr(:qonto_match, :any, default: nil)
+  attr(:transaction_link, :map, default: nil)
 
   def document_review_form(assigns) do
     metadata = assigns.task.metadata || %{}
@@ -605,6 +606,7 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
         <input type="hidden" name="task_id" value={@task.id} />
         <.direction_selector direction={@direction} />
         <.qonto_banner :if={@qonto_match} qonto_match={@qonto_match} />
+        <.transaction_link :if={@transaction_link} link={@transaction_link} task={@task} />
 
         <div class="bg-base-100 rounded-lg border border-neutral p-4">
           <div class="grid grid-cols-2 gap-4">
@@ -805,15 +807,69 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
           class={if @warning?, do: "size-4 shrink-0 text-warning", else: "size-4 shrink-0 text-info"}
         />
         <span>
-          Linked Qonto transaction: {@txn.description || @txn.merchant_name || "Outflow"}
-          ({Formatting.format_currency(Decimal.abs(@txn.amount), @txn.currency)}
-          · {Formatting.format_date(@txn.posted_at)}
-          · {@txn.status})
+          Linked Qonto transaction: {transaction_summary(@txn)}
         </span>
       </div>
       <p class="text-xs text-base-content/75 pl-6">{@summary}</p>
     </div>
     """
+  end
+
+  attr(:link, :map, required: true)
+  attr(:task, :map, required: true)
+
+  defp transaction_link(%{task: %{status: status}} = assigns)
+       when status in [:open, :in_progress, :snoozed] do
+    ~H"""
+    <p
+      :if={@link.mismatch}
+      id="doc-review-transaction-mismatch"
+      class="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/10 p-3 text-sm text-base-content"
+    >
+      <.icon name="hero-exclamation-triangle" class="size-4 mt-0.5 shrink-0 text-warning" />
+      <span>
+        Linked to {transaction_summary(@link.mismatch)}, but the amount or currency differs from this
+        document. Approving will not reconcile them: correct the total if it was misread.
+      </span>
+    </p>
+    <section
+      :if={@link.candidates != []}
+      id="doc-review-transaction-candidates"
+      class="rounded-lg border border-info/30 bg-info/10 p-3 text-sm space-y-2"
+    >
+      <h4 class="font-medium">Possible transactions</h4>
+      <div :for={txn <- @link.candidates} class="flex items-center justify-between gap-3">
+        <span>{transaction_summary(txn)}</span>
+        <button
+          type="button"
+          id={"link-transaction-#{txn.id}"}
+          phx-click="link_transaction"
+          phx-value-id={txn.id}
+          class="btn btn-sm btn-ghost"
+          aria-label={"Link to #{transaction_summary(txn)}"}
+        >
+          Link
+        </button>
+      </div>
+    </section>
+    <button
+      :if={@link.by_hand?}
+      type="button"
+      id="unlink-transaction"
+      phx-click="unlink_transaction"
+      class="btn btn-ghost btn-xs"
+    >
+      Unlink transaction
+    </button>
+    """
+  end
+
+  defp transaction_link(assigns), do: ~H""
+
+  defp transaction_summary(txn) do
+    "#{txn.description || txn.merchant_name || "Outflow"} " <>
+      "(#{Formatting.format_currency(Decimal.abs(txn.amount), txn.currency)} · " <>
+      "#{Formatting.format_date(txn.posted_at)} · #{txn.status})"
   end
 
   defp qonto_action_summary(:attach_expense) do
@@ -885,6 +941,7 @@ defmodule BackfillWeb.InboxLive.DocumentReview do
           :if={@qonto_match && not (@qonto_match.action == :link_pending && @receipt_as == :expense)}
           qonto_match={@qonto_match}
         />
+        <.transaction_link :if={@transaction_link} link={@transaction_link} task={@task} />
 
         <div class="grid grid-cols-2 gap-4">
           <div>

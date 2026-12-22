@@ -22,6 +22,7 @@ defmodule BackfillWeb.BankAccountsLive.Components do
 
   alias BackfillWeb.Components.DateRangePicker
   alias BackfillWeb.Components.FilterPanel
+  alias BackfillWeb.Components.LinkedDocuments
   alias BackfillWeb.Components.ListPage.DataTable
   alias BackfillWeb.Components.RecordPage
   alias BackfillWeb.Components.SearchableSelect
@@ -349,8 +350,17 @@ defmodule BackfillWeb.BankAccountsLive.Components do
 
     <%!-- Description --%>
     <td class="px-4 py-3">
-      <div class="text-sm text-base-content truncate max-w-[250px]">
-        {transaction_display_name(@txn)}
+      <div class="flex items-center gap-1.5 text-sm text-base-content">
+        <span class="truncate max-w-[250px]">{transaction_display_name(@txn)}</span>
+        <span
+          :if={Map.get(@txn, :uploaded_documents, []) != []}
+          class="shrink-0"
+          title="Document linked"
+          role="img"
+          aria-label="Document linked"
+        >
+          <.icon name="hero-paper-clip" class="size-4 text-base-content/60" />
+        </span>
       </div>
     </td>
 

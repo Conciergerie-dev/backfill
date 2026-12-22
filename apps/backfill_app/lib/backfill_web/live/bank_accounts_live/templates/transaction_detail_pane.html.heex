@@ -73,6 +73,8 @@
 
     <:overview_content>
       <div class="space-y-6">
+        <LinkedDocuments.linked_documents documents={Map.get(@transaction, :uploaded_documents, [])} />
+
         <.categorize_section
           transaction={@transaction}
           form={@form}

@@ -17,6 +17,7 @@ defmodule BackfillWeb.BankAccountsLive.Data do
     endpoint: BackfillWeb.Endpoint,
     router: BackfillWeb.Router
 
+  alias Backfill.Documents.TransactionLinks
   alias Backfill.Domains.{Banking, Document, Finance, Ledger}
   alias Backfill.Finance.BankAccountService
   import BackfillWeb.Helpers.BankAccounts, only: [transaction_display_name: 2]
@@ -144,6 +145,7 @@ defmodule BackfillWeb.BankAccountsLive.Data do
         |> filter_by_search(search_query)
         |> sort_transactions(sort_field, sort_direction)
         |> maybe_attach_linked_expenses(status_filter, tenant_id, actor)
+        |> attach_uploaded_documents(tenant_id)
 
       socket
       |> Phoenix.Component.assign(:transactions, transactions)
@@ -355,6 +357,14 @@ defmodule BackfillWeb.BankAccountsLive.Data do
     |> Enum.map(&Map.put(&1, :linked_expense, nil))
     |> Enum.map(&Map.put(&1, :linked_sales_receipt, nil))
     |> Enum.map(&Map.put(&1, :linked_bank_transfer, nil))
+  end
+
+  @doc "Attaches the uploaded documents linked to each transaction, reviewed or not."
+  def attach_uploaded_documents(transactions, tenant_id) do
+    documents =
+      TransactionLinks.documents_by_transaction(tenant_id, Enum.map(transactions, & &1.id))
+
+    Enum.map(transactions, &Map.put(&1, :uploaded_documents, Map.get(documents, &1.id, [])))
   end
 
   defp attach_linked_documents([], _tenant_id, _actor), do: []

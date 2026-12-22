@@ -5,6 +5,7 @@ defmodule BackfillWeb.SettingsLive.AccountingTab do
 
   alias Backfill.Tenants
   alias Backfill.Domains.Platform
+  alias Backfill.Finance.QontoAutomation
   alias Backfill.Money.Currency
   alias Backfill.Dimension.Settings, as: DimensionSettings
 
@@ -36,6 +37,7 @@ defmodule BackfillWeb.SettingsLive.AccountingTab do
       |> assign(:tenant, tenant)
       |> assign(:actor, assigns[:actor])
       |> assign(:dimension_tracking, dim_settings["dimension_tracking"])
+      |> assign_new(:automation_preview, fn -> nil end)
 
     socket =
       if connected?(socket) && !socket.assigns[:loaded] do
@@ -307,6 +309,71 @@ defmodule BackfillWeb.SettingsLive.AccountingTab do
           </div>
           <button type="submit" id="vat-settings-save" class="btn btn-primary btn-sm">Save</button>
         </.form>
+      </.settings_card>
+
+      <.settings_card
+        title="Qonto automation"
+        description="What Backfill validates alone on Qonto transactions. Off by default."
+      >
+        <.form
+          for={%{}}
+          as={:automation}
+          id="automation-settings-form"
+          phx-submit="update_automation_settings"
+          phx-target={@myself}
+          class="space-y-3"
+        >
+          <label
+            :for={
+              {switch, title, help} <- [
+                {"post_expenses", "Post expenses whose account is known",
+                 "Money going out only, once a rule or an approved document gives the account."},
+                {"approve_documents", "Approve documents that match their transaction",
+                 "Exact amount, fully read, and a vendor you already have an approved bill from."}
+              ]
+            }
+            class="flex items-start gap-3 text-sm cursor-pointer"
+          >
+            <input
+              type="checkbox"
+              id={"automation-#{switch}"}
+              name={"automation[#{switch}]"}
+              value="true"
+              checked={QontoAutomation.since(@tenant, switch) != nil}
+              class="checkbox checkbox-sm mt-0.5"
+            />
+            <span>
+              <span class="font-medium text-base-content">{title}</span>
+              <span class="block text-xs text-base-content/60">{help}</span>
+            </span>
+          </label>
+          <p class="text-xs text-base-content/60">
+            Runs every hour, on transactions imported after you turn it on. The ones already here are left as they are.
+          </p>
+          <div class="flex gap-2">
+            <button type="submit" id="automation-settings-save" class="btn btn-primary btn-sm">Save</button>
+            <button
+              type="button"
+              id="automation-preview"
+              phx-click="preview_automation"
+              phx-target={@myself}
+              phx-disable-with="Counting..."
+              class="btn btn-ghost btn-sm"
+            >
+              Try on existing transactions
+            </button>
+          </div>
+        </.form>
+        <div :if={@automation_preview} id="automation-preview-result" class="mt-3 text-sm" role="status">
+          <p>On the transactions already here, without changing anything:</p>
+          <ul class="list-disc pl-5 mt-1">
+            <li>{@automation_preview.expenses} would be posted</li>
+            <li>{@automation_preview.documents} documents would be approved</li>
+            <li>
+              {@automation_preview.without_account} need an account first ({@automation_preview.vendors_without_account} different names)
+            </li>
+          </ul>
+        </div>
       </.settings_card>
 
       <.settings_card
@@ -718,6 +785,43 @@ defmodule BackfillWeb.SettingsLive.AccountingTab do
 
       {:error, _reason} ->
         {:noreply, notify_flash(socket, :error, "Failed to update VAT settings")}
+    end
+  end
+
+  def handle_event("preview_automation", _params, socket),
+    do:
+      {:noreply,
+       assign(socket, :automation_preview, QontoAutomation.preview(socket.assigns.tenant))}
+
+  def handle_event("update_automation_settings", params, socket) do
+    tenant = socket.assigns.tenant
+    settings = QontoAutomation.from_form(params["automation"] || %{}, tenant)
+
+    case Tenants.update_tenant(tenant, %{automation_settings: settings},
+           actor: socket.assigns[:actor]
+         ) do
+      {:ok, updated_tenant} ->
+        send(self(), {:tenant_updated, updated_tenant})
+
+        Backfill.Audit.log(tenant.id, %{
+          actor_type: "user",
+          actor_id: actor_id(socket),
+          actor_label: actor_label(socket),
+          action: "settings.automation_updated",
+          resource_type: "tenant",
+          resource_id: tenant.id,
+          summary: "Updated Qonto automation",
+          metadata: %{automation_settings: settings},
+          ip_address: actor_ip(socket)
+        })
+
+        {:noreply,
+         socket
+         |> assign(:tenant, updated_tenant)
+         |> notify_flash(:success, "Qonto automation updated")}
+
+      {:error, _reason} ->
+        {:noreply, notify_flash(socket, :error, "Failed to update Qonto automation")}
     end
   end
 

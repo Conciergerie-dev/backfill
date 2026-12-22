@@ -371,6 +371,8 @@ config :backfill_core, Oban,
        # Re-check Qonto outflows of the last 90 days for late attachments (fork, see FORK.md)
        {"0 2 * * *", Backfill.Workers.QontoAttachmentImportWorker,
         args: %{all_tenants: true, mode: "recheck"}},
+       # Validate alone what Qonto proves, for companies that turned it on (fork, see FORK.md)
+       {"50 * * * *", Backfill.Workers.QontoAutomationWorker, args: %{all_tenants: true}},
        # Check tenant-local digest windows hourly
        {"30 * * * *", Backfill.Workers.DigestScheduler}
      ]}

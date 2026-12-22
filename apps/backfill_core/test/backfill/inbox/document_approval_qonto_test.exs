@@ -13,6 +13,7 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
   alias Backfill.Documents.{Approval, Status}
   alias Backfill.Domains.{Banking, Finance, Inbox, Ledger, Procurement}
   alias Backfill.Finance.{BankTransactionMutationService, VendorBillAutoPost}
+  alias Backfill.Finance.QontoAutomation
   alias Backfill.Inbound.Finance.{ExpenseWorkflow, VendorBillWorkflow}
   alias Backfill.Inbox.DocumentApproval
   alias Backfill.Inbox.DocumentApproval.QontoMatch
@@ -21,6 +22,7 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
   alias Backfill.Repo
   alias Backfill.Resources.{Attachment, CanonicalVersion, DocumentEdge, Upload}
   alias Backfill.Resources.Finance.{Account, BillPayment, Expense, JournalEntry, VendorBill}
+  alias Backfill.Tenants
   alias Backfill.TenantsFixtures
   alias Backfill.Test.TenantRecords
   alias Backfill.Workers.RunPoliciesWorker
@@ -1729,6 +1731,166 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
     updated_upload = %{upload | meta: meta}
     {task, updated_upload}
   end
+
+  describe "Qonto automation" do
+    setup context do
+      set_vat(context.tenant.id, %{"deduction" => "full"})
+      vendor = create_vendor!(context, "OVH")
+      create_and_post_bill!(context, vendor, "11.00", "invoice")
+      %{vendor: vendor}
+    end
+
+    test "is off by default and its preview changes nothing", context do
+      txn = known_expense!(context, "-24.00")
+      create_bank_txn!(context, "-7.00", "EUR", "expense")
+      create_bank_txn!(context, "-8.00", "EUR", "expense")
+      linked = create_bank_txn!(context, "-120.00", "EUR", "expense")
+      {task, _upload} = qonto_document_task!(context.tenant, taxed_invoice(), linked)
+
+      assert QontoAutomation.preview(tenant(context)) == %{
+               documents: 1,
+               expenses: 1,
+               without_account: 3,
+               vendors_without_account: 1
+             }
+
+      assert QontoAutomation.run(tenant(context)) == %{documents: 0, expenses: 0}
+      assert status(context, txn) == :pending
+      assert Inbox.get_task!(task.id, tenant: context.tenant.id).status == :open
+    end
+
+    test "approves the linked document, then posts its transaction as the bill's payment",
+         context do
+      automate!(context, ["approve_documents", "post_expenses"])
+      txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+      {task, _upload} = qonto_document_task!(context.tenant, taxed_invoice(), txn)
+
+      assert QontoAutomation.run(tenant(context)) == %{documents: 1, expenses: 1}
+      assert Inbox.get_task!(task.id, tenant: context.tenant.id).status == :resolved
+      assert status(context, txn) == :posted
+      assert count_records(context.tenant.id, Expense) == 0
+      assert QontoAutomation.run(tenant(context)) == %{documents: 0, expenses: 0}
+    end
+
+    test "an expense posted before its document comes becomes a bill with its VAT", context do
+      automate!(context, ["approve_documents", "post_expenses"])
+      txn = known_expense!(context, "-120.00")
+      assert QontoAutomation.run(tenant(context)) == %{documents: 0, expenses: 1}
+
+      qonto_document_task!(context.tenant, taxed_invoice(), txn)
+      assert QontoAutomation.run(tenant(context)) == %{documents: 1, expenses: 0}
+      assert status(context, txn) == :posted
+
+      assert [%{approval_status: :void}] =
+               TenantRecords.all(context.tenant.id, from(e in Expense))
+    end
+
+    test "posts neither older transactions, nor money coming in, nor an unknown account",
+         context do
+      old = known_expense!(context, "-24.00")
+      automate!(context, ["post_expenses"])
+      deposit = create_bank_txn!(context, "50.00", "EUR", "deposit")
+      unknown = create_bank_txn!(context, "-9.00", "EUR", "expense")
+
+      assert QontoAutomation.run(tenant(context)) == %{documents: 0, expenses: 0}
+      for txn <- [old, deposit, unknown], do: assert(status(context, txn) == :pending)
+    end
+
+    test "posts for a company that never used the API", context do
+      automate!(context, ["post_expenses"])
+      txn = known_expense!(context, "-24.00")
+
+      Repo.with_tenant(context.tenant.id, fn ->
+        Repo.delete_all(from(c in Backfill.Resources.TenantConnection))
+      end)
+
+      assert %{expenses: 1} = QontoAutomation.run(tenant(context))
+      assert status(context, txn) == :posted
+    end
+
+    test "never posts again what someone unposted", context do
+      automate!(context, ["post_expenses"])
+      txn = known_expense!(context, "-24.00")
+      assert %{expenses: 1} = QontoAutomation.run(tenant(context))
+
+      {:ok, _} =
+        BankTransactionMutationService.unpost(reload(context, txn), context.tenant,
+          actor: context.ui_actor,
+          surface: :ui
+        )
+
+      assert %{expenses: 0} = QontoAutomation.run(tenant(context))
+      assert status(context, txn) == :pending
+    end
+
+    test "leaves every doubtful document to a person", context do
+      automate!(context, ["approve_documents"])
+
+      for overrides <- [
+            %{"total_amount" => 121.0},
+            %{"vendor_name" => "Inconnu"},
+            %{"invoice_number" => nil},
+            %{"invoice_date" => "2025-12-01"},
+            %{"tax_amount" => 5.0, "tax_breakdown" => []},
+            %{"currency" => "USD"},
+            %{"document_type" => "quote"}
+          ] do
+        txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+        qonto_document_task!(context.tenant, Map.merge(taxed_invoice(), overrides), txn)
+        assert {overrides, QontoAutomation.run(tenant(context)).documents} == {overrides, 0}
+      end
+    end
+
+    test "its identity cannot approve once the switch is off", context do
+      txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+      {_task, upload} = qonto_document_task!(context.tenant, taxed_invoice(), txn)
+
+      assert {:error, :forbidden} =
+               Approval.approve(
+                 context.tenant,
+                 upload,
+                 Actor.for_automation(context.tenant),
+                 api_request(context.client, "off")
+               )
+    end
+  end
+
+  defp taxed_invoice do
+    invoice(%{
+      "total_amount" => 120.0,
+      "subtotal" => 100.0,
+      "tax_amount" => 20.0,
+      "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
+    })
+  end
+
+  defp automate!(context, switches) do
+    settings = QontoAutomation.from_form(Map.new(switches, &{&1, "true"}), tenant(context))
+
+    {:ok, _tenant} =
+      Tenants.update_tenant(context.tenant, %{automation_settings: settings},
+        actor: context.ui_actor
+      )
+  end
+
+  defp known_expense!(context, amount) do
+    {:ok, txn} =
+      context
+      |> create_bank_txn!(amount, "EUR", "expense")
+      |> Banking.categorize_bank_transaction(
+        %{transaction_type: "expense", expense_account_id: context.expense_account.id},
+        tenant: context.tenant.id,
+        authorize?: false
+      )
+
+    txn
+  end
+
+  defp tenant(context), do: Tenants.get_tenant!(context.tenant.id)
+  defp status(context, txn), do: reload(context, txn).status
+
+  defp reload(context, txn),
+    do: Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false)
 
   defp create_bank_txn!(context, amount, currency, type) do
     {:ok, txn} =

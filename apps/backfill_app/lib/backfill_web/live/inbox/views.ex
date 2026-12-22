@@ -13,6 +13,7 @@ defmodule BackfillWeb.InboxLive.Views do
   alias Backfill.Quarantine
   alias Backfill.Quarantine.ErrorFormatter
   alias Backfill.Quarantine.Guidance
+  alias BackfillWeb.Components.LinkedDocuments
   alias BackfillWeb.Components.SearchableSelect
   alias BackfillWeb.Helpers.AccountOptions
   alias BackfillWeb.InboxLive.DocumentReview
@@ -22,6 +23,26 @@ defmodule BackfillWeb.InboxLive.Views do
   # ============================================================================
   # Badge components
   # ============================================================================
+
+  attr(:state, :atom, required: true)
+
+  def link_badge(assigns) do
+    ~H"""
+    <span
+      :if={@state in [:matched, :documented]}
+      class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs whitespace-nowrap bg-base-300 text-base-content/70"
+    >
+      <.icon name="hero-link" class="size-3" />
+      {if @state == :matched, do: "Transaction linked", else: "Document linked"}
+    </span>
+    <span
+      :if={@state == :mismatch}
+      class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-xs whitespace-nowrap bg-warning/20 text-base-content"
+    >
+      <.icon name="hero-exclamation-triangle" class="size-3 text-warning" /> Amount differs
+    </span>
+    """
+  end
 
   attr(:type, :atom, required: true)
 
@@ -164,6 +185,8 @@ defmodule BackfillWeb.InboxLive.Views do
         customers={@customers}
         vendors={@vendors}
         active_tab={@active_inbox_txn_tab}
+        linked_documents={assigns[:linked_documents] || []}
+        similar_count={length(assigns[:similar_ids] || [])}
       />
     <% else %>
       <%= if @detail.task_type == :document_review && @document_preview_url do %>
@@ -186,6 +209,7 @@ defmodule BackfillWeb.InboxLive.Views do
               transfer_accounts={@transfer_accounts}
               document_form={@document_form}
               qonto_match={assigns[:qonto_match]}
+              transaction_link={assigns[:transaction_link]}
               selected_transaction_ids={@selected_transaction_ids}
               bank_accounts={@doc_review_bank_accounts}
               selected_bank_account_id={@selected_bank_account_id}
@@ -215,6 +239,7 @@ defmodule BackfillWeb.InboxLive.Views do
             transfer_accounts={@transfer_accounts}
             document_form={@document_form}
             qonto_match={assigns[:qonto_match]}
+            transaction_link={assigns[:transaction_link]}
             selected_transaction_ids={@selected_transaction_ids}
             bank_accounts={@doc_review_bank_accounts}
             selected_bank_account_id={@selected_bank_account_id}
@@ -281,6 +306,8 @@ defmodule BackfillWeb.InboxLive.Views do
   attr(:customers, :list, default: [])
   attr(:vendors, :list, default: [])
   attr(:active_tab, :string, default: "overview")
+  attr(:linked_documents, :list, default: [])
+  attr(:similar_count, :integer, default: 0)
 
   defp bank_transaction_form(assigns) do
     txn_type = assigns.categorize_form["transaction_type"] || "expense"
@@ -457,12 +484,36 @@ defmodule BackfillWeb.InboxLive.Views do
             </div>
           <% end %>
 
+          <div :if={@linked_documents != []} class="px-6 pt-4">
+            <LinkedDocuments.linked_documents documents={@linked_documents} />
+          </div>
+
           <form phx-change="categorize_form_change" class="px-6 py-4 space-y-4">
             <section
               id="inbox-categorize-classification"
               class="bg-base-200/30 rounded-lg border border-neutral p-4 space-y-4"
             >
               <h3 class="text-sm font-medium text-base-content">Categorization</h3>
+
+              <label class="flex items-start gap-3 text-sm cursor-pointer">
+                <input type="hidden" name="save_as_rule" value="false" />
+                <input
+                  type="checkbox"
+                  id="inbox-save-as-rule"
+                  name="save_as_rule"
+                  value="true"
+                  checked={@categorize_form["save_as_rule"]}
+                  class="checkbox checkbox-sm mt-0.5"
+                />
+                <span :if={@similar_count > 0}>
+                  Same answer for the {@similar_count} other pending transactions named "{@transaction.description ||
+                    @transaction.merchant_name}", and for the next ones
+                </span>
+                <span :if={@similar_count == 0}>
+                  Same answer for the next transactions named "{@transaction.description ||
+                    @transaction.merchant_name}"
+                </span>
+              </label>
 
               <%!-- Transaction Type --%>
               <div>

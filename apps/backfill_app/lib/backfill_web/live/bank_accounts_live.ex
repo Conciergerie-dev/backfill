@@ -231,6 +231,7 @@ defmodule BackfillWeb.BankAccountsLive do
            actor: socket.assigns[:actor]
          ) do
       {:ok, transaction} ->
+        [transaction] = Data.attach_uploaded_documents([transaction], tenant.id)
         socket = Data.load_accounts_if_needed(socket)
         socket = Data.load_parties(socket)
         form = build_categorize_form(transaction, socket.assigns[:selected_account])

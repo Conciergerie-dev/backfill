@@ -8,10 +8,11 @@ defmodule BackfillWeb.InboxLive.CategorizationHandlers do
   `{:noreply, socket}` — intended to be called from
   `InboxLive.handle_event/3` delegation clauses.
   """
-  import Phoenix.LiveView, only: [put_flash: 3]
+  import Phoenix.LiveView, only: [clear_flash: 1, put_flash: 3]
   import Phoenix.Component, only: [assign: 3]
 
   alias Backfill.Domains.Banking
+  alias Backfill.Finance.BankTransactionPostingService
   alias Backfill.Matching.RuleMatcher
 
   require Logger
@@ -70,15 +71,31 @@ defmodule BackfillWeb.InboxLive.CategorizationHandlers do
     transaction = socket.assigns.detail
     categorization_attrs = build_categorization_attrs(form, tenant_id)
 
-    case Banking.categorize_bank_transaction(transaction, categorization_attrs, actor: actor) do
-      {:ok, _updated} ->
-        if form["save_as_rule"] do
-          create_categorization_rule(transaction, form, tenant_id, actor)
-        end
+    # A rule without an account would answer nothing, and take the name of the right one.
+    with :ok <-
+           if(form["save_as_rule"],
+             do: BankTransactionPostingService.validate_required_account(categorization_attrs),
+             else: :ok
+           ),
+         {:ok, updated} <-
+           Banking.categorize_bank_transaction(transaction, categorization_attrs, actor: actor) do
+      applied = if form["save_as_rule"], do: apply_to_similar(updated, socket, tenant_id, actor)
+      send(self(), :reload_and_advance)
 
-        send(self(), :reload_and_advance)
-
-        {:noreply, put_flash(socket, :info, "Transaction categorized successfully")}
+      if applied == :error,
+        do:
+          {:noreply,
+           put_flash(
+             socket,
+             :error,
+             "Transaction categorized, but not the similar ones: no rule could be saved for them"
+           )},
+        else:
+          {:noreply,
+           socket |> clear_flash() |> put_flash(:info, "Transaction categorized successfully")}
+    else
+      {:error, message} when is_binary(message) ->
+        {:noreply, put_flash(socket, :error, message)}
 
       {:error, reason} ->
         {:noreply, put_flash(socket, :error, "Failed to categorize: #{inspect(reason)}")}
@@ -147,10 +164,10 @@ defmodule BackfillWeb.InboxLive.CategorizationHandlers do
     }
 
     case form["transaction_type"] do
-      type when type in ["expense", "bank_fee"] ->
+      type when type in ["expense", "bank_fee", "refund"] ->
         Map.put(base_attrs, :expense_account_id, form["expense_account_id"])
 
-      type when type in ["deposit", "refund"] ->
+      "deposit" ->
         Map.put(base_attrs, :revenue_account_id, form["revenue_account_id"])
 
       type when type in ["transfer_out", "transfer_in", "credit_card_payment"] ->
@@ -161,7 +178,18 @@ defmodule BackfillWeb.InboxLive.CategorizationHandlers do
     end
   end
 
-  defp create_categorization_rule(transaction, _form, tenant_id, actor) do
+  # Applied here and not left to the rule worker, so the group is gone when the list reloads.
+  defp apply_to_similar(categorized, socket, tenant_id, actor) do
+    with %{} = rule <- create_categorization_rule(categorized, tenant_id, actor) do
+      for id <- socket.assigns.similar_ids,
+          {:ok, %{status: :pending} = txn} <-
+            [Banking.get_bank_transaction(id, tenant: tenant_id, actor: actor)] do
+        RuleMatcher.apply_rule(txn, rule, %{id: tenant_id})
+      end
+    end
+  end
+
+  defp create_categorization_rule(transaction, tenant_id, actor) do
     match_pattern = transaction.description || transaction.merchant_name
 
     if match_pattern && String.length(String.trim(match_pattern)) > 2 do
@@ -172,13 +200,15 @@ defmodule BackfillWeb.InboxLive.CategorizationHandlers do
              priority: 50,
              actor: actor
            ) do
-        {:ok, _rule} ->
-          :ok
+        {:ok, rule} ->
+          rule
 
         {:error, reason} ->
           Logger.warning("Failed to create categorization rule: #{inspect(reason)}")
           :error
       end
+    else
+      :error
     end
   end
 end

@@ -52,6 +52,23 @@ defmodule BackfillWeb.SettingsLive.VatSettingsTest do
     assert codes(tenant) == []
   end
 
+  test "Qonto automation is off, previews, and keeps its date when saved again", context do
+    {:ok, view, _html} = live(context.conn, ~p"/settings?tab=accounting")
+    refute has_element?(view, "#automation-post_expenses[checked]")
+
+    assert view |> element("#automation-preview") |> render_click() =~ "0 would be posted"
+
+    save = fn params ->
+      view |> form("#automation-settings-form", %{"automation" => params}) |> render_submit()
+      {:ok, tenant} = Tenants.get_tenant(context.tenant.id)
+      tenant.automation_settings
+    end
+
+    assert %{"post_expenses" => since} = settings = save.(%{"post_expenses" => "true"})
+    assert Map.keys(settings) == ["post_expenses"]
+    assert %{"post_expenses" => ^since} = save.(%{"approve_documents" => "true"})
+  end
+
   test "a coefficient out of range is refused", %{conn: conn, tenant: tenant} do
     {:ok, view, _html} = live(conn, ~p"/settings?tab=accounting")
     submit(view, %{"deduction" => "partial", "coefficient" => "120"})

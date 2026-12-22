@@ -13,6 +13,7 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
 
   alias Backfill.Vat.{Accounts, Amounts, Lines}
   alias Backfill.DocumentExtractionEvidence
+  alias Backfill.Documents.TransactionLinks
   alias Backfill.Domains.Banking
   alias Backfill.Domains.Inbox
   alias Backfill.Domains.Ledger
@@ -91,6 +92,7 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
     |> assign(:document_form, document_form)
     |> assign(:qonto_upload, qonto_upload)
     |> assign(:qonto_match, qonto_match)
+    |> assign_transaction_link(task, document_form)
     |> assign(:line_items, line_items)
     |> assign(:line_visible_columns, LineItemsColumns.default_visible(:invoice))
     |> assign(:line_column_picker_open, false)
@@ -1010,8 +1012,107 @@ defmodule BackfillWeb.InboxLive.DocumentReviewHandlers do
       socket
       |> assign(:document_form, updated_form)
       |> assign(:qonto_match, updated_match)
+      |> assign_transaction_link(task, updated_form)
     else
-      assign(socket, :qonto_match, match)
+      socket
+      |> assign(:qonto_match, match)
+      |> assign_transaction_link(task, form)
+    end
+  end
+
+  # What the review shows when approval would not reconcile the document with a transaction.
+  defp assign_transaction_link(socket, task, form) do
+    %{tenant: tenant, qonto_upload: upload, qonto_match: match} = socket.assigns
+
+    link =
+      with nil <- match,
+           {total, currency, date} <- purchase(task, tenant, form) do
+        case TransactionLinks.transaction(tenant.id, upload) do
+          nil ->
+            %{
+              mismatch: nil,
+              candidates: TransactionLinks.candidates(tenant.id, upload, total, currency, date)
+            }
+
+          transaction ->
+            %{mismatch: transaction, candidates: []}
+        end
+      else
+        _matched_or_not_a_purchase -> %{mismatch: nil, candidates: []}
+      end
+
+    assign(
+      socket,
+      :transaction_link,
+      Map.put(link, :by_hand?, TransactionLinks.by_hand?(upload))
+    )
+  end
+
+  defp purchase(task, tenant, form) do
+    metadata = task.metadata || %{}
+
+    keys =
+      case metadata["document_type"] do
+        "invoice" ->
+          if DocumentReview.direction(task, tenant, form) == :purchase,
+            do: {"total_amount", "invoice_date"}
+
+        "receipt" ->
+          {"receipt_total", "receipt_date"}
+
+        _other ->
+          nil
+      end
+
+    with {total_key, date_key} <- keys do
+      {form[total_key] || metadata[total_key], resolved_currency(form, metadata, tenant),
+       parsed_date(form[date_key] || metadata[date_key])}
+    end
+  end
+
+  defp parsed_date(value) do
+    case Date.from_iso8601(to_string(value)) do
+      {:ok, date} -> date
+      {:error, _reason} -> nil
+    end
+  end
+
+  def handle_link_transaction(%{"id" => transaction_id}, socket) do
+    %{tenant: tenant, detail: task, document_form: form, qonto_upload: upload} = socket.assigns
+
+    with true <- Enum.any?(socket.assigns.transaction_link.candidates, &(&1.id == transaction_id)),
+         {total, currency, _date} <- purchase(task, tenant, form),
+         {:ok, upload} <-
+           TransactionLinks.link(
+             tenant.id,
+             upload,
+             transaction_id,
+             total,
+             currency,
+             socket.assigns[:actor]
+           ) do
+      {:noreply, socket |> assign(:qonto_upload, upload) |> refresh_qonto_match()}
+    else
+      {:error, :forbidden} ->
+        {:noreply, put_flash(socket, :error, "You cannot link documents in this company")}
+
+      _changed ->
+        {:noreply,
+         socket
+         |> put_flash(:error, "This transaction can no longer be linked to the document")
+         |> refresh_qonto_match()}
+    end
+  end
+
+  def handle_unlink_transaction(socket) do
+    %{tenant: tenant, qonto_upload: upload} = socket.assigns
+
+    case TransactionLinks.unlink(tenant.id, upload, socket.assigns[:actor]) do
+      {:ok, upload} ->
+        {:noreply, socket |> assign(:qonto_upload, upload) |> refresh_qonto_match()}
+
+      {:error, _reason} ->
+        {:noreply, put_flash(socket, :error, "This document cannot be unlinked")}
     end
   end
 

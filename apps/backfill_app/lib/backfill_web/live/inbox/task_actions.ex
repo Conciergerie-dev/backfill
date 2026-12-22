@@ -18,6 +18,7 @@ defmodule BackfillWeb.InboxLive.TaskActions do
     router: BackfillWeb.Router,
     statics: BackfillWeb.static_paths()
 
+  alias Backfill.Documents.TransactionLinks
   alias Backfill.Domains.Banking
   alias Backfill.Domains.Inbox
   alias Backfill.Domains.Ledger
@@ -685,12 +686,17 @@ defmodule BackfillWeb.InboxLive.TaskActions do
             |> assign(:selected_id, id)
             |> assign(:detail, transaction)
             |> assign(:detail_source, :bank_transaction)
+            |> assign(
+              :linked_documents,
+              Map.get(TransactionLinks.documents_by_transaction(tenant_id, [id]), id, [])
+            )
             |> clear_quarantine_detail()
             |> assign(
               :page_title,
               "Inbox Transaction • #{Views.detail_title(transaction, :bank_transaction)}"
             )
             |> maybe_load_categorization_data_for_transaction(transaction)
+            |> assign_similar(display_item.similar_ids)
 
           {:error, _} ->
             socket
@@ -892,6 +898,16 @@ defmodule BackfillWeb.InboxLive.TaskActions do
     |> assign(:document_preview_content_type, nil)
     |> assign(:qonto_upload, nil)
     |> assign(:qonto_match, nil)
+  end
+
+  # Answering once for the whole group is the default when there is one.
+  defp assign_similar(socket, similar_ids) do
+    socket
+    |> assign(:similar_ids, similar_ids)
+    |> assign(
+      :categorize_form,
+      Map.put(socket.assigns.categorize_form, "save_as_rule", similar_ids != [])
+    )
   end
 
   defp subscribe_to_task(socket, nil), do: socket

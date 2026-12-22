@@ -114,11 +114,22 @@ defmodule Backfill.Inbox.DocumentApproval.ExtractedBill do
     end
   end
 
-  defp vendor_account(_tenant_id, nil), do: nil
+  @doc "The line account of the vendor's latest approved bill, or nil."
+  @spec approved_account(String.t(), map()) :: String.t() | nil
+  def approved_account(tenant_id, vendor),
+    do:
+      vendor_account(
+        tenant_id,
+        vendor,
+        from(bill in VendorBill, where: bill.approval_status == :approved)
+      )
 
-  defp vendor_account(tenant_id, vendor) do
+  defp vendor_account(tenant_id, vendor, bills \\ VendorBill)
+  defp vendor_account(_tenant_id, nil, _bills), do: nil
+
+  defp vendor_account(tenant_id, vendor, bills) do
     account_id =
-      from(bill in VendorBill,
+      from(bill in bills,
         join: version in CanonicalVersion,
         on: version.document_id == bill.id and version.latest == true,
         where: bill.tenant_id == ^tenant_id and bill.vendor_id == ^vendor.id,

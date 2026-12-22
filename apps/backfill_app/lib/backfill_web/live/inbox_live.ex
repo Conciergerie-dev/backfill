@@ -103,6 +103,9 @@ defmodule BackfillWeb.InboxLive do
      |> assign(:document_form, %{})
      |> assign(:qonto_upload, nil)
      |> assign(:qonto_match, nil)
+     |> assign(:transaction_link, %{mismatch: nil, candidates: [], by_hand?: false})
+     |> assign(:linked_documents, [])
+     |> assign(:similar_ids, [])
      |> assign(:selected_transaction_ids, MapSet.new())
      |> assign(:doc_review_bank_accounts, [])
      |> assign(:selected_bank_account_id, nil)
@@ -291,8 +294,17 @@ defmodule BackfillWeb.InboxLive do
             </td>
             <td class="px-4 py-3">
               <div class="flex flex-col">
-                <span class="text-sm font-medium text-base-content truncate max-w-md">
-                  {item.title}
+                <span class="flex items-center gap-2">
+                  <span class="text-sm font-medium text-base-content truncate max-w-md">
+                    {item.title}
+                  </span>
+                  <Views.link_badge state={item.link} />
+                  <span
+                    :if={item.similar_ids != []}
+                    class="px-1.5 py-0.5 rounded text-xs whitespace-nowrap bg-base-300 text-base-content/70"
+                  >
+                    {length(item.similar_ids) + 1} transactions
+                  </span>
                 </span>
                 <%= if item.description do %>
                   <span class="text-xs text-base-content/60 truncate max-w-md">
@@ -641,6 +653,14 @@ defmodule BackfillWeb.InboxLive do
   @impl true
   def handle_event("retry_extraction", params, socket),
     do: DocumentReviewHandlers.handle_retry_extraction(params, socket)
+
+  @impl true
+  def handle_event("link_transaction", params, socket),
+    do: DocumentReviewHandlers.handle_link_transaction(params, socket)
+
+  @impl true
+  def handle_event("unlink_transaction", _params, socket),
+    do: DocumentReviewHandlers.handle_unlink_transaction(socket)
 
   @impl true
   def handle_event("approve_document", params, socket),

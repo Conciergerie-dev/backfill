@@ -9,6 +9,7 @@ defmodule BackfillWeb.InboxLiveQontoTest do
 
   alias Backfill.Accounts.Authentication
   alias Backfill.Actor
+  alias Backfill.Documents.QontoAttachments
   alias Backfill.Domains.{Banking, Finance}
   alias Backfill.Finance.BankTransactionMutationService
   alias Backfill.Platform.ConnectionDefaults
@@ -747,6 +748,123 @@ defmodule BackfillWeb.InboxLiveQontoTest do
   end
 
   # Helpers
+
+  describe "links between documents and transactions" do
+    test "a document without a transaction offers the exact amount, links it and approves it",
+         context do
+      txn = create_bank_txn!(context, "-35.00", "EUR", "expense")
+      other = create_bank_txn!(context, "-36.00", "EUR", "expense")
+      {task, upload} = document_task!(context.tenant, bakery_receipt())
+
+      {:ok, view, html} = live(context.conn, ~p"/inbox?id=#{task.id}")
+      assert html =~ "Possible transactions"
+      refute has_element?(view, "#link-transaction-#{other.id}")
+
+      view |> element("#link-transaction-#{txn.id}") |> render_click()
+      assert has_element?(view, "#doc-review-qonto-banner")
+      assert has_element?(view, "#unlink-transaction")
+
+      view
+      |> form("#doc-review-form", %{"expense_account_id" => context.expense_account.id})
+      |> render_submit()
+
+      matched =
+        Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id, authorize?: false)
+
+      assert matched.transaction_type == "bill_payment"
+
+      # The file did not come from Qonto: it must not be listed among those sent to Pennylane.
+      assert QontoAttachments.get(context.tenant.id, upload.id) == nil
+    end
+
+    test "a link made by hand can be removed", context do
+      txn = create_bank_txn!(context, "-35.00", "EUR", "expense")
+      {task, _upload} = document_task!(context.tenant, bakery_receipt())
+      {:ok, view, _html} = live(context.conn, ~p"/inbox?id=#{task.id}")
+
+      view |> element("#link-transaction-#{txn.id}") |> render_click()
+      view |> element("#unlink-transaction") |> render_click()
+
+      refute has_element?(view, "#doc-review-qonto-banner")
+      assert has_element?(view, "#link-transaction-#{txn.id}")
+    end
+
+    test "a Qonto document of another amount says so and offers nothing", context do
+      txn = create_bank_txn!(context, "-99.00", "EUR", "expense")
+      create_bank_txn!(context, "-35.00", "EUR", "expense")
+      {task, _upload} = qonto_document_task!(context.tenant, bakery_receipt(), txn)
+
+      {:ok, view, html} = live(context.conn, ~p"/inbox?id=#{task.id}")
+
+      assert has_element?(view, "#doc-review-transaction-mismatch")
+      refute has_element?(view, "#doc-review-transaction-candidates")
+      refute has_element?(view, "#unlink-transaction")
+      assert html =~ "Amount differs"
+    end
+
+    test "both inbox rows and both transaction panes show the link", context do
+      txn = create_bank_txn!(context, "-35.00", "EUR", "expense")
+      {task, _upload} = qonto_document_task!(context.tenant, bakery_receipt(), txn)
+
+      {:ok, inbox, html} = live(context.conn, ~p"/inbox")
+      assert html =~ "Transaction linked"
+      assert html =~ "Document linked"
+
+      inbox |> element("#inbox-table-row-#{txn.id}") |> render_click()
+      assert has_element?(inbox, ~s(#linked-documents a[href="/inbox?id=#{task.id}"]))
+
+      {:ok, bank, html} =
+        live(context.conn, ~p"/banking/#{context.bank_account.id}/transactions/#{txn.id}")
+
+      assert html =~ ~s(aria-label="Document linked")
+      assert has_element?(bank, ~s(#linked-documents a[href="/inbox?id=#{task.id}"]))
+    end
+  end
+
+  test "one answer categorizes every transaction of the same name, and only those", context do
+    same = for _ <- 1..3, do: create_bank_txn!(context, "-35.00", "EUR", "expense")
+    incoming = create_bank_txn!(context, "35.00", "EUR", "deposit")
+
+    {:ok, view, html} = live(context.conn, ~p"/inbox?type=transactions")
+    assert html =~ "3 transactions"
+    assert has_element?(view, "button[phx-value-type=transactions]", "4")
+
+    [row] = Enum.filter(same, &has_element?(view, "#inbox-table-row-#{&1.id}"))
+    view |> element("#inbox-table-row-#{row.id}") |> render_click()
+    assert has_element?(view, "#inbox-save-as-rule[checked]")
+
+    # Without an account nothing is saved: an empty rule would take the name of the right one.
+    view |> element("button[phx-click=post_transaction]") |> render_click()
+
+    assert Banking.list_bank_transaction_rules!(tenant: context.tenant.id, authorize?: false) ==
+             []
+
+    view
+    |> element("form[phx-change=categorize_form_change]")
+    |> render_change(%{
+      "transaction_type" => "expense",
+      "expense_account_id" => context.expense_account.id,
+      "save_as_rule" => "true"
+    })
+
+    view |> element("button[phx-click=post_transaction]") |> render_click()
+    render(view)
+
+    account = context.expense_account.id
+    reload = &Banking.get_bank_transaction!(&1.id, tenant: context.tenant.id, authorize?: false)
+    assert Enum.map(same, &reload.(&1).expense_account_id) == [account, account, account]
+    assert reload.(incoming).expense_account_id == nil
+  end
+
+  defp bakery_receipt do
+    %{
+      "document_type" => "receipt",
+      "merchant_name" => "Boulangerie",
+      "receipt_date" => "2026-12-01",
+      "currency" => "EUR",
+      "receipt_total" => 35.0
+    }
+  end
 
   defp create_bank_txn!(context, amount, currency, type) do
     {:ok, txn} =

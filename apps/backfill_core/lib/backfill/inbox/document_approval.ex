@@ -19,6 +19,7 @@ defmodule Backfill.Inbox.DocumentApproval do
   alias Backfill.DocumentExtractionEvidence
   alias Backfill.Domains.{Document, Finance, Inbox, Ledger, Procurement}
   alias Backfill.Finance.{BankTransactionMutationService, VendorBillAutoPost}
+  alias Backfill.Finance.QontoAutomation
   alias Backfill.Inbox.DocumentApproval.{Evidence, ExtractedBill, QontoMatch}
   alias Backfill.Permissions
 
@@ -982,6 +983,15 @@ defmodule Backfill.Inbox.DocumentApproval do
   end
 
   defp validate_api_actor(_actor, _tenant_id), do: {:error, :document_approval_actor_unauthorized}
+
+  # The automation has no key: the company's switch, read under lock, is its authority.
+  defp reconstruct_api_actor(tenant_id, %Actor{api_client_id: "automation:qonto"}) do
+    tenant = Tenant |> where([row], row.id == ^tenant_id) |> lock("FOR SHARE") |> Repo.one()
+
+    if tenant && QontoAutomation.since(tenant, "approve_documents"),
+      do: {:ok, tenant, Actor.for_automation(tenant)},
+      else: {:error, :document_approval_actor_unauthorized}
+  end
 
   # documents:write is the authority to approve; the records it reads and writes need finance:*.
   defp reconstruct_api_actor(tenant_id, actor) do

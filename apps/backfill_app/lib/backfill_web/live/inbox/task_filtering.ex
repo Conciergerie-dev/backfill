@@ -8,6 +8,7 @@ defmodule BackfillWeb.InboxLive.TaskFiltering do
   """
   import Phoenix.Component, only: [assign: 3]
 
+  alias Backfill.Documents.TransactionLinks
   alias Backfill.Domains.Banking
   alias Backfill.Quarantine
   alias Backfill.Resources.Inbox.Task, as: InboxTask
@@ -43,7 +44,7 @@ defmodule BackfillWeb.InboxLive.TaskFiltering do
 
     inbox_items =
       case Ash.read(inbox_query, tenant: tenant_id) do
-        {:ok, tasks} -> Enum.map(tasks, &task_to_display_item/1)
+        {:ok, tasks} -> document_items(tasks, socket.assigns.tenant)
         _ -> []
       end
 
@@ -83,7 +84,7 @@ defmodule BackfillWeb.InboxLive.TaskFiltering do
       end
 
     # Transaction count for open status
-    txn_count = if show_transactions?, do: length(transaction_items), else: 0
+    txn_count = transaction_items |> Enum.map(&(1 + length(&1.similar_ids))) |> Enum.sum()
 
     status_counts = status_counts(all_inbox_tasks, txn_count)
 
@@ -152,8 +153,12 @@ defmodule BackfillWeb.InboxLive.TaskFiltering do
 
   defp transaction_items(tenant_id, actor, true) do
     case Banking.list_bank_transactions_needing_attention(tenant: tenant_id, actor: actor) do
-      {:ok, txns} -> Enum.map(txns, &transaction_to_display_item/1)
-      _ -> []
+      {:ok, txns} ->
+        items = txns |> Enum.map(&transaction_to_display_item/1) |> mark_documented(tenant_id)
+        group_similar(items, Map.new(txns, &{&1.id, &1}))
+
+      _ ->
+        []
     end
   end
 
@@ -162,11 +167,13 @@ defmodule BackfillWeb.InboxLive.TaskFiltering do
     |> Enum.reduce(
       %{all: 0, transactions: 0, document_review: 0, drafts: 0, errors: 0},
       fn item, acc ->
-        acc = Map.update!(acc, :all, &(&1 + 1))
+        # A grouped row counts each of its transactions, as the navigation badge does.
+        size = 1 + length(item.similar_ids)
+        acc = Map.update!(acc, :all, &(&1 + size))
 
         case {item.source, item.task_type} do
           {:bank_transaction, _} ->
-            Map.update!(acc, :transactions, &(&1 + 1))
+            Map.update!(acc, :transactions, &(&1 + size))
 
           {:inbox_task, type} when type in [:journal_entry_review, :payment_review] ->
             Map.update!(acc, :drafts, &(&1 + 1))
@@ -234,6 +241,53 @@ defmodule BackfillWeb.InboxLive.TaskFiltering do
     )
   end
 
+  # Which documents have their transaction, and whether it is the purchase they show.
+  defp document_items(tasks, tenant) do
+    states =
+      TransactionLinks.states(
+        tenant.id,
+        for %{task_type: :document_review, source_id: upload_id, metadata: metadata} = task <-
+              tasks,
+            is_binary(upload_id) and purchase?(task, tenant) do
+          currency = metadata["currency"]
+
+          {upload_id, metadata["total_amount"] || metadata["receipt_total"],
+           if(currency in [nil, ""], do: tenant.functional_currency || "EUR", else: currency)}
+        end
+      )
+
+    Enum.map(tasks, &%{task_to_display_item(&1) | link: states[&1.source_id]})
+  end
+
+  defp purchase?(%{metadata: %{"document_type" => "receipt"}}, _tenant), do: true
+
+  defp purchase?(%{metadata: %{"document_type" => "invoice"}} = task, tenant),
+    do: DocumentReview.direction(task, tenant, %{}) == :purchase
+
+  defp purchase?(_task, _tenant), do: false
+
+  # Transactions that already have a document in the company.
+  defp mark_documented(items, tenant_id) do
+    documents = TransactionLinks.documents_by_transaction(tenant_id, Enum.map(items, & &1.id))
+    Enum.map(items, &%{&1 | link: if(documents[&1.id], do: :documented)})
+  end
+
+  # One row per bank description and direction, as a rule made from it would match them.
+  defp group_similar(items, txns) do
+    items
+    |> Enum.group_by(fn item ->
+      txn = txns[item.id]
+      text = txn.description || txn.merchant_name
+
+      if is_nil(text) or txn.transaction_type == "bill_payment" or item.link,
+        do: item.id,
+        else: {String.downcase(text), Decimal.negative?(txn.amount)}
+    end)
+    |> Enum.map(fn {_key, [item | others]} ->
+      %{item | similar_ids: Enum.map(others, & &1.id)}
+    end)
+  end
+
   # --- Display item normalizers ---
 
   defp task_to_display_item(task) do
@@ -248,7 +302,9 @@ defmodule BackfillWeb.InboxLive.TaskFiltering do
       priority: task.priority,
       gl_replay_retired?:
         task.task_type == :import_error and
-          Quarantine.gl_replay_retired?((task.metadata || %{})["workflow"])
+          Quarantine.gl_replay_retired?((task.metadata || %{})["workflow"]),
+      link: nil,
+      similar_ids: []
     }
   end
 
@@ -271,7 +327,9 @@ defmodule BackfillWeb.InboxLive.TaskFiltering do
       status: :open,
       date: txn.posted_at || txn.inserted_at,
       priority: if(uncategorized?, do: :high, else: :normal),
-      gl_replay_retired?: false
+      gl_replay_retired?: false,
+      link: nil,
+      similar_ids: []
     }
   end
 

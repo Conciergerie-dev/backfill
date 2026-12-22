@@ -170,6 +170,16 @@ defmodule Backfill.Actor do
     }
   end
 
+  @doc "Fork: the author of what `Backfill.Finance.QontoAutomation` validates alone."
+  @spec for_automation(map()) :: t()
+  def for_automation(tenant) do
+    for_api_client(tenant,
+      scopes: ~w(documents:write finance:read finance:write banking:read banking:write),
+      api_client_id: "automation:qonto",
+      api_client_name: "Automatic validation"
+    )
+  end
+
   @doc """
   Returns true when the actor represents an unauthenticated extension route.
   """

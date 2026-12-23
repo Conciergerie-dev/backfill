@@ -446,7 +446,7 @@ defmodule Backfill.Inbox.DocumentApproval.QontoMatch do
 
     metadata =
       (txn.metadata || %{})
-      |> Map.delete("matched_rule")
+      |> Map.drop(["matched_rule", "matched_category"])
       |> Map.put("matched_vendor_bill_id", bill.id)
 
     case Banking.categorize_bank_transaction(

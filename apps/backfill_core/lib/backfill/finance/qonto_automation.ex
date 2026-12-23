@@ -6,10 +6,11 @@ defmodule Backfill.Finance.QontoAutomation do
   `tenant.automation_settings`, off by default, each holding the time it was turned on:
 
   - `approve_documents`: documents linked to an outflow of their exact amount, fully read,
-    from a vendor with an approved bill;
+    whose expense account the vendor's approved bills or the transaction give;
   - `post_expenses`: outflows whose expense account or matched bill is known.
 
-  Only transactions imported after the switch was turned on are processed. Money coming in is
+  The hourly run only takes transactions imported after the switch was turned on; the older ones
+  wait for someone to ask for them (`existing: true`). Money coming in is
   left out: posting a customer payment beside its sale invoice would count the revenue twice.
   """
 
@@ -57,6 +58,7 @@ defmodule Backfill.Finance.QontoAutomation do
   @doc "What both switches would do on every transaction already here. Changes nothing."
   @spec preview(map()) :: %{
           documents: non_neg_integer(),
+          documents_left: [{atom(), pos_integer()}],
           expenses: non_neg_integer(),
           without_account: non_neg_integer(),
           vendors_without_account: non_neg_integer()
@@ -71,8 +73,12 @@ defmodule Backfill.Finance.QontoAutomation do
             is_nil(BankTransactionPostingService.suggested_account_id(transaction))
         end)
 
+      {ready, left} = sort_documents(tenant, nil)
+
       %{
-        documents: length(ready_documents(tenant, nil)),
+        documents: length(ready),
+        documents_left:
+          left |> Enum.frequencies() |> Enum.sort_by(fn {_reason, count} -> -count end),
         expenses: Enum.count(pending, &postable?(tenant, &1)),
         without_account: length(without_account),
         vendors_without_account:
@@ -81,22 +87,28 @@ defmodule Backfill.Finance.QontoAutomation do
     end)
   end
 
-  @doc "Runs the switches that are on; documents first, so their transactions pay the bill."
-  @spec run(map()) :: %{documents: non_neg_integer(), expenses: non_neg_integer()}
-  def run(tenant) do
+  @doc """
+  Runs the switches that are on; documents first, so their transactions pay the bill.
+  `existing: true` also takes the transactions imported before.
+  """
+  @spec run(map(), keyword()) :: %{documents: non_neg_integer(), expenses: non_neg_integer()}
+  def run(tenant, opts \\ []) do
+    existing? = Keyword.get(opts, :existing, false)
+
     %{
-      documents: run(tenant, "approve_documents", &ready_documents/2, &approve/2),
-      expenses: run(tenant, "post_expenses", &ready_transactions/2, &post/2)
+      documents: run(tenant, "approve_documents", existing?, &ready_documents/2, &approve/2),
+      expenses: run(tenant, "post_expenses", existing?, &ready_transactions/2, &post/2)
     }
   end
 
-  defp run(tenant, switch, ready, validate) do
+  defp run(tenant, switch, existing?, ready, validate) do
     case since(tenant, switch) do
       nil ->
         0
 
       since ->
-        items = Repo.with_tenant(tenant.id, fn -> ready.(tenant, since) end)
+        from = if existing?, do: nil, else: since
+        items = Repo.with_tenant(tenant.id, fn -> ready.(tenant, from) end)
         # A company that never used the API has no connection yet, and posting asks for one.
         if items != [], do: ConnectionDefaults.ensure_api_connection_id!(tenant)
         Enum.count(items, &validated?(tenant, switch, &1, validate))
@@ -190,7 +202,10 @@ defmodule Backfill.Finance.QontoAutomation do
 
   defp postable?(_tenant, _transaction), do: false
 
-  defp ready_documents(tenant, since) do
+  defp ready_documents(tenant, since), do: tenant |> sort_documents(since) |> elem(0)
+
+  # The uploads to approve, and why each of the others waits for a person.
+  defp sort_documents(tenant, since) do
     open =
       from(task in Task,
         join: upload in Upload,
@@ -202,12 +217,11 @@ defmodule Backfill.Finance.QontoAutomation do
         select: {task, upload}
       )
 
-    linked =
+    documents =
       for {task, upload} <- Repo.all(open),
-          id = QontoMatch.bank_transaction_id(upload),
-          do: {task, upload, id}
+          do: {task, upload, QontoMatch.bank_transaction_id(upload)}
 
-    ids = Enum.map(linked, &elem(&1, 2))
+    ids = documents |> Enum.map(&elem(&1, 2)) |> Enum.reject(&is_nil/1)
 
     transactions =
       tenant.id
@@ -216,23 +230,34 @@ defmodule Backfill.Finance.QontoAutomation do
       |> Repo.all()
       |> Map.new(&{&1.id, &1})
 
-    for {task, upload, id} <- linked,
-        transaction = transactions[id],
-        ready_document?(tenant, task, upload, transaction),
-        do: upload
+    states =
+      Enum.map(documents, fn {task, upload, id} ->
+        {document_state(tenant, task, upload, transactions[id]), upload}
+      end)
+
+    {ready, left} = Enum.split_with(states, &match?({:ready, _upload}, &1))
+    {Enum.map(ready, &elem(&1, 1)), Enum.map(left, &elem(&1, 0))}
   end
 
-  defp ready_document?(tenant, task, upload, transaction) do
-    with {:ok, %{result: extracted}} <- DocumentExtractionEvidence.verify(task, upload),
-         {:ok, proof} <- ExtractedBill.proof(extracted, tenant),
+  defp document_state(_tenant, _task, _upload, nil), do: :no_transaction
+
+  defp document_state(tenant, task, upload, transaction) do
+    with {:read, {:ok, %{result: extracted}}} <-
+           {:read, DocumentExtractionEvidence.verify(task, upload)},
+         {:purchase, {:ok, proof}} <- {:purchase, ExtractedBill.proof(extracted, tenant)},
          bill = ExtractedBill.payload(extracted, proof, tenant),
-         true <- complete?(bill, proof) and near?(bill["bill_date"], transaction.posted_at),
-         {:ok, {kind, _transaction, _target}} <- resolve(tenant, upload, bill),
-         true <- kind != :reconciled_expense,
-         %Vendor{} = vendor <- vendor(tenant.id, bill["vendor_name"]) do
-      known_account?(tenant.id, vendor) and vat_decided?(tenant, vendor, bill)
+         {:amount, {:ok, {kind, _transaction, _target}}} <-
+           {:amount, resolve(tenant, upload, bill)},
+         {:reconciled, false} <- {:reconciled, kind == :reconciled_expense},
+         {:read, true} <- {:read, present?(bill["vendor_name"])},
+         {:vat, true} <- {:vat, bill["metadata"]["vat_to_check"] != true},
+         {:date, true} <- {:date, near?(bill["bill_date"], transaction.posted_at)},
+         {:vendor, {:ok, vendor}} <- {:vendor, vendor(tenant.id, bill["vendor_name"])},
+         {:account, true} <- {:account, known_account?(tenant.id, vendor, upload)},
+         {:vat, true} <- {:vat, vat_decided?(tenant, vendor, bill)} do
+      :ready
     else
-      _to_review -> false
+      {reason, _to_review} -> reason
     end
   end
 
@@ -241,11 +266,6 @@ defmodule Backfill.Finance.QontoAutomation do
       {:ok, {:pending, transaction}} -> {:ok, {:pending, transaction, nil}}
       other -> other
     end
-  end
-
-  defp complete?(bill, proof) do
-    present?(bill["vendor_name"]) and bill["metadata"]["vat_to_check"] != true and
-      (proof == "receipt" or present?(bill["document_number"]))
   end
 
   defp present?(value), do: is_binary(value) and String.trim(value) != ""
@@ -259,19 +279,22 @@ defmodule Backfill.Finance.QontoAutomation do
 
   defp near?(_date, _posted_at), do: false
 
+  # nil is a new vendor, which approval creates; two of the same name need a person.
   defp vendor(tenant_id, name) do
     case Repo.all(
            from(v in Vendor, where: v.tenant_id == ^tenant_id and v.name == ^name, limit: 2)
          ) do
-      [vendor] -> vendor
-      _none_or_ambiguous -> nil
+      [vendor] -> {:ok, vendor}
+      [] -> {:ok, nil}
+      _ambiguous -> :ambiguous
     end
   end
 
-  # The account approval would pick must be one an approved bill of this vendor already used.
-  defp known_account?(tenant_id, vendor) do
-    account = ExtractedBill.approved_account(tenant_id, vendor)
-    is_binary(account) and ExtractedBill.expense_account(tenant_id, vendor) == {:ok, account}
+  defp known_account?(tenant_id, vendor, upload) do
+    is_binary(
+      ExtractedBill.approved_account(tenant_id, vendor) ||
+        ExtractedBill.transaction_account(tenant_id, upload)
+    )
   end
 
   defp vat_decided?(tenant, vendor, bill) do

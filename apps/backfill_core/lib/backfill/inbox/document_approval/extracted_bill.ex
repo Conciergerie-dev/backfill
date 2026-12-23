@@ -11,10 +11,11 @@ defmodule Backfill.Inbox.DocumentApproval.ExtractedBill do
 
   import Ecto.Query
 
+  alias Backfill.Inbox.DocumentApproval.QontoMatch
   alias Backfill.Inbox.DocumentDirection
   alias Backfill.Repo
   alias Backfill.Resources.CanonicalVersion
-  alias Backfill.Resources.Finance.{Account, VendorBill}
+  alias Backfill.Resources.Finance.{Account, BankTransaction, VendorBill}
   alias Backfill.Vat.{Amounts, Lines}
 
   # A receipt and its invoice rarely carry the same date: payment day versus issue day.
@@ -102,20 +103,40 @@ defmodule Backfill.Inbox.DocumentApproval.ExtractedBill do
   defp amount(_value), do: nil
 
   @doc """
-  The expense account of the bill line: the line account of the vendor's latest bill, else the
-  company's `expense` slot account.
+  The expense account of the bill line: the line account of the vendor's latest approved bill,
+  else the account of the linked bank transaction, else the line account of the vendor's latest
+  bill, else the company's `expense` slot account.
   """
-  @spec expense_account(String.t(), map() | nil) ::
+  @spec expense_account(String.t(), map() | nil, map() | nil) ::
           {:ok, String.t()} | {:error, :no_expense_account}
-  def expense_account(tenant_id, vendor) do
-    case vendor_account(tenant_id, vendor) || slot_account(tenant_id, "expense") do
+  def expense_account(tenant_id, vendor, upload \\ nil) do
+    case approved_account(tenant_id, vendor) || transaction_account(tenant_id, upload) ||
+           vendor_account(tenant_id, vendor) || slot_account(tenant_id, "expense") do
       nil -> {:error, :no_expense_account}
       account_id -> {:ok, account_id}
     end
   end
 
+  @doc "The expense account of the bank transaction linked to `upload`, or nil."
+  @spec transaction_account(String.t(), map() | nil) :: String.t() | nil
+  def transaction_account(tenant_id, upload) do
+    with id when is_binary(id) <- QontoMatch.bank_transaction_id(upload),
+         account_id when is_binary(account_id) <-
+           Repo.one(
+             from(t in BankTransaction,
+               where: t.tenant_id == ^tenant_id and t.id == ^id,
+               select: t.expense_account_id
+             )
+           ),
+         true <- active_account?(tenant_id, account_id) do
+      account_id
+    else
+      _unknown -> nil
+    end
+  end
+
   @doc "The line account of the vendor's latest approved bill, or nil."
-  @spec approved_account(String.t(), map()) :: String.t() | nil
+  @spec approved_account(String.t(), map() | nil) :: String.t() | nil
   def approved_account(tenant_id, vendor),
     do:
       vendor_account(

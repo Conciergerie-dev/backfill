@@ -100,7 +100,12 @@ defmodule Backfill.Workers.BankTransactionRuleEvaluationWorker do
     |> Ash.Query.filter(
       status == :pending and
         is_nil(canonical_document_version_id) and
-        is_nil(expense_account_id) and
+        (is_nil(expense_account_id) or
+           fragment(
+             "?->'matched_category'->>'account_id' = ?::text",
+             metadata,
+             expense_account_id
+           )) and
         is_nil(revenue_account_id) and
         is_nil(transfer_account_id)
     )

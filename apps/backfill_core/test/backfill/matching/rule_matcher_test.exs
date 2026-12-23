@@ -4,11 +4,12 @@ defmodule Backfill.Matching.RuleMatcherTest do
   use Backfill.DataCase, async: true
 
   alias Ash
-  alias Backfill.Domains.Banking
+  alias Backfill.Domains.{Banking, Ledger}
   alias Backfill.Matching.RuleMatcher
   alias Backfill.Resources.Finance.BankAccount
   alias Backfill.Resources.Finance.BankTransaction
   alias Backfill.TenantsFixtures
+  alias Backfill.Workers.BankTransactionRuleEvaluationWorker
 
   describe "find_matching_rule/2" do
     setup do
@@ -591,7 +592,127 @@ defmodule Backfill.Matching.RuleMatcherTest do
     end
   end
 
+  describe "evaluate_transaction/2 with a Qonto category" do
+    setup do
+      tenant = TenantsFixtures.tenant_fixture()
+
+      bank_account =
+        Ash.create!(
+          BankAccount,
+          %{
+            tenant_id: tenant.id,
+            source_system: "qonto",
+            source_id: "acc",
+            institution_name: "Qonto",
+            name: "Qonto",
+            account_type: "checking",
+            currency: "EUR"
+          },
+          tenant: tenant.id
+        )
+
+      for code <- ~w(651 6256 618), into: %{tenant: tenant, bank_account: bank_account} do
+        {code,
+         Ledger.create_canonical_account!(
+           %{
+             tenant_id: tenant.id,
+             source_system: "manual",
+             source_id: code,
+             code: code,
+             name: code,
+             type: "expense",
+             active: true
+           },
+           tenant: tenant.id,
+           authorize?: false
+         )}
+      end
+    end
+
+    test "deduces the account, and a rule made later replaces it", context do
+      txn = qonto!(context, "Restaurant_And_Bar", "-12.00")
+      assert {:ok, :category, deduced} = RuleMatcher.evaluate_transaction(txn, context.tenant)
+      assert deduced.expense_account_id == context["6256"].id
+      assert {:ok, :no_match, _} = RuleMatcher.evaluate_transaction(deduced, context.tenant)
+
+      rule!(context, merchant_pattern: "label", expense_account_id: context["651"].id)
+
+      assert :ok =
+               BankTransactionRuleEvaluationWorker.perform(%Oban.Job{
+                 args: %{"tenant_id" => context.tenant.id, "evaluate_pending" => true}
+               })
+
+      updated = Ash.get!(BankTransaction, txn.id, tenant: context.tenant.id, authorize?: false)
+      assert updated.expense_account_id == context["651"].id
+      refute updated.metadata["matched_category"]
+
+      assert {:ok, :already_categorized, _} =
+               RuleMatcher.evaluate_transaction(updated, context.tenant)
+    end
+
+    test "a transfer rule clears the deduced expense account", context do
+      txn = qonto!(context, "marketing", "-12.00")
+      {:ok, :category, deduced} = RuleMatcher.evaluate_transaction(txn, context.tenant)
+      rule!(context, merchant_pattern: "label", transaction_type: "transfer_out")
+
+      assert {:ok, {:matched, _}, updated} =
+               RuleMatcher.evaluate_transaction(deduced, context.tenant)
+
+      assert {updated.transaction_type, updated.expense_account_id} == {"transfer_out", nil}
+    end
+
+    test "leaves taxes, unknown categories, large amounts and money in to a person", context do
+      for {category, amount} <- [
+            {"tax", "-12.00"},
+            {"Impôts et taxes", "-12.00"},
+            {"Ma catégorie", "-12.00"},
+            {nil, "-12.00"},
+            {"marketing", "-600.00"},
+            {"marketing", "12.00"}
+          ] do
+        txn = qonto!(context, category, amount)
+
+        assert {category, {:ok, :no_match, txn}} ==
+                 {category, RuleMatcher.evaluate_transaction(txn, context.tenant)}
+      end
+    end
+
+    test "a merchant pattern also reads the bank label", context do
+      rule!(context, merchant_pattern: "adis", expense_account_id: context["618"].id)
+      txn = qonto!(context, "other_service", "-12.00")
+      txn = %{txn | description: "AGIPI-ADIS", merchant_name: "AGIPI"}
+      assert {:ok, %{name: "adis"}} = RuleMatcher.find_matching_rule(txn, context.tenant)
+    end
+  end
+
   # Helpers
+
+  defp qonto!(context, category, amount) do
+    create_bank_transaction!(context.tenant, context.bank_account,
+      source_system: "qonto",
+      transaction_type: "expense",
+      description: "Label",
+      merchant_name: "Clean",
+      category: category,
+      amount: Decimal.new(amount)
+    )
+  end
+
+  defp rule!(context, attrs) do
+    attrs =
+      Map.merge(
+        %{
+          tenant_id: context.tenant.id,
+          name: attrs[:merchant_pattern],
+          rule_type: "merchant",
+          transaction_type: "expense",
+          enabled: true
+        },
+        Map.new(attrs)
+      )
+
+    Banking.create_bank_transaction_rule!(attrs, tenant: context.tenant.id, authorize?: false)
+  end
 
   defp create_bank_transaction!(tenant, bank_account, opts) do
     attrs = %{

@@ -21,7 +21,15 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
   alias Backfill.Platform.ConnectionDefaults
   alias Backfill.Repo
   alias Backfill.Resources.{Attachment, CanonicalVersion, DocumentEdge, Upload}
-  alias Backfill.Resources.Finance.{Account, BillPayment, Expense, JournalEntry, VendorBill}
+
+  alias Backfill.Resources.Finance.{
+    Account,
+    BillPayment,
+    Expense,
+    JournalEntry,
+    VendorBill
+  }
+
   alias Backfill.Tenants
   alias Backfill.TenantsFixtures
   alias Backfill.Test.TenantRecords
@@ -1749,6 +1757,7 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
 
       assert QontoAutomation.preview(tenant(context)) == %{
                documents: 1,
+               documents_left: [],
                expenses: 1,
                without_account: 3,
                vendors_without_account: 1
@@ -1829,7 +1838,6 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
       for overrides <- [
             %{"total_amount" => 121.0},
             %{"vendor_name" => "Inconnu"},
-            %{"invoice_number" => nil},
             %{"invoice_date" => "2025-12-01"},
             %{"tax_amount" => 5.0, "tax_breakdown" => []},
             %{"currency" => "USD"},
@@ -1839,6 +1847,52 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
         qonto_document_task!(context.tenant, Map.merge(taxed_invoice(), overrides), txn)
         assert {overrides, QontoAutomation.run(tenant(context)).documents} == {overrides, 0}
       end
+    end
+
+    test "a new vendor's invoice takes the account of its transaction", context do
+      automate!(context, ["approve_documents"])
+      travel = account!(context, "6251")
+
+      {:ok, txn} =
+        context
+        |> create_bank_txn!("-120.00", "EUR", "expense")
+        |> Banking.categorize_bank_transaction(%{expense_account_id: travel.id},
+          tenant: context.tenant.id,
+          authorize?: false
+        )
+
+      new_vendor = %{"vendor_name" => "Hôtel Léna", "invoice_number" => nil}
+      qonto_document_task!(context.tenant, Map.merge(taxed_invoice(), new_vendor), txn)
+
+      assert QontoAutomation.run(tenant(context)).documents == 1
+
+      assert [account_id] =
+               TenantRecords.all(
+                 context.tenant.id,
+                 from(v in CanonicalVersion,
+                   join: b in VendorBill,
+                   on: b.id == v.document_id,
+                   where: v.latest == true and b.total_amount == 120,
+                   select: fragment("?->'lines'->0->>'account_id'", v.payload)
+                 )
+               )
+
+      assert account_id == travel.id
+    end
+
+    test "takes the transactions already here only when asked", context do
+      old = known_expense!(context, "-24.00")
+      automate!(context, ["post_expenses"])
+
+      assert %{expenses: 0} = QontoAutomation.run(tenant(context))
+      assert %{expenses: 1} = QontoAutomation.run(tenant(context), existing: true)
+      assert status(context, old) == :posted
+    end
+
+    test "says why a document waits", context do
+      txn = create_bank_txn!(context, "-99.00", "EUR", "expense")
+      qonto_document_task!(context.tenant, taxed_invoice(), txn)
+      assert QontoAutomation.preview(tenant(context)).documents_left == [amount: 1]
     end
 
     test "its identity cannot approve once the switch is off", context do
@@ -1862,6 +1916,22 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
       "tax_amount" => 20.0,
       "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
     })
+  end
+
+  defp account!(context, code) do
+    Ledger.create_canonical_account!(
+      %{
+        tenant_id: context.tenant.id,
+        source_system: "manual",
+        source_id: "account-#{code}",
+        code: code,
+        name: code,
+        type: "expense",
+        active: true
+      },
+      tenant: context.tenant.id,
+      authorize?: false
+    )
   end
 
   defp automate!(context, switches) do

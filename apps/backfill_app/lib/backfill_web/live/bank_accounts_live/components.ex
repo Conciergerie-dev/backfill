@@ -843,13 +843,19 @@ defmodule BackfillWeb.BankAccountsLive.Components do
   end
 
   @doc """
-  Small badge shown in transaction row when a rule matched this transaction.
+  Small badge shown in transaction row when a rule matched this transaction, or when its account
+  only comes from its Qonto category.
   """
   attr(:metadata, :map, default: %{})
 
   def rule_badge(assigns) do
-    matched_rule = get_in(assigns.metadata || %{}, ["matched_rule"])
-    assigns = assign(assigns, :matched_rule, matched_rule)
+    metadata = assigns.metadata || %{}
+
+    assigns =
+      assign(assigns,
+        matched_rule: metadata["matched_rule"],
+        matched_category: metadata["matched_category"]
+      )
 
     ~H"""
     <%= if @matched_rule do %>
@@ -860,6 +866,13 @@ defmodule BackfillWeb.BankAccountsLive.Components do
         <.icon name="hero-funnel-solid" class="size-3" />
       </span>
     <% end %>
+    <span
+      :if={@matched_category && !@matched_rule}
+      class="inline-flex items-center justify-center size-5 rounded-full shrink-0 bg-base-200 text-base-content/70"
+      title={"Account deduced from the Qonto category: #{@matched_category["name"]}"}
+    >
+      <.icon name="hero-tag" class="size-3" />
+    </span>
     """
   end
 

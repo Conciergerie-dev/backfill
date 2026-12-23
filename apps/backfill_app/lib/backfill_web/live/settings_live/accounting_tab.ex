@@ -8,6 +8,7 @@ defmodule BackfillWeb.SettingsLive.AccountingTab do
   alias Backfill.Finance.QontoAutomation
   alias Backfill.Money.Currency
   alias Backfill.Dimension.Settings, as: DimensionSettings
+  alias Backfill.Workers.{BankTransactionRuleEvaluationWorker, QontoAutomationWorker}
 
   import BackfillWeb.CoreComponents, only: [styled_select: 1]
   import BackfillWeb.SettingsLive, only: [settings_card: 1]
@@ -327,9 +328,9 @@ defmodule BackfillWeb.SettingsLive.AccountingTab do
             :for={
               {switch, title, help} <- [
                 {"post_expenses", "Post expenses whose account is known",
-                 "Money going out only, once a rule or an approved document gives the account."},
+                 "Money going out only. The account comes from a rule, an approved document, or the Qonto category under €600."},
                 {"approve_documents", "Approve documents that match their transaction",
-                 "Exact amount, fully read, and a vendor you already have an approved bill from."}
+                 "Exact amount and fully read. The account comes from the vendor's approved bills or from the transaction."}
               ]
             }
             class="flex items-start gap-3 text-sm cursor-pointer"
@@ -348,7 +349,7 @@ defmodule BackfillWeb.SettingsLive.AccountingTab do
             </span>
           </label>
           <p class="text-xs text-base-content/60">
-            Runs every hour, on transactions imported after you turn it on. The ones already here are left as they are.
+            Runs every hour, on transactions imported after you turn it on. The ones already here wait for the button below the preview.
           </p>
           <div class="flex gap-2">
             <button type="submit" id="automation-settings-save" class="btn btn-primary btn-sm">Save</button>
@@ -372,7 +373,21 @@ defmodule BackfillWeb.SettingsLive.AccountingTab do
             <li>
               {@automation_preview.without_account} need an account first ({@automation_preview.vendors_without_account} different names)
             </li>
+            <li :for={{reason, count} <- @automation_preview.documents_left}>
+              {count} document(s) wait for you: {document_left(reason)}
+            </li>
           </ul>
+          <button
+            :if={Enum.any?(["approve_documents", "post_expenses"], &QontoAutomation.since(@tenant, &1))}
+            type="button"
+            id="automation-run-existing"
+            phx-click="run_automation_on_existing"
+            phx-target={@myself}
+            data-confirm="Apply the saved switches to the transactions already here? This posts entries in your ledger."
+            class="btn btn-primary btn-sm mt-3"
+          >
+            Apply to existing transactions
+          </button>
         </div>
       </.settings_card>
 
@@ -793,6 +808,36 @@ defmodule BackfillWeb.SettingsLive.AccountingTab do
       {:noreply,
        assign(socket, :automation_preview, QontoAutomation.preview(socket.assigns.tenant))}
 
+  def handle_event("run_automation_on_existing", _params, socket) do
+    tenant = socket.assigns.tenant
+
+    %{tenant_id: tenant.id, existing: true}
+    |> QontoAutomationWorker.new(meta: %{tenant_id: tenant.id})
+    |> Oban.insert()
+    |> case do
+      {:ok, _job} ->
+        Backfill.Audit.log(tenant.id, %{
+          actor_type: "user",
+          actor_id: actor_id(socket),
+          actor_label: actor_label(socket),
+          action: "settings.automation_run_on_existing",
+          resource_type: "tenant",
+          resource_id: tenant.id,
+          summary: "Applied Qonto automation to existing transactions",
+          metadata: %{automation_settings: tenant.automation_settings},
+          ip_address: actor_ip(socket)
+        })
+
+        {:noreply,
+         socket
+         |> assign(:automation_preview, nil)
+         |> notify_flash(:success, "Started. The Inbox empties as it goes.")}
+
+      {:error, _reason} ->
+        {:noreply, notify_flash(socket, :error, "Failed to start the automation")}
+    end
+  end
+
   def handle_event("update_automation_settings", params, socket) do
     tenant = socket.assigns.tenant
     settings = QontoAutomation.from_form(params["automation"] || %{}, tenant)
@@ -802,6 +847,10 @@ defmodule BackfillWeb.SettingsLive.AccountingTab do
          ) do
       {:ok, updated_tenant} ->
         send(self(), {:tenant_updated, updated_tenant})
+        # Gives the waiting transactions the accounts their rules and Qonto categories know.
+        %{tenant_id: tenant.id, evaluate_pending: true}
+        |> BankTransactionRuleEvaluationWorker.new(meta: %{tenant_id: tenant.id})
+        |> Oban.insert()
 
         Backfill.Audit.log(tenant.id, %{
           actor_type: "user",
@@ -1113,4 +1162,14 @@ defmodule BackfillWeb.SettingsLive.AccountingTab do
       end
     end)
   end
+
+  defp document_left(:no_transaction), do: "no transaction linked"
+  defp document_left(:read), do: "not fully read"
+  defp document_left(:purchase), do: "not a purchase"
+  defp document_left(:amount), do: "amount or currency differs"
+  defp document_left(:reconciled), do: "transaction already reconciled"
+  defp document_left(:vat), do: "VAT to check"
+  defp document_left(:date), do: "date more than 90 days from the payment"
+  defp document_left(:vendor), do: "two vendors have this name"
+  defp document_left(:account), do: "account unknown"
 end

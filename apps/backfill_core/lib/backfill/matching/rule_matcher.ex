@@ -20,6 +20,7 @@ defmodule Backfill.Matching.RuleMatcher do
   """
 
   alias Backfill.Domains.Banking
+  alias Backfill.Matching.QontoCategory
   alias Backfill.Resources.Finance.{BankTransaction, BankTransactionRule}
 
   require Ash.Query
@@ -51,10 +52,11 @@ defmodule Backfill.Matching.RuleMatcher do
   Evaluates and applies the first matching rule without posting the transaction.
 
   Already-categorized transactions are returned unchanged so imports and replay
-  jobs never overwrite a user's account selection.
+  jobs never overwrite a user's account selection. An account only deduced from the Qonto
+  category gives way to a rule.
   """
   def evaluate_transaction(%BankTransaction{} = txn, tenant) do
-    if categorized?(txn) do
+    if categorized?(txn) and not QontoCategory.deduced?(txn) do
       {:ok, :already_categorized, txn}
     else
       txn
@@ -63,7 +65,16 @@ defmodule Backfill.Matching.RuleMatcher do
     end
   end
 
-  defp apply_evaluation({:ok, nil}, txn, _tenant), do: {:ok, :no_match, txn}
+  defp apply_evaluation({:ok, nil}, txn, tenant) do
+    with false <- QontoCategory.deduced?(txn),
+         %{} = account <- QontoCategory.account(txn, tenant.id),
+         {:ok, updated} <- apply_category(txn, account, tenant) do
+      {:ok, :category, updated}
+    else
+      {:error, reason} -> {:error, reason}
+      _nothing_to_deduce -> {:ok, :no_match, txn}
+    end
+  end
 
   defp apply_evaluation({:ok, rule}, txn, tenant) do
     Logger.debug("Applying matching rule to transaction",
@@ -77,6 +88,25 @@ defmodule Backfill.Matching.RuleMatcher do
     end
   end
 
+  defp apply_category(txn, account, tenant) do
+    metadata =
+      Map.put(txn.metadata || %{}, "matched_category", %{
+        "name" => txn.category,
+        "account_id" => account.id
+      })
+
+    Banking.categorize_bank_transaction(
+      txn,
+      %{
+        expense_account_id: account.id,
+        expense_account_code: account.code,
+        metadata: metadata
+      },
+      tenant: tenant.id,
+      authorize?: false
+    )
+  end
+
   @doc """
   Applies a rule's categorization to a transaction.
 
@@ -86,7 +116,8 @@ defmodule Backfill.Matching.RuleMatcher do
     # Build params from rule - include both account_id and account_code
     # The ID provides FK integrity, the code is for display/audit
     params =
-      %{}
+      txn
+      |> without_deduced_account()
       |> maybe_put(:transaction_type, rule.transaction_type)
       |> maybe_put(:expense_account_id, rule.expense_account_id)
       |> maybe_put(:expense_account_code, rule.expense_account_code)
@@ -96,12 +127,12 @@ defmodule Backfill.Matching.RuleMatcher do
       |> maybe_put(:transfer_account_code, rule.transfer_account_code)
       |> maybe_put(:category, rule.category)
 
-    if map_size(params) == 0 do
+    if Enum.all?(params, fn {_key, value} -> is_nil(value) end) do
       # Rule has no actions to apply
       {:ok, txn}
     else
       # Merge rule match metadata into params for a single atomic update
-      existing_metadata = txn.metadata || %{}
+      existing_metadata = Map.delete(txn.metadata || %{}, "matched_category")
 
       rule_meta = %{
         "rule_id" => to_string(rule.id),
@@ -183,6 +214,12 @@ defmodule Backfill.Matching.RuleMatcher do
     end
   end
 
+  defp without_deduced_account(txn) do
+    if QontoCategory.deduced?(txn),
+      do: %{expense_account_id: nil, expense_account_code: nil},
+      else: %{}
+  end
+
   # Check if a rule matches a transaction
   defp matches?(%BankTransactionRule{rule_type: "merchant"} = rule, txn) do
     matches_merchant?(rule, txn) and
@@ -212,10 +249,12 @@ defmodule Backfill.Matching.RuleMatcher do
   defp matches_merchant?(%{merchant_pattern: ""}, _txn), do: true
 
   defp matches_merchant?(%{merchant_pattern: pattern}, txn) do
-    merchant = txn.merchant_name || ""
+    # Qonto's cleaned name can drop what the bank label, shown on screen, still says.
     pattern_lower = String.downcase(pattern)
-    merchant_lower = String.downcase(merchant)
-    String.contains?(merchant_lower, pattern_lower)
+
+    Enum.any?([txn.merchant_name, txn.description], fn name ->
+      String.contains?(String.downcase(name || ""), pattern_lower)
+    end)
   end
 
   defp matches_description?(%{description_pattern: nil}, _txn), do: true

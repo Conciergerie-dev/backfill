@@ -2,6 +2,7 @@
 
 defmodule BackfillWeb.SettingsLive.VatSettingsTest do
   use BackfillWeb.ConnCase
+  use Oban.Testing, repo: Backfill.Repo
 
   import Ecto.Query
   import Phoenix.LiveViewTest
@@ -10,6 +11,7 @@ defmodule BackfillWeb.SettingsLive.VatSettingsTest do
   alias Backfill.Resources.Finance.Account
   alias Backfill.Tenants
   alias Backfill.Test.TenantRecords
+  alias Backfill.Workers.QontoAutomationWorker
 
   setup [:register_and_log_in_user]
 
@@ -57,6 +59,7 @@ defmodule BackfillWeb.SettingsLive.VatSettingsTest do
     refute has_element?(view, "#automation-post_expenses[checked]")
 
     assert view |> element("#automation-preview") |> render_click() =~ "0 would be posted"
+    refute has_element?(view, "#automation-run-existing")
 
     save = fn params ->
       view |> form("#automation-settings-form", %{"automation" => params}) |> render_submit()
@@ -67,6 +70,14 @@ defmodule BackfillWeb.SettingsLive.VatSettingsTest do
     assert %{"post_expenses" => since} = settings = save.(%{"post_expenses" => "true"})
     assert Map.keys(settings) == ["post_expenses"]
     assert %{"post_expenses" => ^since} = save.(%{"approve_documents" => "true"})
+
+    # Existing transactions only move on an explicit click, after the preview.
+    view |> element("#automation-run-existing") |> render_click()
+
+    assert_enqueued(
+      worker: QontoAutomationWorker,
+      args: %{tenant_id: context.tenant.id, existing: true}
+    )
   end
 
   test "a coefficient out of range is refused", %{conn: conn, tenant: tenant} do

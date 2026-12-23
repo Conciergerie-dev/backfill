@@ -835,21 +835,20 @@ defmodule Backfill.Inbox.DocumentApproval do
     end
   end
 
-  defp approve_extracted_standard(%{
-         tenant: tenant,
-         task: task,
-         upload: upload,
-         blob: blob,
-         payload: payload,
-         vendor: vendor,
-         proof: proof,
-         actor: actor,
-         command_key: command_key,
-         provenance: provenance,
-         request_identity: request_identity
-       }) do
+  defp approve_extracted_standard(ctx) do
+    %{
+      tenant: tenant,
+      task: task,
+      upload: upload,
+      blob: blob,
+      proof: proof,
+      actor: actor,
+      command_key: command_key,
+      request_identity: request_identity
+    } = ctx
+
     with {:ok, outcome} <-
-           api_bill(tenant, task, payload, vendor, proof, actor, command_key, provenance),
+           api_bill(ctx),
          result = %{document_id: outcome.document_id},
          :ok <- attach_source_file(tenant.id, :vendor_bill, upload, blob, result, actor),
          {:ok, _task} <-
@@ -864,17 +863,17 @@ defmodule Backfill.Inbox.DocumentApproval do
   end
 
   # Before creating anything, a receipt or invoice of an already recorded purchase joins its bill.
-  defp api_bill(tenant, task, payload, vendor, proof, actor, command_key, provenance) do
+  defp api_bill(%{tenant: tenant, payload: payload, vendor: vendor, proof: proof} = ctx) do
     case {ExtractedBill.matches(tenant.id, vendor, payload), proof} do
       {[], _proof} ->
-        create_api_bill(tenant, task, payload, vendor, actor, command_key, provenance)
+        create_api_bill(ctx)
 
       {[bill], "receipt"} ->
         {:ok, %{document_id: bill.id, merged: true}}
 
       {[bill], "invoice"} ->
         if ExtractedBill.bill_proof(bill) == "receipt",
-          do: upgrade_bill_proof(tenant, bill, actor, command_key, provenance),
+          do: upgrade_bill_proof(tenant, bill, ctx.actor, ctx.command_key, ctx.provenance),
           else: {:error, :probable_duplicate}
 
       _ambiguous ->
@@ -882,14 +881,24 @@ defmodule Backfill.Inbox.DocumentApproval do
     end
   end
 
-  defp create_api_bill(tenant, task, payload, vendor, actor, command_key, provenance) do
-    with {:ok, account_id} <- ExtractedBill.expense_account(tenant.id, vendor),
+  defp create_api_bill(ctx) do
+    %{tenant: tenant, task: task, payload: payload, vendor: vendor} = ctx
+
+    with {:ok, account_id} <- ExtractedBill.expense_account(tenant.id, vendor, ctx.upload),
          payload =
            payload
            |> Map.update!("lines", &put_charge_account(&1, account_id))
            |> put_metadata("vat_allocation", ExtractedBill.vat_allocation(tenant.id, vendor)),
          {:ok, %{document_id: document_id}} <-
-           create_direct(tenant, task, :vendor_bill, payload, actor, command_key, provenance) do
+           create_direct(
+             tenant,
+             task,
+             :vendor_bill,
+             payload,
+             ctx.actor,
+             ctx.command_key,
+             ctx.provenance
+           ) do
       {:ok, %{document_id: document_id, merged: false}}
     end
   end
@@ -2054,10 +2063,11 @@ defmodule Backfill.Inbox.DocumentApproval do
          surface: :api,
          tenant: tenant,
          vendor: vendor,
+         upload: upload,
          payload: payload
        }) do
     Repo.with_tenant(tenant.id, fn ->
-      with {:ok, account_id} <- ExtractedBill.expense_account(tenant.id, vendor) do
+      with {:ok, account_id} <- ExtractedBill.expense_account(tenant.id, vendor, upload) do
         {:ok, Map.update!(payload, "lines", &put_charge_account(&1, account_id))}
       end
     end)

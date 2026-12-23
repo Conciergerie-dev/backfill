@@ -26,11 +26,11 @@ defmodule Backfill.Workers.QontoAutomationWorker do
     :ok
   end
 
-  def perform(%Oban.Job{args: %{"tenant_id" => tenant_id}}) do
+  def perform(%Oban.Job{args: %{"tenant_id" => tenant_id} = args}) do
     TenantContext.with(tenant_id, fn ->
       case Tenants.get_tenant(tenant_id) do
         {:ok, tenant} ->
-          QontoAutomation.run(tenant)
+          QontoAutomation.run(tenant, existing: args["existing"] == true)
           :ok
 
         {:error, _reason} ->

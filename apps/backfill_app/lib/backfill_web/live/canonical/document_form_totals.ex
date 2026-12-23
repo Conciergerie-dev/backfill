@@ -72,6 +72,7 @@ defmodule BackfillWeb.Live.Canonical.DocumentFormTotals do
 
     %{
       "line_ref" => line["line_ref"] || line["id"],
+      "line_type" => line["line_type"],
       "item_id" => line["item_id"],
       "description" => line["description"],
       "quantity" => line["quantity"] || "1",
@@ -104,6 +105,10 @@ defmodule BackfillWeb.Live.Canonical.DocumentFormTotals do
   """
   @spec normalize_line_tax(map(), String.t() | nil) :: map()
   def normalize_line_tax(line, target_field \\ nil)
+
+  # Fork: a VAT line is the tax itself, no tax applies on top of it.
+  def normalize_line_tax(%{"line_type" => "tax"} = line, _target_field),
+    do: Map.put(line, "tax_amount", line["amount"])
 
   def normalize_line_tax(line, target_field) when is_map(line) do
     if blank_business_line?(line) and not has_tax_input?(line) do

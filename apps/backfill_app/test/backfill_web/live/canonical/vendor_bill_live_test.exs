@@ -713,6 +713,50 @@ defmodule BackfillWeb.Canonical.VendorBillLiveTest do
       assert status.(refused) == :approved
     end
 
+    test "editing a draft keeps its VAT line, its VAT totals and its allocation", %{
+      conn: conn,
+      tenant: tenant
+    } do
+      create_posting_accounts(tenant)
+      tenant |> Ecto.Changeset.change(vat_settings: %{"deduction" => "full"}) |> Repo.update!()
+      id = approve_extraction(tenant, "R-301", %{})
+      before = TenantRecords.get!(tenant.id, VendorBill, id)
+
+      {:ok, view, _html} = live(conn, ~p"/vendor-bills/#{id}/edit")
+      description = %{"lines" => %{"0" => %{"description" => "Phone"}}}
+
+      html = view |> form("#bill-form", description) |> render_change()
+      assert html =~ "28.18"
+      assert html =~ "32.50"
+      refute html =~ "36.82"
+
+      view |> form("#bill-form", description) |> render_submit()
+
+      bill = TenantRecords.get!(tenant.id, VendorBill, id)
+      assert Decimal.equal?(bill.total_amount, before.total_amount)
+      assert Decimal.equal?(bill.subtotal, before.subtotal)
+      assert Decimal.equal?(bill.tax_amount, before.tax_amount)
+      assert bill.metadata["vat_allocation"] == before.metadata["vat_allocation"]
+
+      assert [charge, tax] = latest_lines(tenant, id)
+      assert charge["description"] == "Phone"
+      assert Decimal.equal?(charge["amount"], "28.18")
+      assert tax["line_type"] == "tax"
+      assert Decimal.equal?(tax["amount"], "4.32")
+      assert Decimal.equal?(tax["tax_amount"], "4.32")
+    end
+
+    defp latest_lines(tenant, id) do
+      Repo.with_tenant(tenant.id, fn ->
+        Repo.one!(
+          from(v in CanonicalVersion,
+            where: v.document_id == ^id and v.latest == true,
+            select: v.payload
+          )
+        )["lines"]
+      end)
+    end
+
     defp create_posting_accounts(tenant) do
       for {code, type, sub, slot} <- [
             {"618", "expense", "expense", "expense"},

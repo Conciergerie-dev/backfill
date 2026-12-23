@@ -102,9 +102,14 @@ defmodule BackfillWeb.Live.Canonical.DocumentLineItems do
       "tax_details" => dims["tax_details"] || [],
       "dimensions" => editor_dimensions(dims, dimension_keys)
     }
+    |> Map.merge(tax_line_type(line.line_type))
     |> Map.merge(Map.take(dims, @form_passthrough_fields))
     |> Map.merge(Map.new(@form_decimal_fields, &{&1, to_string(Map.get(dims, &1, ""))}))
   end
+
+  # Fork: only the VAT line keeps its type through the editor, it posts to its own account.
+  defp tax_line_type("tax"), do: %{"line_type" => "tax"}
+  defp tax_line_type(_type), do: %{}
 
   defp editor_dimensions(dims, :all), do: dims
   defp editor_dimensions(dims, :accounting), do: DocumentLine.accounting_dimensions(dims)
@@ -136,6 +141,7 @@ defmodule BackfillWeb.Live.Canonical.DocumentLineItems do
       "dimensions" => line["dimensions"]
     }
     |> Map.merge(Map.take(line["dimensions"] || %{}, ~w(account_id expense_account_id)))
+    |> Map.merge(tax_line_type(line["line_type"]))
     |> Map.merge(Map.take(line, @form_passthrough_fields))
     |> Map.merge(Map.new(@form_decimal_fields, &{&1, to_string(Map.get(line, &1, ""))}))
   end

@@ -27,7 +27,7 @@ defmodule BackfillWeb.Components.LineItemsGrid do
   alias BackfillWeb.Live.Canonical.DocumentFormTotals
 
   @row_num_width 36
-  @hidden_state_fields ~w(id line_ref sku discount_amount tax_code taxable_amount tax_rate tax_amount tax_status tax_exempt_reason amount_includes_tax account_id account_code expense_account_id expense_account_code)
+  @hidden_state_fields ~w(id line_ref line_type sku discount_amount tax_code taxable_amount tax_rate tax_amount tax_status tax_exempt_reason amount_includes_tax account_id account_code expense_account_id expense_account_code)
 
   attr(:id, :string, default: "line-items-grid")
   attr(:line_items, :list, required: true)

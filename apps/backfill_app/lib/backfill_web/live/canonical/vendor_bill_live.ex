@@ -653,6 +653,7 @@ defmodule BackfillWeb.Canonical.VendorBillLive do
       "bill_date" => bill_date_iso,
       "due_date" => if(due_date, do: Date.to_iso8601(due_date)),
       "lines" => DocumentFormHelpers.build_workflow_line_payloads(lines, :line_key),
+      "metadata" => bill.metadata,
       "status" => to_string(bill.approval_status || :draft),
       "approval_status" => to_string(bill.approval_status || :draft)
     }

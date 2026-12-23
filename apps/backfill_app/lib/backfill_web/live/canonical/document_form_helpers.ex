@@ -545,7 +545,7 @@ defmodule BackfillWeb.Live.Canonical.DocumentFormHelpers do
         |> Map.new(fn {key, value} -> {key, Parsing.presence(value)} end)
 
       %{
-        "line_type" => "product",
+        "line_type" => if(line["line_type"] == "tax", do: "tax", else: "product"),
         "description" => Parsing.presence(line["description"]),
         "amount" => decimal_to_string(LineItemsEditor.calculate_line_amount(line)),
         "quantity" =>

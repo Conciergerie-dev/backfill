@@ -441,10 +441,11 @@ defmodule BackfillWeb.Components.TransactionTotalsPanel do
   defp show_component_details?(_variant, []), do: false
   defp show_component_details?(_variant, _component_groups), do: true
 
+  # Fork: a VAT line counts as tax only, as in the server's calculation.
   defp subtotal_from_lines(line_items) do
-    Enum.reduce(line_items, Decimal.new(0), fn line, acc ->
-      Decimal.add(acc, line_amount(line))
-    end)
+    line_items
+    |> Enum.reject(&match?(%{"line_type" => "tax"}, &1))
+    |> Enum.reduce(Decimal.new(0), fn line, acc -> Decimal.add(acc, line_amount(line)) end)
   end
 
   defp line_amount(line) when is_map(line) do

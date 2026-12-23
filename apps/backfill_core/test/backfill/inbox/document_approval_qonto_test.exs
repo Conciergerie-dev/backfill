@@ -1841,12 +1841,65 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
             %{"invoice_date" => "2025-12-01"},
             %{"tax_amount" => 5.0, "tax_breakdown" => []},
             %{"currency" => "USD"},
+            # A foreign tax, a parity that betrays a misread currency, an absurd rate, an unknown
+            # currency, and no word on VAT.
+            %{"currency" => "USD", "total_amount" => 138.0, "subtotal" => 118.0},
+            foreign("USD", 120.0),
+            foreign("USD", 12.0),
+            foreign("JPY", 138.0),
+            Map.drop(foreign("USD", 138.0), ["subtotal"]),
+            Map.put(foreign("USD", 138.0), "invoice_date", "2025-12-01"),
             %{"document_type" => "quote"}
           ] do
         txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
         qonto_document_task!(context.tenant, Map.merge(taxed_invoice(), overrides), txn)
         assert {overrides, QontoAutomation.run(tenant(context)).documents} == {overrides, 0}
       end
+    end
+
+    test "books a foreign invoice at the euros debited, then posts its payment", context do
+      automate!(context, ["approve_documents", "post_expenses"])
+      txn = create_bank_txn!(context, "-18.40", "EUR", "expense")
+
+      extracted =
+        Map.put(foreign("USD", 20.0), "tax_breakdown", [
+          %{"rate" => 0, "taxable_amount" => 15.0, "tax_amount" => 0.0},
+          %{"rate" => 0, "taxable_amount" => 5.0, "tax_amount" => 0.0}
+        ])
+
+      qonto_document_task!(context.tenant, invoice(extracted), txn)
+
+      assert QontoAutomation.preview(tenant(context)).documents == 1
+      assert QontoAutomation.run(tenant(context)) == %{documents: 1, expenses: 1}
+      assert status(context, txn) == :posted
+
+      assert [{"EUR", total, [line]}] = bills_of(context, "18.40")
+      assert Decimal.equal?(total, "18.40")
+      assert Decimal.equal?(line["amount"], "18.40")
+      assert line["description"] =~ "(20.00 USD)"
+    end
+
+    test "a foreign invoice joins the expense already posted for its payment", context do
+      automate!(context, ["approve_documents", "post_expenses"])
+      txn = known_expense!(context, "-18.40")
+      assert %{expenses: 1} = QontoAutomation.run(tenant(context))
+
+      qonto_document_task!(context.tenant, invoice(foreign("USD", 20.0)), txn)
+      assert %{documents: 1} = QontoAutomation.run(tenant(context))
+      assert bills_of(context, "18.40") == []
+      assert count_records(context.tenant.id, Expense) == 1
+    end
+
+    test "a purchase already billed in its currency gets no second bill in euros", context do
+      other = create_bank_txn!(context, "-99.00", "EUR", "expense")
+      {_task, first} = qonto_document_task!(context.tenant, invoice(foreign("USD", 20.0)), other)
+      assert {:ok, %{merged: false}} = api_approve(context, first)
+
+      automate!(context, ["approve_documents"])
+      txn = create_bank_txn!(context, "-18.40", "EUR", "expense")
+      qonto_document_task!(context.tenant, invoice(foreign("USD", 20.0)), txn)
+      assert %{documents: 0} = QontoAutomation.run(tenant(context))
+      assert bills_of(context, "18.40") == []
     end
 
     test "a new vendor's invoice takes the account of its transaction", context do
@@ -2075,6 +2128,29 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
       "tax_amount" => 20.0,
       "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 100.0, "tax_amount" => 20.0}]
     })
+  end
+
+  # Without VAT, as foreign suppliers bill.
+  defp foreign(currency, total) do
+    %{
+      "currency" => currency,
+      "total_amount" => total,
+      "subtotal" => total,
+      "tax_amount" => 0.0,
+      "tax_breakdown" => []
+    }
+  end
+
+  defp bills_of(context, total) do
+    TenantRecords.all(
+      context.tenant.id,
+      from(v in CanonicalVersion,
+        join: b in VendorBill,
+        on: b.id == v.document_id,
+        where: v.latest == true and b.total_amount == ^Decimal.new(total),
+        select: {b.currency, b.total_amount, fragment("?->'lines'", v.payload)}
+      )
+    )
   end
 
   defp account!(context, code) do

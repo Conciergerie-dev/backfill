@@ -709,7 +709,7 @@ defmodule Backfill.Inbox.DocumentApproval do
         task: task,
         upload: upload,
         blob: blob,
-        payload: payload,
+        payload: ExtractedBill.in_debited_euros(payload, tenant.id, upload, vendor),
         vendor: vendor,
         proof: proof,
         actor: actor,

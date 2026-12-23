@@ -21,6 +21,14 @@ defmodule Backfill.Inbox.DocumentApproval.ExtractedBill do
   # A receipt and its invoice rarely carry the same date: payment day versus issue day.
   @match_window_days 7
 
+  # Euros per unit. Outside, the currency was misread or the document is not this payment's.
+  # shortcut: fixed ranges for three currencies, widen when a rate leaves its range.
+  @euro_rates %{
+    "USD" => {Decimal.new("0.75"), Decimal.new("0.97")},
+    "GBP" => {Decimal.new("1.05"), Decimal.new("1.35")},
+    "CHF" => {Decimal.new("1.02"), Decimal.new("1.25")}
+  }
+
   @doc "The proof an extracted document gives, or `:document_type_not_supported`."
   @spec proof(map(), map()) :: {:ok, String.t()} | {:error, :document_type_not_supported}
   def proof(%{"document_type" => "receipt"}, _tenant), do: {:ok, "receipt"}
@@ -86,6 +94,42 @@ defmodule Backfill.Inbox.DocumentApproval.ExtractedBill do
         |> Enum.map(fn {line, n} -> Map.put(line, "line_key", "document-review-line-#{n}") end)
     }
   end
+
+  @doc """
+  The bill in euros, at what the linked transaction debited, when the document is in a foreign
+  currency at a plausible rate. Unchanged otherwise, and when the document shows VAT (a foreign
+  tax must not become deductible) or its purchase already has a bill in that currency.
+  """
+  @spec in_debited_euros(map(), String.t(), map() | nil, map() | nil) :: map()
+  def in_debited_euros(%{"currency" => currency} = bill, tenant_id, upload, vendor)
+      when is_map_key(@euro_rates, currency) do
+    with {:ok, total} <- decimal(bill["total_amount"]),
+         true <- Decimal.positive?(total) and no_vat?(bill["tax_amount"]),
+         {:ok, debited} <- debited_euros(tenant_id, QontoMatch.bank_transaction_id(upload)),
+         true <- plausible_rate?(currency, Decimal.div(debited, total)),
+         [] <- matches(tenant_id, vendor, bill) do
+      amount = Decimal.to_string(debited, :normal)
+      # No VAT to split: one line holds the whole debit, whatever the rates listed at 0 %.
+      charge = Enum.find(bill["lines"], &(&1["line_type"] != "tax"))
+      original = "#{bill["total_amount"]} #{currency}"
+
+      Map.merge(bill, %{
+        "currency" => "EUR",
+        "total_amount" => amount,
+        "subtotal" => amount,
+        "lines" => [
+          Map.merge(charge, %{
+            "amount" => amount,
+            "description" => "#{charge["description"]} (#{original})"
+          })
+        ]
+      })
+    else
+      _unchanged -> bill
+    end
+  end
+
+  def in_debited_euros(bill, _tenant_id, _upload, _vendor), do: bill
 
   defp currency(extracted, tenant) do
     case extracted["currency"] do
@@ -241,6 +285,30 @@ defmodule Backfill.Inbox.DocumentApproval.ExtractedBill do
   @spec bill_proof(VendorBill.t()) :: String.t()
   def bill_proof(%VendorBill{metadata: %{"proof" => proof}}) when is_binary(proof), do: proof
   def bill_proof(_bill), do: "invoice"
+
+  defp no_vat?(nil), do: true
+  defp no_vat?(tax), do: match?({:ok, %Decimal{coef: 0}}, decimal(tax))
+
+  defp debited_euros(_tenant_id, nil), do: :none
+
+  defp debited_euros(tenant_id, transaction_id) do
+    case Repo.one(
+           from(t in BankTransaction,
+             where:
+               t.tenant_id == ^tenant_id and t.id == ^transaction_id and t.currency == "EUR" and
+                 t.amount < 0,
+             select: t.amount
+           )
+         ) do
+      nil -> :none
+      amount -> {:ok, Decimal.abs(amount)}
+    end
+  end
+
+  defp plausible_rate?(currency, rate) do
+    {low, high} = @euro_rates[currency]
+    Decimal.compare(rate, low) != :lt and Decimal.compare(rate, high) != :gt
+  end
 
   defp date(value) when is_binary(value), do: Date.from_iso8601(value)
   defp date(_value), do: :error

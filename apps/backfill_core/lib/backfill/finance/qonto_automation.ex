@@ -5,8 +5,9 @@ defmodule Backfill.Finance.QontoAutomation do
   Fork: validates alone what a Qonto transaction already proves. Two switches in
   `tenant.automation_settings`, off by default, each holding the time it was turned on:
 
-  - `approve_documents`: documents linked to an outflow of their exact amount, fully read,
-    whose expense account the vendor's approved bills or the transaction give;
+  - `approve_documents`: documents linked to an outflow of their exact amount (in a foreign
+    currency: at a plausible rate), fully read, whose expense account the vendor's approved
+    bills or the transaction give;
   - `post_expenses`: outflows whose expense account or matched bill is known.
 
   The hourly run only takes transactions imported after the switch was turned on; the older ones
@@ -246,13 +247,14 @@ defmodule Backfill.Finance.QontoAutomation do
            {:read, DocumentExtractionEvidence.verify(task, upload)},
          {:purchase, {:ok, proof}} <- {:purchase, ExtractedBill.proof(extracted, tenant)},
          bill = ExtractedBill.payload(extracted, proof, tenant),
+         {:read, true} <- {:read, present?(bill["vendor_name"])},
+         {:vendor, {:ok, vendor}} <- {:vendor, vendor(tenant.id, bill["vendor_name"])},
+         bill = ExtractedBill.in_debited_euros(bill, tenant.id, upload, vendor),
          {:amount, {:ok, {kind, _transaction, _target}}} <-
            {:amount, resolve(tenant, upload, bill)},
          {:reconciled, false} <- {:reconciled, kind == :reconciled_expense},
-         {:read, true} <- {:read, present?(bill["vendor_name"])},
          {:vat, true} <- {:vat, bill["metadata"]["vat_to_check"] != true},
          {:date, true} <- {:date, near?(bill["bill_date"], transaction.posted_at)},
-         {:vendor, {:ok, vendor}} <- {:vendor, vendor(tenant.id, bill["vendor_name"])},
          {:account, true} <- {:account, known_account?(tenant.id, vendor, upload)},
          {:vat, true} <- {:vat, vat_decided?(tenant, vendor, bill)} do
       :ready

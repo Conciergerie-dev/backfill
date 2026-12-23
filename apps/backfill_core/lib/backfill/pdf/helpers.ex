@@ -37,19 +37,18 @@ defmodule Backfill.PDF.Helpers do
 
   defp compile_pdf(typst_markup, root_dir, opts) do
     fonts_dir = :backfill_core |> :code.priv_dir() |> Path.join("fonts")
-    embedded_fonts_dir = :typst |> :code.priv_dir() |> Path.join("fonts")
-    fonts = [fonts_dir | Keyword.get(opts, :extra_fonts, [])] ++ [embedded_fonts_dir]
 
-    assets =
-      Enum.map(Keyword.get(opts, :assets, []), fn {key, value} -> {to_string(key), value} end)
+    # Our trusted templates were evaluated already: `eex: false` keeps Typst from
+    # running code found in the resulting document.
+    typst_opts = [
+      eex: false,
+      root_dir: root_dir,
+      extra_fonts: [fonts_dir | Keyword.get(opts, :extra_fonts, [])],
+      assets: Keyword.get(opts, :assets, []),
+      cache_fonts: Keyword.get(opts, :cache_fonts, true)
+    ]
 
-    cache_fonts = Keyword.get(opts, :cache_fonts, true)
-
-    # Typst.render_to_pdf/3 evaluates EEx. Our trusted templates were evaluated
-    # already, so the resulting document must go directly to the compiler.
-    pdf_opts = %Typst.NIF.PdfOptions{standards: []}
-
-    case Typst.NIF.compile_pdf(typst_markup, root_dir, fonts, assets, cache_fonts, pdf_opts) do
+    case Typst.render_to_pdf(typst_markup, [], typst_opts) do
       {:ok, pdf_binary} ->
         {:ok, pdf_binary}
 

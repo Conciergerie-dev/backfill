@@ -2,15 +2,15 @@
   "name": "backfill_admin_assets",
   "private": true,
   "dependencies": {
-    "@alpinejs/csp": "^3.17.5",
+    "@alpinejs/csp": "^3.17.6",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "recharts": "^2.15.4"
   },
   "devDependencies": {
-    "@axe-core/playwright": "^4.12.1",
+    "@axe-core/playwright": "^4.14.1",
     "@playwright/test": "1.65.0",
-    "jsdom": "^25.0.1",
+    "jsdom": "^31.3.0",
     "vite": "~8.3.8",
     "vitest": "^4.1.12"
   },

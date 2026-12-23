@@ -79,7 +79,7 @@ defmodule BackfillCore.MixProject do
       {:time_zone_info, "~> 0.7.14"},
       {:inet_cidr, "~> 1.0.0"},
       # PDF generation
-      {:typst, "~> 0.4.5"},
+      {:typst, "~> 0.4.8"},
       # Spreadsheet parsing (XLSX)
       {:xlsx_reader, "~> 0.8"},
       # OpenTelemetry core

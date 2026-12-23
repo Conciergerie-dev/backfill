@@ -198,6 +198,12 @@ defmodule Backfill.Inbox.DocumentApproval.ExtractedBill do
         join: version in CanonicalVersion,
         on: version.document_id == bill.id and version.latest == true,
         where: bill.tenant_id == ^tenant_id and bill.vendor_id == ^vendor.id,
+        # A bill split over several accounts does not say which one the next purchase takes.
+        where:
+          fragment(
+            "(SELECT count(DISTINCT line->>'account_id') FROM jsonb_path_query(?, '$.lines[*]') line WHERE line->>'line_type' IS DISTINCT FROM 'tax') <= 1",
+            version.payload
+          ),
         order_by: [desc: coalesce(bill.approved_at, bill.inserted_at), desc: bill.id],
         limit: 1,
         select: fragment("?->'lines'->0->>'account_id'", version.payload)

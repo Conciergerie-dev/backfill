@@ -1919,18 +1919,23 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
 
       assert QontoAutomation.run(tenant(context)).documents == 1
 
-      assert [account_id] =
-               TenantRecords.all(
-                 context.tenant.id,
-                 from(v in CanonicalVersion,
-                   join: b in VendorBill,
-                   on: b.id == v.document_id,
-                   where: v.latest == true and b.total_amount == 120,
-                   select: fragment("?->'lines'->0->>'account_id'", v.payload)
-                 )
-               )
+      assert billed_accounts(context, 120) == [travel.id]
+    end
 
-      assert account_id == travel.id
+    test "a bill split over several accounts does not set the vendor's account", context do
+      automate!(context, ["approve_documents"])
+      insurance = account!(context, "616")
+
+      create_and_post_bill!(context, context.vendor, "13.00", "invoice", [
+        {"3.00", insurance.id},
+        {"10.00", context.expense_account.id}
+      ])
+
+      txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+      qonto_document_task!(context.tenant, taxed_invoice(), txn)
+
+      assert QontoAutomation.run(tenant(context)).documents == 1
+      assert billed_accounts(context, 120) == [context.expense_account.id]
     end
 
     test "takes the transactions already here only when asked", context do
@@ -2157,6 +2162,18 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
     head.payload
   end
 
+  defp billed_accounts(context, total) do
+    TenantRecords.all(
+      context.tenant.id,
+      from(v in CanonicalVersion,
+        join: b in VendorBill,
+        on: b.id == v.document_id,
+        where: v.latest == true and b.total_amount == ^total,
+        select: fragment("?->'lines'->0->>'account_id'", v.payload)
+      )
+    )
+  end
+
   defp taxed_invoice do
     invoice(%{
       "total_amount" => 120.0,
@@ -2307,7 +2324,9 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
     vendor
   end
 
-  defp create_and_post_bill!(context, vendor, total, proof) do
+  defp create_and_post_bill!(context, vendor, total, proof, lines \\ nil) do
+    lines = lines || [{total, context.expense_account.id}]
+
     extracted =
       if proof == "receipt" do
         %{
@@ -2335,14 +2354,15 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
           "total_amount" => total,
           "bill_date" => "2026-12-01",
           "metadata" => %{"proof" => proof},
-          "lines" => [
-            %{
-              "line_key" => "line-1",
-              "description" => "OVH",
-              "amount" => total,
-              "account_id" => context.expense_account.id
-            }
-          ]
+          "lines" =>
+            for {{amount, account_id}, index} <- Enum.with_index(lines, 1) do
+              %{
+                "line_key" => "line-#{index}",
+                "description" => "OVH",
+                "amount" => amount,
+                "account_id" => account_id
+              }
+            end
         },
         context.ui_actor,
         %{

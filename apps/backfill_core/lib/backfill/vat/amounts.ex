@@ -23,6 +23,7 @@ defmodule Backfill.Vat.Amounts do
       breakdown: breakdown(List.wrap(extracted["tax_breakdown"])),
       mention: mention(extracted["vat_mention"])
     }
+    |> drop_contradicted_mention()
   end
 
   @spec from_form(map(), String.t()) :: t()
@@ -46,6 +47,7 @@ defmodule Backfill.Vat.Amounts do
       breakdown: breakdown(rates),
       mention: mention(params["vat_mention"])
     }
+    |> drop_contradicted_mention()
   end
 
   defp index_key(index) do
@@ -67,6 +69,15 @@ defmodule Backfill.Vat.Amounts do
 
   defp mention(value) when value in @mentions, do: value
   defp mention(_value), do: "none"
+
+  # The mention may concern a single line (insurance sold with a device): VAT charged wins.
+  defp drop_contradicted_mention(amounts) do
+    charged = [amounts.tax_amount | Enum.map(amounts.breakdown, & &1.tax_amount)]
+
+    if Enum.any?(charged, &(&1 && not Decimal.equal?(&1, 0))),
+      do: %{amounts | mention: "none"},
+      else: amounts
+  end
 
   @doc false
   def decimal(%Decimal{} = value), do: value

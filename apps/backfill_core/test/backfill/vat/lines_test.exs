@@ -90,6 +90,57 @@ defmodule Backfill.Vat.LinesTest do
     end
   end
 
+  describe "a document with a no-VAT mention and VAT charged" do
+    @phone_and_insurance %{
+      "total_amount" => 1658.0,
+      "subtotal" => 1431.5,
+      "tax_amount" => 226.5,
+      "tax_breakdown" => [
+        %{"rate" => 20, "taxable_amount" => 1132.5, "tax_amount" => 226.5},
+        %{"rate" => nil, "taxable_amount" => 299.0, "tax_amount" => 0.0}
+      ],
+      "vat_mention" => "exempt"
+    }
+
+    test "keeps the VAT when only one line is exempt" do
+      result = @phone_and_insurance |> Amounts.from_extraction("invoice") |> build()
+
+      assert line_amounts(result) == ["1431.50", "226.50"]
+      assert result.tax_amount == "226.50"
+      assert result.metadata == %{"vat_mention" => "none", "vat_to_check" => false}
+    end
+
+    test "is to check when the amounts do not add up" do
+      result =
+        @phone_and_insurance
+        |> Map.put("total_amount", 1700.0)
+        |> Amounts.from_extraction("invoice")
+        |> build()
+
+      assert line_amounts(result) == ["1700.00"]
+      assert result.metadata["vat_to_check"] == true
+    end
+
+    test "keeps the VAT from the review form too" do
+      params = %{"total_amount" => "120", "subtotal" => "100", "tax_amount" => "20"}
+
+      result =
+        params |> Map.put("vat_mention", "exempt") |> Amounts.from_form("invoice") |> build()
+
+      assert result.tax_amount == "20.00"
+    end
+
+    test "keeps the mention when the VAT is zero" do
+      amounts =
+        Amounts.from_extraction(
+          %{"total_amount" => 50, "tax_amount" => 0, "vat_mention" => "exempt"},
+          "invoice"
+        )
+
+      assert amounts.mention == "exempt"
+    end
+  end
+
   test "an old extraction without vat fields is one total line to check" do
     result =
       %{"document_type" => "receipt", "receipt_total" => 9.9}

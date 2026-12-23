@@ -235,12 +235,21 @@ defmodule Backfill.Inbound.Finance.VendorBillProvenanceTest do
       create_version =
         TenantRecords.get!(context.tenant.id, CanonicalVersion, first.document_version_id)
 
-      assert {:ok, [first_run]} = Engine.run_for_canonical(create_version)
+      # Fork: only the newest version of a bill posts.
+      assert {:ok, [ok: :skipped_superseded_bill]} = Engine.run_for_canonical(create_version)
+
+      approved_version =
+        TenantRecords.one!(
+          context.tenant.id,
+          where(CanonicalVersion, document_id: ^bill.id, latest: true)
+        )
+
+      assert {:ok, [first_run]} = Engine.run_for_canonical(approved_version)
       assert {:ok, run1} = first_run
       assert run1.journal_entry_id
-      assert {:ok, [ok: :already_processed]} = Engine.run_for_canonical(create_version)
+      assert {:ok, [ok: :already_processed]} = Engine.run_for_canonical(approved_version)
 
-      entries = where(JournalEntry, canonical_document_version_id: ^create_version.id)
+      entries = where(JournalEntry, canonical_document_id: ^bill.id)
       assert TenantRecords.count(context.tenant.id, entries) == 1
 
       draft = process!(context, payload(context), :create, Ecto.UUID.generate())

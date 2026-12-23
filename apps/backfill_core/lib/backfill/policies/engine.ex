@@ -16,6 +16,7 @@ defmodule Backfill.Policies.Engine do
 
   - **Draft JE**: Supersede it (never hit the GL)
   - **Posted JE + auto_post mode**: Create and post reversal, then post new
+    (fork: a vendor bill keeps its entry when the new one would be identical)
   - **Posted JE + require_approval mode**: Create draft reversal + new JE in approval set
   - **Pending reversal**: Supersede draft entries, carry forward original to new approval set
   """
@@ -33,6 +34,7 @@ defmodule Backfill.Policies.Engine do
   alias Backfill.Policies.AppliedVoid
   alias Backfill.Policies.Config
   alias Backfill.Policies.Execution, as: PolicyExecution
+  alias Backfill.Policies.KeptPosting
   alias Backfill.Policies.PaymentLifecycle
   alias Backfill.Policies.Registry
   alias Backfill.Policies.Transition
@@ -570,7 +572,12 @@ defmodule Backfill.Policies.Engine do
     do: %{policy_id: policy_id, status: :skipped, reason: :unapproved_document}
 
   defp format_replay_result(policy_id, {:ok, reason})
-       when reason in [:skipped_superseded_payment, :skipped_payment_not_completed],
+       when reason in [
+              :skipped_superseded_payment,
+              :skipped_payment_not_completed,
+              :skipped_superseded_bill,
+              :posting_unchanged
+            ],
        do: %{policy_id: policy_id, status: :skipped, reason: reason}
 
   defp format_replay_result(policy_id, {:ok, run}),
@@ -716,9 +723,41 @@ defmodule Backfill.Policies.Engine do
         {:ok, :skipped_unapproved}
 
       true ->
-        with :ok <- apply_preceding_voids(current) do
-          transition_policy_run(current, policy_meta, posting_mode, tenant_id, force?, opts)
-        end
+        post_or_keep(current, policy_meta, posting_mode, tenant, force?, opts)
+    end
+  end
+
+  defp post_or_keep(current, policy_meta, posting_mode, tenant, force?, opts) do
+    keepable? = not force? and KeptPosting.applies?(current, posting_mode)
+
+    if keepable? and newer_version?(current) do
+      {:ok, :skipped_superseded_bill}
+    else
+      with :ok <- apply_preceding_voids(current),
+           false <- keepable? and posting_unchanged?(current, policy_meta, tenant) do
+        transition_policy_run(current, policy_meta, posting_mode, tenant.id, force?, opts)
+      else
+        true -> {:ok, :posting_unchanged}
+        {:error, _reason} = error -> error
+      end
+    end
+  end
+
+  # The newest version kept an entry posted by an older one, so its own postings cannot tell
+  # that it already ran: any older bill version is out of date.
+  defp newer_version?(version) do
+    Repo.with_tenant(version.tenant_id, fn -> Repo.exists?(later_versions(version)) end)
+  end
+
+  defp posting_unchanged?(version, policy_meta, tenant) do
+    with nil <- find_existing_run_for_version(policy_meta.id, version.id, tenant.id),
+         [%{status: :completed} = run] <-
+           find_active_runs_for_document(policy_meta.id, version.document_id, tenant.id),
+         %{status: :posted} = entry <- load_journal_entry(run.journal_entry_id, tenant.id) do
+      entry = Ash.load!(entry, [:lines], tenant: tenant.id)
+      KeptPosting.same?(version, policy_meta, tenant, run, entry)
+    else
+      _other -> false
     end
   end
 

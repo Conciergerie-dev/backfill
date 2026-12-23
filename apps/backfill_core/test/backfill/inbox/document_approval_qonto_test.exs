@@ -1895,6 +1895,82 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
       assert QontoAutomation.preview(tenant(context)).documents_left == [amount: 1]
     end
 
+    @tag sandbox_isolation: "REPEATABLE READ"
+    test "a bill posted, approved then paid keeps its single journal entry", context do
+      bill = post_draft_bill!(context)
+      assert [%{status: :posted} = entry] = entries(context, bill.id)
+
+      automate!(context, ["approve_documents", "post_expenses"])
+      assert QontoAutomation.run(tenant(context), existing: true) == %{documents: 0, expenses: 1}
+      drain_policies()
+
+      assert [%{id: id, status: :posted}] = entries(context, bill.id)
+      assert id == entry.id
+
+      assert [payment] = TenantRecords.all(context.tenant.id, from(p in BillPayment))
+      assert [%{status: :posted}] = entries(context, payment.id)
+    end
+
+    @tag sandbox_isolation: "REPEATABLE READ"
+    test "a corrected amount still reverses and replaces the bill's entry", context do
+      bill = post_draft_bill!(context)
+      [original] = entries(context, bill.id)
+
+      change_total!(context, bill, "90.00")
+      drain_policies()
+
+      entries = entries(context, bill.id)
+      assert length(entries) == 3
+      assert Enum.find(entries, &(&1.id == original.id)).status == :reversed
+      assert [_reversal] = Enum.filter(entries, &(&1.reverses_entry_id == original.id))
+    end
+
+    @tag sandbox_isolation: "REPEATABLE READ"
+    test "voiding a bill whose entry was kept still reverses it", context do
+      bill = post_draft_bill!(context)
+      [original] = entries(context, bill.id)
+
+      assert {:ok, _bill} = bill_action(context, bill, :post)
+      drain_policies()
+      assert [%{status: :posted}] = entries(context, bill.id)
+
+      assert {:ok, _bill} = bill_action(context, bill, :void)
+      drain_policies()
+
+      assert [%{status: :reversed}, %{status: :posted, reverses_entry_id: reversed_id}] =
+               Enum.sort_by(entries(context, bill.id), &(&1.reverses_entry_id != nil))
+
+      assert reversed_id == original.id
+    end
+
+    @tag sandbox_isolation: "REPEATABLE READ"
+    test "a bill version that runs after a newer one posts nothing", context do
+      bill = post_draft_bill!(context)
+      original = head_payload(context, bill)
+      change_total!(context, bill, "90.00")
+      update_bill!(context, bill, original)
+
+      versions =
+        TenantRecords.all(
+          context.tenant.id,
+          from(v in CanonicalVersion,
+            where: v.document_id == ^bill.id,
+            order_by: [desc: v.version_sequence]
+          )
+        )
+
+      for version <- versions do
+        assert :ok =
+                 perform_job(RunPoliciesWorker, %{
+                   version_id: version.id,
+                   tenant_id: context.tenant.id,
+                   mutation_id: version.mutation_id
+                 })
+      end
+
+      assert [%{status: :posted}] = entries(context, bill.id)
+    end
+
     test "its identity cannot approve once the switch is off", context do
       txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
       {_task, upload} = qonto_document_task!(context.tenant, taxed_invoice(), txn)
@@ -1907,6 +1983,89 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
                  api_request(context.client, "off")
                )
     end
+  end
+
+  defp post_draft_bill!(context) do
+    automate!(context, ["approve_documents"])
+    txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+    qonto_document_task!(context.tenant, taxed_invoice(), txn)
+    assert QontoAutomation.run(tenant(context)) == %{documents: 1, expenses: 0}
+    drain_policies()
+
+    bill_id = reload(context, txn).metadata["matched_vendor_bill_id"]
+    Procurement.get_canonical_vendor_bill!(bill_id, tenant: context.tenant.id)
+  end
+
+  defp drain_policies,
+    do: assert(%{failure: 0} = Oban.drain_queue(queue: :policy_dispatch, with_safety: false))
+
+  defp entries(context, document_id) do
+    TenantRecords.all(
+      context.tenant.id,
+      from(e in JournalEntry, where: e.canonical_document_id == ^document_id)
+    )
+  end
+
+  defp bill_action(context, bill, action, payload \\ nil) do
+    current = Procurement.get_canonical_vendor_bill!(bill.id, tenant: context.tenant.id)
+    key = "test-#{action}-#{System.unique_integer([:positive])}"
+
+    VendorBillWorkflow.process(context.tenant, payload || current,
+      actor: context.ui_actor,
+      actor_provenance: [
+        surface: :ui,
+        action: action,
+        target_document_id: bill.id,
+        idempotency_key: key,
+        idempotency_scope: "vendor_bill:ui:lifecycle",
+        executor_id: "test/bill"
+      ],
+      quarantine?: false,
+      reactor_async?: false,
+      workflow_tracking?: false
+    )
+  end
+
+  defp change_total!(context, bill, total) do
+    update_bill!(
+      context,
+      bill,
+      Map.merge(head_payload(context, bill), %{
+        "total_amount" => total,
+        "subtotal" => total,
+        "tax_amount" => "0.00",
+        "amount_remaining" => total,
+        "lines" => [
+          %{
+            "line_key" => "line-1",
+            "description" => "OVH",
+            "amount" => total,
+            "account_id" => context.expense_account.id
+          }
+        ]
+      })
+    )
+  end
+
+  defp update_bill!(context, bill, payload) do
+    identity = %{
+      "bill_id" => bill.source_id,
+      "source_id" => bill.source_id,
+      "source_system" => bill.source_system,
+      "connection_id" => bill.connection_id
+    }
+
+    assert {:ok, _result} = bill_action(context, bill, :update, Map.merge(payload, identity))
+  end
+
+  defp head_payload(context, bill) do
+    [head] =
+      TenantRecords.all(
+        context.tenant.id,
+        from(v in CanonicalVersion, where: v.document_id == ^bill.id and v.latest)
+      )
+
+    head.payload
   end
 
   defp taxed_invoice do

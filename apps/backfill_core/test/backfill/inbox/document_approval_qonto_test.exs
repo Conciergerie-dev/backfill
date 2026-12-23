@@ -1965,6 +1965,42 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
     end
 
     @tag sandbox_isolation: "REPEATABLE READ"
+    test "paying a bill approved under review posts the entry left in draft", context do
+      automate!(context, ["approve_documents"])
+      txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+      qonto_document_task!(context.tenant, taxed_invoice(), txn)
+      assert QontoAutomation.run(tenant(context)) == %{documents: 1, expenses: 0}
+
+      set_approval_settings(context.tenant.id, %{"vendor_bill" => true})
+      drain_policies()
+      bill_id = reload(context, txn).metadata["matched_vendor_bill_id"]
+      bill = Procurement.get_canonical_vendor_bill!(bill_id, tenant: context.tenant.id)
+      assert entries(context, bill.id) == []
+
+      assert {:ok, _bill} = bill_action(context, bill, :submit)
+      assert {:ok, _bill} = bill_action(context, bill, :approve)
+      drain_policies()
+      assert [%{status: :draft} = draft] = entries(context, bill.id)
+
+      set_approval_settings(context.tenant.id, %{"vendor_bill" => false})
+      automate!(context, ["approve_documents", "post_expenses"])
+      assert QontoAutomation.run(tenant(context), existing: true) == %{documents: 0, expenses: 1}
+      drain_policies()
+
+      entries = entries(context, bill.id)
+
+      assert [%{reverses_entry_id: nil, memo: "Bill from OVH"}] =
+               Enum.filter(entries, &(&1.status == :posted))
+
+      assert [%{status: :superseded}] = Enum.filter(entries, &(&1.id == draft.id))
+      assert length(entries) == 2
+
+      assert [payment] = TenantRecords.all(context.tenant.id, from(p in BillPayment))
+      assert [%{status: :posted, memo: memo}] = entries(context, payment.id)
+      assert memo =~ ~r/ to OVH$/
+    end
+
+    @tag sandbox_isolation: "REPEATABLE READ"
     test "a corrected amount still reverses and replaces the bill's entry", context do
       bill = post_draft_bill!(context)
       [original] = entries(context, bill.id)

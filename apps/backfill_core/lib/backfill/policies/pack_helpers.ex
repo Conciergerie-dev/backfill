@@ -11,6 +11,7 @@ defmodule Backfill.Policies.PackHelpers do
 
   alias Backfill.Connectors.Shared.LineNormalization
   alias Backfill.Policies.Error.{BalanceError, ConfigError, ValidationError}
+  alias Backfill.Resources.Finance.Vendor
   alias Decimal, as: D
 
   # ── Decimal conversion ──────────────────────────────────────────────
@@ -133,6 +134,27 @@ defmodule Backfill.Policies.PackHelpers do
         canonical_version: Map.take(canonical_version, [:id, :total_amount, :currency])
       }
   end
+
+  # ── Vendor name ────────────────────────────────────────────────────
+
+  @doc "Fork: documents entered in Backfill keep the vendor's id, not its name."
+  def vendor_name(%{payload: payload} = canonical_version) do
+    get_in(payload, ["vendor", "name"]) || payload["vendor_name"] ||
+      stored_vendor_name(Map.get(canonical_version, :tenant_id), payload["vendor_id"]) ||
+      "Unknown Vendor"
+  end
+
+  defp stored_vendor_name(tenant_id, vendor_id) when is_binary(tenant_id) do
+    with {:ok, id} <- Ecto.UUID.cast(vendor_id),
+         {:ok, %{name: name}} <-
+           Ash.get(Vendor, id, tenant: tenant_id, authorize?: false, not_found_error?: false) do
+      name
+    else
+      _missing -> nil
+    end
+  end
+
+  defp stored_vendor_name(_tenant_id, _vendor_id), do: nil
 
   # ── Entry date resolution ──────────────────────────────────────────
 

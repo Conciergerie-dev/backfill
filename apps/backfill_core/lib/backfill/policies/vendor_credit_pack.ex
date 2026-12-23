@@ -48,10 +48,7 @@ defmodule Backfill.Policies.VendorCreditPack do
   end
 
   defp build_journal_entry(canonical_version, _account_map) do
-    vendor_name =
-      get_in(canonical_version.payload, ["vendor", "name"]) ||
-        get_in(canonical_version.payload, ["vendor_name"]) ||
-        "Unknown Vendor"
+    vendor_name = vendor_name(canonical_version)
 
     {:ok,
      %{

@@ -138,10 +138,13 @@ defmodule Backfill.Policies.PackHelpers do
   # ── Vendor name ────────────────────────────────────────────────────
 
   @doc "Fork: documents entered in Backfill keep the vendor's id, not its name."
-  def vendor_name(%{payload: payload} = canonical_version) do
+  def vendor_name(canonical_version),
+    do: known_vendor_name(canonical_version) || "Unknown Vendor"
+
+  @doc "Fork: the vendor's name, or nil when the document has none."
+  def known_vendor_name(%{payload: payload} = canonical_version) do
     get_in(payload, ["vendor", "name"]) || payload["vendor_name"] ||
-      stored_vendor_name(Map.get(canonical_version, :tenant_id), payload["vendor_id"]) ||
-      "Unknown Vendor"
+      stored_vendor_name(Map.get(canonical_version, :tenant_id), payload["vendor_id"])
   end
 
   defp stored_vendor_name(tenant_id, vendor_id) when is_binary(tenant_id) do

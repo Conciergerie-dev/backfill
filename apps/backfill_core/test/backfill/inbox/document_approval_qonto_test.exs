@@ -1797,7 +1797,8 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
     end
 
     @tag sandbox_isolation: "REPEATABLE READ"
-    test "splits the VAT of the rule, even set after it recognized the transaction", context do
+    test "takes the VAT and the vendor of the rule, even set after it recognized the transaction",
+         context do
       {:ok, rule} =
         Banking.create_bank_transaction_rule(
           %{
@@ -1813,7 +1814,11 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
       txn = create_bank_txn!(context, "-78.00", "EUR", "expense")
       assert %{"rule_id" => _} = txn.metadata["matched_rule"]
 
-      Banking.update_bank_transaction_rule!(rule, %{vat_rate: Decimal.new(20)},
+      vendor = create_vendor!(context, "OVH Groupe")
+
+      Banking.update_bank_transaction_rule!(
+        rule,
+        %{vat_rate: Decimal.new(20), vendor_id: vendor.id},
         tenant: context.tenant.id,
         authorize?: false
       )
@@ -1827,7 +1832,13 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
 
       [expense] = TenantRecords.all(context.tenant.id, from(e in Expense))
       assert Decimal.equal?(expense.amount, "78.00")
+      assert expense.vendor_id == vendor.id
+
+      assert Banking.get_bank_transaction!(txn.id, tenant: context.tenant.id).vendor_id ==
+               vendor.id
+
       assert [entry] = entries(context, expense.id)
+      assert entry.memo =~ "(OVH Groupe)"
 
       assert debits(context, entry) == %{
                context.expense_account.id => "65.00",

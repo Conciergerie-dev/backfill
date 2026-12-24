@@ -522,6 +522,52 @@ defmodule BackfillWeb.BankAccountsLiveTest do
       assert html =~ "Bank" or html =~ "transaction"
     end
 
+    test "shows and searches the transfer's reference, and what Qonto noted", context do
+      %{conn: conn, tenant: tenant, bank_account: bank_account} = context
+
+      [salary, _current_account] =
+        for {reference, qonto} <- [
+              {"Rémunération mars",
+               %{"note" => "Gérance", "vatAmountCents" => 1300, "vatRate" => -1}},
+              {"Compte courant", nil}
+            ] do
+          Banking.create_bank_transaction!(
+            %{
+              tenant_id: tenant.id,
+              bank_account_id: bank_account.id,
+              source_system: "test",
+              source_id: "txn-#{System.unique_integer([:positive])}",
+              posted_at: DateTime.utc_now(),
+              amount: Decimal.new("-50.00"),
+              currency: bank_account.currency,
+              description: "Nicolas",
+              reference_number: reference,
+              transaction_type: "other",
+              metadata: if(qonto, do: %{"qonto" => qonto}, else: %{})
+            },
+            tenant: tenant.id
+          )
+        end
+
+      {:ok, view, html} = live_account(conn, bank_account)
+      assert html =~ "Rémunération mars"
+      assert html =~ "Compte courant"
+
+      html = render_hook(view, "search_transactions", %{"search" => "compte courant"})
+      assert html =~ "Compte courant"
+      refute html =~ "Rémunération mars"
+
+      assert render_hook(view, "search_transactions", %{"search" => "gérance"}) =~
+               "Rémunération mars"
+
+      {:ok, _view, html} =
+        live(conn, ~p"/banking/#{bank_account.id}/transactions/#{salary.id}")
+
+      assert html =~ "Gérance"
+      assert html =~ "$13.00"
+      refute html =~ "-1%"
+    end
+
     test "clears filters", %{conn: conn, bank_account: bank_account} do
       {:ok, view, _html} = live_account(conn, bank_account)
 

@@ -362,6 +362,13 @@ defmodule BackfillWeb.BankAccountsLive.Components do
           <.icon name="hero-paper-clip" class="size-4 text-base-content/60" />
         </span>
       </div>
+      <div
+        :if={@txn.reference_number}
+        class="text-xs text-base-content/60 truncate max-w-[250px]"
+        title={@txn.reference_number}
+      >
+        {@txn.reference_number}
+      </div>
     </td>
 
     <%!-- Amount --%>
@@ -644,6 +651,13 @@ defmodule BackfillWeb.BankAccountsLive.Components do
             <dd class="font-medium">{@transaction.merchant_name}</dd>
           </div>
         <% end %>
+        <div
+          :for={{label, value} <- bank_details(@transaction)}
+          class="col-span-2"
+        >
+          <dt class="text-base-content/60">{label}</dt>
+          <dd class="font-medium break-words">{value}</dd>
+        </div>
       </dl>
 
       <% linked = linked_record_links(@transaction) %>
@@ -665,6 +679,28 @@ defmodule BackfillWeb.BankAccountsLive.Components do
     </div>
     """
   end
+
+  # Fork: what Qonto says about the transaction beyond its label.
+  defp bank_details(transaction) do
+    qonto = (transaction.metadata || %{})["qonto"] || %{}
+
+    Enum.reject(
+      [
+        {"Reference", transaction.reference_number},
+        {"Qonto Note", qonto["note"]},
+        {"Qonto VAT", qonto_vat(qonto, transaction.currency)}
+      ],
+      fn {_label, value} -> value in [nil, ""] end
+    )
+  end
+
+  defp qonto_vat(%{"vatAmountCents" => cents} = qonto, currency) when is_integer(cents) do
+    amount = cents |> Decimal.new() |> Decimal.div(100) |> format_currency(currency)
+    # Qonto says -1 for several rates or one it does not know.
+    if qonto["vatRate"] in [nil, -1, -1.0], do: amount, else: "#{amount} (#{qonto["vatRate"]}%)"
+  end
+
+  defp qonto_vat(_qonto, _currency), do: nil
 
   defp linked_record_links(transaction) do
     case linked_document_link(transaction) do

@@ -253,6 +253,8 @@ defmodule BackfillWeb.BankAccountsLive.Data do
         [
           txn.merchant_name,
           txn.description,
+          txn.reference_number,
+          get_in(txn.metadata || %{}, ["qonto", "note"]),
           txn.category,
           txn.expense_account_code,
           txn.revenue_account_code

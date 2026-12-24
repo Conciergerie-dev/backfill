@@ -50,6 +50,7 @@ defmodule BackfillWeb.BankAccountsLive.ComponentsTest do
           inserted_at: ~U[2026-01-15 12:00:00Z],
           updated_at: ~U[2026-01-15 12:00:00Z],
           merchant_name: "Merchant",
+          reference_number: nil,
           transaction_type: type,
           metadata: %{}
         }
@@ -83,6 +84,7 @@ defmodule BackfillWeb.BankAccountsLive.ComponentsTest do
         inserted_at: ~U[2026-01-15 12:00:00Z],
         updated_at: ~U[2026-01-15 12:00:00Z],
         merchant_name: "Wire Bank",
+        reference_number: nil,
         metadata: %{}
       }
 

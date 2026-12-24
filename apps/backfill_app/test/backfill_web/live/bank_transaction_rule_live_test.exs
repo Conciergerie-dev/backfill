@@ -213,6 +213,48 @@ defmodule BackfillWeb.BankTransactionRuleLiveTest do
     end
   end
 
+  describe "vendor" do
+    test "is saved, shown again and dropped with the expense type", %{conn: conn, tenant: tenant} do
+      vendor =
+        Ash.create!(
+          Backfill.Resources.Finance.Vendor,
+          %{
+            tenant_id: tenant.id,
+            source_system: "test",
+            source_id: "scaleway",
+            name: "Scaleway SAS"
+          },
+          tenant: tenant.id
+        )
+
+      {:ok, view, _html} = live(conn, ~p"/banking/rules/new")
+      send(view.pid, {"vendor_selected", %{id: vendor.id, name: vendor.name}})
+      render(view)
+
+      view
+      |> form("form", %{"rule" => %{"name" => "Scaleway", "merchant_pattern" => "SCALEWAY"}})
+      |> render_submit()
+
+      assert {:ok, [rule]} = Banking.list_bank_transaction_rules(tenant: tenant.id)
+      assert rule.vendor_id == vendor.id
+
+      {:ok, _view, html} = live(conn, ~p"/banking/rules")
+      assert html =~ "Scaleway SAS"
+
+      {:ok, view, _html} = live(conn, ~p"/banking/rules/#{rule.id}/edit")
+      assert has_element?(view, "input[name='rule[vendor_id]'][value='#{vendor.id}']")
+
+      view
+      |> form("form", %{"rule" => %{"transaction_type" => "transfer_out"}})
+      |> render_change()
+
+      refute has_element?(view, "#vendor-select")
+      view |> form("form") |> render_submit()
+
+      assert {:ok, [%{vendor_id: nil}]} = Banking.list_bank_transaction_rules(tenant: tenant.id)
+    end
+  end
+
   describe "rule accounts by transaction type" do
     setup %{tenant: tenant} do
       {:ok, partner} =

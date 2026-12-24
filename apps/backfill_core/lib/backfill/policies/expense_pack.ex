@@ -180,17 +180,16 @@ defmodule Backfill.Policies.ExpensePack do
           entry_date(canonical_version)
       end
 
-    vendor_name =
-      get_in(canonical_version.payload, ["vendor_name"]) ||
-        "Unknown Vendor"
-
+    vendor_name = known_vendor_name(canonical_version)
     category = get_in(canonical_version.payload, ["category"]) || "Expense"
     description = get_in(canonical_version.payload, ["description"])
 
     memo =
-      case description do
-        nil -> "#{category} - #{vendor_name}"
-        desc -> "#{category} - #{desc} (#{vendor_name})"
+      case {description, vendor_name} do
+        {nil, nil} -> category
+        {nil, vendor} -> "#{category} - #{vendor}"
+        {desc, nil} -> "#{category} - #{desc}"
+        {desc, vendor} -> "#{category} - #{desc} (#{vendor})"
       end
 
     {:ok,

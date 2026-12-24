@@ -85,6 +85,10 @@ defmodule Backfill.Resources.Finance.BankTransactionRule do
       description: "Fork: VAT rate (%) included in the amount, split when the expense is posted"
     )
 
+    attribute(:vendor_id, :uuid,
+      description: "Fork: vendor given to the expense when it is posted"
+    )
+
     # Audit
     attribute(:match_count, :integer, default: 0)
     attribute(:last_matched_at, :utc_datetime_usec)
@@ -127,6 +131,12 @@ defmodule Backfill.Resources.Finance.BankTransactionRule do
       source_attribute(:transfer_account_id)
       allow_nil?(true)
     end
+
+    belongs_to :vendor, Backfill.Resources.Finance.Vendor do
+      attribute_type(:uuid)
+      source_attribute(:vendor_id)
+      allow_nil?(true)
+    end
   end
 
   actions do
@@ -154,7 +164,8 @@ defmodule Backfill.Resources.Finance.BankTransactionRule do
         :transfer_account_id,
         :transfer_account_code,
         :category,
-        :vat_rate
+        :vat_rate,
+        :vendor_id
       ])
 
       change(&enqueue_pending_evaluation/2)
@@ -182,7 +193,8 @@ defmodule Backfill.Resources.Finance.BankTransactionRule do
         :transfer_account_id,
         :transfer_account_code,
         :category,
-        :vat_rate
+        :vat_rate,
+        :vendor_id
       ])
 
       change(&enqueue_pending_evaluation/2)

@@ -27,7 +27,9 @@ defmodule BackfillWeb.BankAccountsLive.DataTest do
         revenue_account_id: nil,
         revenue_account_code: nil,
         transfer_account_id: nil,
-        transfer_account_code: nil
+        transfer_account_code: nil,
+        reference_number: nil,
+        metadata: %{}
       },
       overrides
     )

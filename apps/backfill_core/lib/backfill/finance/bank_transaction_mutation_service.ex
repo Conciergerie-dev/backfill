@@ -929,7 +929,9 @@ defmodule Backfill.Finance.BankTransactionMutationService do
              tenant.id,
              [bank_account.gl_account_id, categorization["expense_account_id"]]
            ),
-         lines = rule_vat_lines(transaction, categorization, tenant),
+         rule = matched_rule(transaction, tenant.id),
+         categorization = put_rule_vendor(categorization, rule),
+         lines = rule_vat_lines(transaction, categorization, rule),
          :ok <- require_vat_deduction(tenant, lines),
          {:ok, connection_id} <- ConnectionDefaults.api_connection_id(tenant) do
       source_id = posting_source_id(transaction, "expense")
@@ -974,42 +976,47 @@ defmodule Backfill.Finance.BankTransactionMutationService do
     end
   end
 
-  # Fork: the rate is read from the rule when posting, so that setting it also covers the
-  # transactions the rule already recognized.
-  defp rule_vat_lines(transaction, categorization, tenant) do
-    with id when is_binary(id) <- get_in(transaction.metadata || %{}, ["matched_rule", "rule_id"]),
-         %Decimal{} = rate <- rule_vat_rate(tenant.id, id) do
-      transaction.amount
-      |> Lines.from_gross(
-        rate,
-        transaction.currency,
-        transaction.description || categorization["category"] || "Expense"
-      )
-      |> Enum.map(fn
-        %{"line_type" => "tax"} = line ->
-          Map.put(line, "line_key", "tax")
-
-        line ->
-          Map.merge(line, %{
-            "line_key" => "charge",
-            "expense_account_id" => categorization["expense_account_id"]
-          })
+  # Fork: the VAT rate and the vendor are read from the rule when posting, so that setting
+  # them also covers the transactions the rule already recognized.
+  defp matched_rule(transaction, tenant_id) do
+    with id when is_binary(id) <- get_in(transaction.metadata || %{}, ["matched_rule", "rule_id"]) do
+      Repo.with_tenant(tenant_id, fn ->
+        Repo.one(
+          from(r in BankTransactionRule,
+            where: r.tenant_id == ^tenant_id and r.id == ^id,
+            select: map(r, [:vat_rate, :vendor_id])
+          )
+        )
       end)
-    else
-      _no_rate -> []
     end
   end
 
-  defp rule_vat_rate(tenant_id, rule_id) do
-    Repo.with_tenant(tenant_id, fn ->
-      Repo.one(
-        from(r in BankTransactionRule,
-          where: r.tenant_id == ^tenant_id and r.id == ^rule_id,
-          select: r.vat_rate
-        )
-      )
+  defp put_rule_vendor(%{"vendor_id" => nil} = categorization, %{vendor_id: id})
+       when is_binary(id),
+       do: %{categorization | "vendor_id" => id}
+
+  defp put_rule_vendor(categorization, _rule), do: categorization
+
+  defp rule_vat_lines(transaction, categorization, %{vat_rate: %Decimal{} = rate}) do
+    transaction.amount
+    |> Lines.from_gross(
+      rate,
+      transaction.currency,
+      transaction.description || categorization["category"] || "Expense"
+    )
+    |> Enum.map(fn
+      %{"line_type" => "tax"} = line ->
+        Map.put(line, "line_key", "tax")
+
+      line ->
+        Map.merge(line, %{
+          "line_key" => "charge",
+          "expense_account_id" => categorization["expense_account_id"]
+        })
     end)
   end
+
+  defp rule_vat_lines(_transaction, _categorization, _rule), do: []
 
   defp require_vat_deduction(tenant, lines) do
     if Accounts.deduction_missing?(tenant, lines),

@@ -42,6 +42,8 @@ defmodule BackfillWeb.BankTransactionRuleLive do
         |> assign(:selected_revenue_account_id, nil)
         |> assign(:transfer_account_options, [])
         |> assign(:selected_transfer_account_id, nil)
+        |> assign(:vendor_options, [])
+        |> assign(:selected_vendor_id, nil)
         |> assign(:editing_rule, nil)
         |> assign(:form, nil)
         |> assign(:submitting, false)
@@ -76,6 +78,7 @@ defmodule BackfillWeb.BankTransactionRuleLive do
           |> assign(:selected_expense_account_id, nil)
           |> assign(:selected_revenue_account_id, nil)
           |> assign(:selected_transfer_account_id, nil)
+          |> assign(:selected_vendor_id, nil)
 
         :edit ->
           load_rule_for_edit(socket, params["id"])
@@ -100,6 +103,8 @@ defmodule BackfillWeb.BankTransactionRuleLive do
             selected_revenue_account_id={@selected_revenue_account_id}
             transfer_account_options={@transfer_account_options}
             selected_transfer_account_id={@selected_transfer_account_id}
+            vendor_options={@vendor_options}
+            selected_vendor_id={@selected_vendor_id}
             submitting={@submitting}
             live_action={@live_action}
           />
@@ -197,6 +202,9 @@ defmodule BackfillWeb.BankTransactionRuleLive do
                     <span :if={rule.vat_rate} class="text-xs text-base-content/60">
                       &middot; VAT {format_rate(rule.vat_rate)}%
                     </span>
+                    <span :if={rule.vendor} class="text-xs text-base-content/60">
+                      &middot; {rule.vendor.name}
+                    </span>
                     <%= if rule.revenue_account do %>
                       <span class="text-base-content/30"> &rarr; </span>
                       <span class="text-xs text-base-content/60">
@@ -283,6 +291,8 @@ defmodule BackfillWeb.BankTransactionRuleLive do
   attr(:selected_revenue_account_id, :string, default: nil)
   attr(:transfer_account_options, :list, default: [])
   attr(:selected_transfer_account_id, :string, default: nil)
+  attr(:vendor_options, :list, default: [])
+  attr(:selected_vendor_id, :string, default: nil)
   attr(:submitting, :boolean, default: false)
   attr(:live_action, :atom, required: true)
 
@@ -482,6 +492,20 @@ defmodule BackfillWeb.BankTransactionRuleLive do
                   Split from the expense when it is posted, including transactions already matched and still pending
                 </p>
               </div>
+              <div>
+                <label class="block text-sm font-medium text-base-content/70 mb-1">
+                  Vendor (Optional)
+                </label>
+                <.live_component
+                  module={SearchableSelect}
+                  id="vendor-select"
+                  name="rule[vendor_id]"
+                  value={@selected_vendor_id}
+                  options={@vendor_options}
+                  placeholder="Search vendors..."
+                  on_select="vendor_selected"
+                />
+              </div>
             <% end %>
 
             <%= if @form[:transaction_type].value in ["transfer_in", "transfer_out", "credit_card_payment"] do %>
@@ -577,6 +601,11 @@ defmodule BackfillWeb.BankTransactionRuleLive do
   def handle_info({"transfer_account_selected", %{id: id}}, socket) do
     account_id = if id == "", do: nil, else: id
     {:noreply, assign(socket, :selected_transfer_account_id, account_id)}
+  end
+
+  @impl true
+  def handle_info({"vendor_selected", %{id: id}}, socket) do
+    {:noreply, assign(socket, :selected_vendor_id, if(id != "", do: id))}
   end
 
   @impl true
@@ -691,7 +720,7 @@ defmodule BackfillWeb.BankTransactionRuleLive do
       case Banking.list_bank_transaction_rules(tenant: tenant.id) do
         {:ok, rules} ->
           rules
-          |> Ash.load!([:expense_account, :revenue_account, :transfer_account],
+          |> Ash.load!([:expense_account, :revenue_account, :transfer_account, :vendor],
             tenant: tenant.id
           )
           |> Enum.sort_by(& &1.priority, :desc)
@@ -751,10 +780,21 @@ defmodule BackfillWeb.BankTransactionRuleLive do
       end)
 
     socket
+    |> assign(:vendor_options, vendor_options(tenant))
     |> assign(:transfer_account_options, transfer_options)
     |> assign(:bank_accounts, bank_accounts)
     |> assign(:expense_account_groups, expense_groups)
     |> assign(:revenue_account_groups, revenue_groups)
+  end
+
+  defp vendor_options(tenant) do
+    case Ledger.list_canonical_vendors(tenant: tenant.id) do
+      {:ok, vendors} ->
+        vendors |> Enum.map(&%{id: &1.id, name: &1.name}) |> Enum.sort_by(& &1.name)
+
+      {:error, _} ->
+        []
+    end
   end
 
   defp load_rule_for_edit(socket, rule_id) do
@@ -785,6 +825,7 @@ defmodule BackfillWeb.BankTransactionRuleLive do
         |> assign(:selected_expense_account_id, rule.expense_account_id)
         |> assign(:selected_revenue_account_id, rule.revenue_account_id)
         |> assign(:selected_transfer_account_id, rule.transfer_account_id)
+        |> assign(:selected_vendor_id, rule.vendor_id)
 
       {:error, _} ->
         socket
@@ -807,7 +848,8 @@ defmodule BackfillWeb.BankTransactionRuleLive do
         max_amount: parse_decimal(params["max_amount"]),
         transaction_type: params["transaction_type"],
         category: if(params["category"] != "", do: params["category"]),
-        vat_rate: vat_rate(params)
+        vat_rate: vat_rate(params),
+        vendor_id: vendor_id(params)
       }
       |> Map.merge(account_attrs(params))
 
@@ -827,7 +869,8 @@ defmodule BackfillWeb.BankTransactionRuleLive do
         max_amount: parse_decimal(params["max_amount"]),
         transaction_type: params["transaction_type"],
         category: if(params["category"] != "", do: params["category"]),
-        vat_rate: vat_rate(params)
+        vat_rate: vat_rate(params),
+        vendor_id: vendor_id(params)
       }
       |> Map.merge(account_attrs(params))
 
@@ -869,6 +912,12 @@ defmodule BackfillWeb.BankTransactionRuleLive do
        do: parse_decimal(params["vat_rate"])
 
   defp vat_rate(_params), do: nil
+
+  defp vendor_id(%{"transaction_type" => type, "vendor_id" => id})
+       when type in ["expense", "bank_fee", "refund"] and id != "",
+       do: id
+
+  defp vendor_id(_params), do: nil
 
   defp default_form_data do
     %{

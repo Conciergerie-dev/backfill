@@ -72,6 +72,15 @@ defmodule Backfill.Policies.ExpensePackTest do
       {:ok, tenant: tenant, expense_account: expense_account, cash_account: cash_account}
     end
 
+    test "leaves the vendor out of the memo when there is none", context do
+      version =
+        version_fixture(%{payload: %{"expense_id" => "exp_1", "description" => "BUSITEL"}})
+
+      config = config_with_accounts(context.expense_account.id, context.cash_account.id)
+
+      assert {:ok, %{entry: %{memo: "Expense - BUSITEL"}}} = ExpensePack.execute(version, config)
+    end
+
     test "transforms expense into balanced journal entry using account_id", %{
       expense_account: expense_account,
       cash_account: cash_account

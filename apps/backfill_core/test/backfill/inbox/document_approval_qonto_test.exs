@@ -2137,6 +2137,30 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
       assert count_records(context.tenant.id, Expense) == 1
     end
 
+    test "a document without readable VAT joins only an expense already posted", context do
+      automate!(context, ["approve_documents"])
+      no_vat = Map.drop(foreign("EUR", 24.0), ["subtotal", "tax_amount"])
+
+      pending = known_expense!(context, "-24.00")
+      qonto_document_task!(context.tenant, invoice(no_vat), pending)
+      assert %{documents: 0} = QontoAutomation.run(tenant(context))
+
+      automate!(context, ["approve_documents", "post_expenses"])
+      assert %{documents: 0, expenses: 1} = QontoAutomation.run(tenant(context), existing: true)
+      expense_entries = count_records(context.tenant.id, JournalEntry)
+
+      # VAT that was read but does not add up still needs a person.
+      odd_vat = Map.merge(no_vat, %{"subtotal" => 30.0, "tax_amount" => 5.0})
+      {odd, _upload} = qonto_document_task!(context.tenant, invoice(odd_vat), pending)
+
+      assert %{documents: 1} = QontoAutomation.run(tenant(context))
+      assert Inbox.get_task!(odd.id, tenant: context.tenant.id).status == :open
+      assert status(context, pending) == :posted
+      assert bills_of(context, "24.00") == []
+      assert count_records(context.tenant.id, Expense) == 1
+      assert count_records(context.tenant.id, JournalEntry) == expense_entries
+    end
+
     test "a purchase already billed in its currency gets no second bill in euros", context do
       other = create_bank_txn!(context, "-99.00", "EUR", "expense")
       {_task, first} = qonto_document_task!(context.tenant, invoice(foreign("USD", 20.0)), other)

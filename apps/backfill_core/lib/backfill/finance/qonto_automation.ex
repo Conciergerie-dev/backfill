@@ -7,7 +7,7 @@ defmodule Backfill.Finance.QontoAutomation do
 
   - `approve_documents`: documents linked to an outflow of their exact amount (in a foreign
     currency: at a plausible rate), fully read, whose expense account the vendor's approved
-    bills or the transaction give;
+    bills or the transaction give; one without readable VAT only joins an expense already posted;
   - `post_expenses`: outflows whose expense account or matched bill is known;
   - `post_recognized`: sales, refunds and transfers that an enabled rule of that type recognized.
 
@@ -39,6 +39,7 @@ defmodule Backfill.Finance.QontoAutomation do
 
   alias Backfill.Resources.Inbox.Task
   alias Backfill.Resources.Upload
+  alias Backfill.Vat.Amounts
 
   require Logger
 
@@ -308,7 +309,10 @@ defmodule Backfill.Finance.QontoAutomation do
          {:amount, {:ok, {kind, _transaction, _target}}} <-
            {:amount, resolve(tenant, upload, bill)},
          {:reconciled, false} <- {:reconciled, kind == :reconciled_expense},
-         {:vat, true} <- {:vat, bill["metadata"]["vat_to_check"] != true},
+         {:vat, true} <-
+           {:vat,
+            bill["metadata"]["vat_to_check"] != true or
+              (kind == :posted_expense and no_vat_read?(extracted, proof))},
          {:date, true} <- {:date, near?(bill["bill_date"], transaction.posted_at)},
          {:account, true} <- {:account, known_account?(tenant.id, vendor, upload)},
          {:vat, true} <- {:vat, vat_decided?(tenant, vendor, bill)} do
@@ -352,6 +356,14 @@ defmodule Backfill.Finance.QontoAutomation do
       ExtractedBill.approved_account(tenant_id, vendor) ||
         ExtractedBill.transaction_account(tenant_id, upload)
     )
+  end
+
+  # Such a document only joins the posted expense: no entry changes, so nothing is left to check.
+  defp no_vat_read?(extracted, proof) do
+    amounts = Amounts.from_extraction(extracted, proof)
+
+    [amounts.tax_amount | Enum.map(amounts.breakdown, & &1.tax_amount)]
+    |> Enum.all?(&(is_nil(&1) or Decimal.equal?(&1, 0)))
   end
 
   defp vat_decided?(tenant, vendor, bill) do

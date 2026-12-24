@@ -27,12 +27,14 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
     BillPayment,
     Expense,
     JournalEntry,
+    JournalEntryLine,
     VendorBill
   }
 
   alias Backfill.Tenants
   alias Backfill.TenantsFixtures
   alias Backfill.Test.TenantRecords
+  alias Backfill.Vat.Accounts
   alias Backfill.Workers.RunPoliciesWorker
 
   @ui_request %{request_id: "qonto-ui-req-1", session_digest: String.duplicate("a", 64)}
@@ -1794,6 +1796,87 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
                TenantRecords.all(context.tenant.id, from(e in Expense))
     end
 
+    @tag sandbox_isolation: "REPEATABLE READ"
+    test "splits the VAT of the rule, even set after it recognized the transaction", context do
+      {:ok, rule} =
+        Banking.create_bank_transaction_rule(
+          %{
+            tenant_id: context.tenant.id,
+            name: "OVH",
+            merchant_pattern: "OVH",
+            transaction_type: "expense",
+            expense_account_id: context.expense_account.id
+          },
+          tenant: context.tenant.id
+        )
+
+      txn = create_bank_txn!(context, "-78.00", "EUR", "expense")
+      assert %{"rule_id" => _} = txn.metadata["matched_rule"]
+
+      Banking.update_bank_transaction_rule!(rule, %{vat_rate: Decimal.new(20)},
+        tenant: context.tenant.id,
+        authorize?: false
+      )
+
+      {:ok, recoverable} =
+        Accounts.ensure(context.tenant.id, "tax_recoverable", context.ui_actor)
+
+      automate!(context, ["approve_documents", "post_expenses"])
+      assert QontoAutomation.run(tenant(context), existing: true) == %{documents: 0, expenses: 1}
+      drain_policies()
+
+      [expense] = TenantRecords.all(context.tenant.id, from(e in Expense))
+      assert Decimal.equal?(expense.amount, "78.00")
+      assert [entry] = entries(context, expense.id)
+
+      assert debits(context, entry) == %{
+               context.expense_account.id => "65.00",
+               recoverable.id => "13.00"
+             }
+
+      # The invoice, when it comes, still replaces the estimate.
+      qonto_document_task!(
+        context.tenant,
+        Map.merge(taxed_invoice(), %{
+          "total_amount" => 78.0,
+          "subtotal" => 65.0,
+          "tax_amount" => 13.0,
+          "tax_breakdown" => [%{"rate" => 20, "taxable_amount" => 65.0, "tax_amount" => 13.0}]
+        }),
+        txn
+      )
+
+      assert QontoAutomation.run(tenant(context), existing: true) == %{documents: 1, expenses: 0}
+
+      assert [%{approval_status: :void}] =
+               TenantRecords.all(context.tenant.id, from(e in Expense))
+    end
+
+    test "a rule's VAT waits for the company to say whether it deducts it", context do
+      set_vat(context.tenant.id, %{})
+
+      Banking.create_bank_transaction_rule!(
+        %{
+          tenant_id: context.tenant.id,
+          name: "OVH",
+          merchant_pattern: "OVH",
+          transaction_type: "expense",
+          expense_account_id: context.expense_account.id,
+          vat_rate: Decimal.new(20)
+        },
+        tenant: context.tenant.id,
+        authorize?: false
+      )
+
+      txn = create_bank_txn!(context, "-78.00", "EUR", "expense")
+
+      assert {:error, :vat_deduction_unset} =
+               BankTransactionMutationService.post(txn, context.tenant,
+                 actor: context.ui_actor,
+                 surface: :ui
+               )
+    end
+
     test "posts neither older transactions, nor money coming in, nor an unknown account",
          context do
       old = known_expense!(context, "-24.00")
@@ -2098,6 +2181,16 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
       context.tenant.id,
       from(e in JournalEntry, where: e.canonical_document_id == ^document_id)
     )
+  end
+
+  defp debits(context, entry) do
+    context.tenant.id
+    |> TenantRecords.all(
+      from(l in JournalEntryLine,
+        where: l.journal_entry_id == ^entry.id and not is_nil(l.debit_amount)
+      )
+    )
+    |> Map.new(&{&1.account_id, &1.debit_amount |> Decimal.round(2) |> Decimal.to_string()})
   end
 
   defp bill_action(context, bill, action, payload \\ nil) do

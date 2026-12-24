@@ -80,6 +80,11 @@ defmodule Backfill.Resources.Finance.BankTransactionRule do
     attribute(:transfer_account_code, :string)
     attribute(:category, :string)
 
+    attribute(:vat_rate, :decimal,
+      constraints: [greater_than: 0, max: 100],
+      description: "Fork: VAT rate (%) included in the amount, split when the expense is posted"
+    )
+
     # Audit
     attribute(:match_count, :integer, default: 0)
     attribute(:last_matched_at, :utc_datetime_usec)
@@ -148,7 +153,8 @@ defmodule Backfill.Resources.Finance.BankTransactionRule do
         :revenue_account_code,
         :transfer_account_id,
         :transfer_account_code,
-        :category
+        :category,
+        :vat_rate
       ])
 
       change(&enqueue_pending_evaluation/2)
@@ -175,7 +181,8 @@ defmodule Backfill.Resources.Finance.BankTransactionRule do
         :revenue_account_code,
         :transfer_account_id,
         :transfer_account_code,
-        :category
+        :category,
+        :vat_rate
       ])
 
       change(&enqueue_pending_evaluation/2)

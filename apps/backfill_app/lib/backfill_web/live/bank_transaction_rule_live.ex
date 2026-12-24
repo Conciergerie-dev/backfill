@@ -194,6 +194,9 @@ defmodule BackfillWeb.BankTransactionRuleLive do
                         {rule.expense_account.code} {rule.expense_account.name}
                       </span>
                     <% end %>
+                    <span :if={rule.vat_rate} class="text-xs text-base-content/60">
+                      &middot; VAT {format_rate(rule.vat_rate)}%
+                    </span>
                     <%= if rule.revenue_account do %>
                       <span class="text-base-content/30"> &rarr; </span>
                       <span class="text-xs text-base-content/60">
@@ -463,6 +466,21 @@ defmodule BackfillWeb.BankTransactionRuleLive do
                   placeholder="Search expense accounts..."
                   on_select="expense_account_selected"
                 />
+              </div>
+              <div>
+                <label for="rule_vat_rate" class="block text-sm font-medium text-base-content/70 mb-1">
+                  VAT included (Optional)
+                </label>
+                <.styled_select
+                  id="rule_vat_rate"
+                  name="rule[vat_rate]"
+                  value={@form[:vat_rate].value}
+                  options={[{"20%", "20"}, {"10%", "10"}, {"5.5%", "5.5"}, {"2.1%", "2.1"}]}
+                  prompt="No VAT"
+                />
+                <p class="text-xs text-base-content/50 mt-1">
+                  Split from the expense when it is posted, including transactions already matched and still pending
+                </p>
               </div>
             <% end %>
 
@@ -756,7 +774,8 @@ defmodule BackfillWeb.BankTransactionRuleLive do
           "expense_account_id" => rule.expense_account_id,
           "revenue_account_id" => rule.revenue_account_id,
           "transfer_account_id" => rule.transfer_account_id,
-          "category" => rule.category || ""
+          "category" => rule.category || "",
+          "vat_rate" => format_rate(rule.vat_rate)
         }
 
         socket
@@ -787,7 +806,8 @@ defmodule BackfillWeb.BankTransactionRuleLive do
         min_amount: parse_decimal(params["min_amount"]),
         max_amount: parse_decimal(params["max_amount"]),
         transaction_type: params["transaction_type"],
-        category: if(params["category"] != "", do: params["category"])
+        category: if(params["category"] != "", do: params["category"]),
+        vat_rate: vat_rate(params)
       }
       |> Map.merge(account_attrs(params))
 
@@ -806,7 +826,8 @@ defmodule BackfillWeb.BankTransactionRuleLive do
         min_amount: parse_decimal(params["min_amount"]),
         max_amount: parse_decimal(params["max_amount"]),
         transaction_type: params["transaction_type"],
-        category: if(params["category"] != "", do: params["category"])
+        category: if(params["category"] != "", do: params["category"]),
+        vat_rate: vat_rate(params)
       }
       |> Map.merge(account_attrs(params))
 
@@ -843,6 +864,12 @@ defmodule BackfillWeb.BankTransactionRuleLive do
     end
   end
 
+  defp vat_rate(%{"transaction_type" => type} = params)
+       when type in ["expense", "bank_fee", "refund"],
+       do: parse_decimal(params["vat_rate"])
+
+  defp vat_rate(_params), do: nil
+
   defp default_form_data do
     %{
       "name" => "",
@@ -856,7 +883,8 @@ defmodule BackfillWeb.BankTransactionRuleLive do
       "expense_account_id" => nil,
       "revenue_account_id" => nil,
       "transfer_account_id" => nil,
-      "category" => ""
+      "category" => "",
+      "vat_rate" => ""
     }
   end
 
@@ -883,6 +911,9 @@ defmodule BackfillWeb.BankTransactionRuleLive do
 
   defp format_decimal(nil), do: ""
   defp format_decimal(%Decimal{} = d), do: Decimal.to_string(d)
+
+  defp format_rate(nil), do: ""
+  defp format_rate(rate), do: rate |> Decimal.normalize() |> Decimal.to_string(:normal)
 
   defp format_error(%Ash.Error.Invalid{} = error) do
     error.errors

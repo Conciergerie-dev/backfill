@@ -63,6 +63,22 @@ defmodule Backfill.Vat.Lines do
     end
   end
 
+  @doc "The lines of an amount known only with its VAT included, at a single rate."
+  @spec from_gross(Decimal.t(), Decimal.t(), String.t(), String.t()) :: [map()]
+  def from_gross(gross, rate, currency, description) do
+    total = Currency.round!(dabs(gross), currency)
+    divisor = Decimal.add(100, rate)
+    tax = total |> Decimal.mult(rate) |> Decimal.div(divisor) |> Currency.round!(currency)
+
+    breakdown = [%{rate: rate, taxable_amount: Decimal.sub(total, tax), tax_amount: tax}]
+
+    build(
+      %{total: total, subtotal: nil, tax_amount: nil, breakdown: breakdown, mention: "none"},
+      currency,
+      description
+    ).lines
+  end
+
   @spec coherent?(Amounts.t(), String.t()) :: boolean()
   def coherent?(amounts, _currency), do: breakdown_coherent?(amounts) or totals_coherent?(amounts)
 

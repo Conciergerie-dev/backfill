@@ -181,6 +181,38 @@ defmodule BackfillWeb.BankTransactionRuleLiveTest do
     end
   end
 
+  describe "VAT rate" do
+    test "is saved, shown again and dropped with the expense type", %{conn: conn, tenant: tenant} do
+      {:ok, view, _html} = live(conn, ~p"/banking/rules/new")
+
+      view
+      |> form("form", %{
+        "rule" => %{"name" => "Busitel", "merchant_pattern" => "BUSITEL", "vat_rate" => "5.5"}
+      })
+      |> render_submit()
+
+      assert {:ok, [%{vat_rate: rate} = rule]} =
+               Banking.list_bank_transaction_rules(tenant: tenant.id)
+
+      assert Decimal.equal?(rate, "5.5")
+
+      {:ok, _view, html} = live(conn, ~p"/banking/rules")
+      assert html =~ "VAT 5.5%"
+
+      {:ok, view, _html} = live(conn, ~p"/banking/rules/#{rule.id}/edit")
+      assert has_element?(view, "#rule_vat_rate option[value='5.5'][selected]")
+
+      view
+      |> form("form", %{"rule" => %{"transaction_type" => "transfer_out"}})
+      |> render_change()
+
+      refute has_element?(view, "#rule_vat_rate")
+      view |> form("form") |> render_submit()
+
+      assert {:ok, [%{vat_rate: nil}]} = Banking.list_bank_transaction_rules(tenant: tenant.id)
+    end
+  end
+
   describe "rule accounts by transaction type" do
     setup %{tenant: tenant} do
       {:ok, partner} =

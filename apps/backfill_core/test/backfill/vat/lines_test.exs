@@ -213,4 +213,16 @@ defmodule Backfill.Vat.LinesTest do
     assert Lines.coherent?(two_rates("32.50"), "EUR")
     refute Lines.coherent?(two_rates("33.00"), "EUR")
   end
+
+  test "from_gross takes the VAT out of the amount paid, to the cent" do
+    for {gross, rate, ht, vat} <- [
+          {"-78.00", "20", "65.00", "13.00"},
+          {"-9.98", "20", "8.32", "1.66"},
+          {"10.55", "5.5", "10.00", "0.55"},
+          {"0.01", "20", "0.01", "0.00"}
+        ] do
+      lines = Lines.from_gross(d(gross), d(rate), "EUR", "Busitel")
+      assert [%{"amount" => ^ht}, %{"line_type" => "tax", "amount" => ^vat}] = lines
+    end
+  end
 end

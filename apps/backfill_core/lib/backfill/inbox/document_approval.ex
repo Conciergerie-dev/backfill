@@ -2067,13 +2067,21 @@ defmodule Backfill.Inbox.DocumentApproval do
          payload: payload
        }) do
     Repo.with_tenant(tenant.id, fn ->
-      with {:ok, account_id} <- ExtractedBill.expense_account(tenant.id, vendor, upload) do
+      # The posted expense already has its account, maybe chosen by a person: its bill keeps it.
+      with {:ok, account_id} <- replaced_expense_account(tenant.id, vendor, upload) do
         {:ok, Map.update!(payload, "lines", &put_charge_account(&1, account_id))}
       end
     end)
   end
 
   defp prepare_vat_switch_payload(%{payload: payload}), do: {:ok, payload}
+
+  defp replaced_expense_account(tenant_id, vendor, upload) do
+    case ExtractedBill.transaction_account(tenant_id, upload) do
+      nil -> ExtractedBill.expense_account(tenant_id, vendor, upload)
+      account_id -> {:ok, account_id}
+    end
+  end
 
   defp preflight_vat_switch(tenant, actor, txn, payload) do
     lines = Map.get(payload, "lines", [])

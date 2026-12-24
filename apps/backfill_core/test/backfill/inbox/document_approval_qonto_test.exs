@@ -2193,6 +2193,31 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
       assert billed_accounts(context, 120) == [travel.id]
     end
 
+    test "the bill replacing a posted expense keeps its account, not the vendor's", context do
+      automate!(context, ["approve_documents"])
+      gifts = account!(context, "6234")
+
+      create_and_post_bill!(context, context.vendor, "13.00", "invoice", [
+        {"13.00", context.expense_account.id}
+      ])
+
+      txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
+
+      {:ok, _posted} =
+        BankTransactionMutationService.categorize_and_post(
+          txn,
+          %{"transaction_type" => "expense", "expense_account_id" => gifts.id},
+          context.tenant,
+          actor: context.ui_actor,
+          surface: :ui
+        )
+
+      qonto_document_task!(context.tenant, taxed_invoice(), txn)
+      assert QontoAutomation.run(tenant(context)).documents == 1
+      assert billed_accounts(context, 120) == [gifts.id]
+      assert status(context, txn) == :posted
+    end
+
     test "a bill split over several accounts does not set the vendor's account", context do
       automate!(context, ["approve_documents"])
       insurance = account!(context, "616")

@@ -2,17 +2,18 @@
 
 defmodule Backfill.Finance.QontoAutomation do
   @moduledoc """
-  Fork: validates alone what a Qonto transaction already proves. Two switches in
+  Fork: validates alone what a Qonto transaction already proves. Three switches in
   `tenant.automation_settings`, off by default, each holding the time it was turned on:
 
   - `approve_documents`: documents linked to an outflow of their exact amount (in a foreign
     currency: at a plausible rate), fully read, whose expense account the vendor's approved
     bills or the transaction give;
-  - `post_expenses`: outflows whose expense account or matched bill is known.
+  - `post_expenses`: outflows whose expense account or matched bill is known;
+  - `post_recognized`: sales, refunds and transfers that an enabled rule of that type recognized.
 
   The hourly run only takes transactions imported after the switch was turned on; the older ones
-  wait for someone to ask for them (`existing: true`). Money coming in is
-  left out: posting a customer payment beside its sale invoice would count the revenue twice.
+  wait for someone to ask for them (`existing: true`). Money coming in without a rule is left out,
+  and so is a sale whose amount an open invoice awaits: its revenue would count twice.
   """
 
   import Ecto.Query
@@ -27,13 +28,22 @@ defmodule Backfill.Finance.QontoAutomation do
   alias Backfill.Platform.ConnectionDefaults
   alias Backfill.Repo
   alias Backfill.Resources.DocumentEdge
-  alias Backfill.Resources.Finance.{BankTransaction, Vendor, VendorBill}
+
+  alias Backfill.Resources.Finance.{
+    BankTransaction,
+    BankTransactionRule,
+    Invoice,
+    Vendor,
+    VendorBill
+  }
+
   alias Backfill.Resources.Inbox.Task
   alias Backfill.Resources.Upload
 
   require Logger
 
-  @switches ~w(approve_documents post_expenses)
+  @switches ~w(approve_documents post_expenses post_recognized)
+  @recognized_types ~w(deposit refund transfer_in transfer_out)
   # A bill dated further from its payment is more likely misread than late.
   @max_days_apart 90
 
@@ -56,11 +66,12 @@ defmodule Backfill.Finance.QontoAutomation do
     end
   end
 
-  @doc "What both switches would do on every transaction already here. Changes nothing."
+  @doc "What the switches would do on every transaction already here. Changes nothing."
   @spec preview(map()) :: %{
           documents: non_neg_integer(),
           documents_left: [{atom(), pos_integer()}],
           expenses: non_neg_integer(),
+          recognized: non_neg_integer(),
           without_account: non_neg_integer(),
           vendors_without_account: non_neg_integer()
         }
@@ -81,6 +92,7 @@ defmodule Backfill.Finance.QontoAutomation do
         documents_left:
           left |> Enum.frequencies() |> Enum.sort_by(fn {_reason, count} -> -count end),
         expenses: Enum.count(pending, &postable?(tenant, &1)),
+        recognized: length(ready_recognized(tenant, nil)),
         without_account: length(without_account),
         vendors_without_account:
           without_account |> Enum.uniq_by(&(&1.description || &1.merchant_name)) |> length()
@@ -92,13 +104,18 @@ defmodule Backfill.Finance.QontoAutomation do
   Runs the switches that are on; documents first, so their transactions pay the bill.
   `existing: true` also takes the transactions imported before.
   """
-  @spec run(map(), keyword()) :: %{documents: non_neg_integer(), expenses: non_neg_integer()}
+  @spec run(map(), keyword()) :: %{
+          documents: non_neg_integer(),
+          expenses: non_neg_integer(),
+          recognized: non_neg_integer()
+        }
   def run(tenant, opts \\ []) do
     existing? = Keyword.get(opts, :existing, false)
 
     %{
       documents: run(tenant, "approve_documents", existing?, &ready_documents/2, &approve/2),
-      expenses: run(tenant, "post_expenses", existing?, &ready_transactions/2, &post/2)
+      expenses: run(tenant, "post_expenses", existing?, &ready_transactions/2, &post/2),
+      recognized: run(tenant, "post_recognized", existing?, &ready_recognized/2, &post/2)
     }
   end
 
@@ -152,35 +169,73 @@ defmodule Backfill.Finance.QontoAutomation do
     BankTransactionPostingService.categorize_and_post(transaction, params, tenant,
       actor: Actor.for_automation(tenant),
       surface: :api,
-      executor_id: "Backfill.Finance.QontoAutomation/post_expenses"
+      executor_id: "Backfill.Finance.QontoAutomation/post"
     )
   end
 
   defp ready_transactions(tenant, since),
     do: tenant.id |> pending_outflows(since) |> Enum.filter(&postable?(tenant, &1))
 
+  defp ready_recognized(tenant, since) do
+    tenant.id
+    |> transactions(since)
+    |> pending()
+    |> join(:inner, [t], rule in BankTransactionRule,
+      on:
+        rule.tenant_id == t.tenant_id and rule.enabled and
+          rule.transaction_type == t.transaction_type and
+          fragment("?::text = ? #>> '{matched_rule,rule_id}'", rule.id, t.metadata)
+    )
+    |> where([t], t.transaction_type in @recognized_types)
+    |> where([t], t.transaction_type != "deposit" or not exists(awaiting_invoice(tenant.id)))
+    |> Repo.all()
+    |> Enum.filter(&recognized?(tenant, &1))
+  end
+
+  defp recognized?(tenant, transaction) do
+    BankTransactionPostingService.suggestion_complete?(transaction) and
+      not ApprovalSettings.requires_approval?(tenant, approval_type(transaction))
+  end
+
+  defp approval_type(%{transaction_type: "refund"}), do: "expense"
+  defp approval_type(%{transaction_type: type}), do: type
+
+  defp awaiting_invoice(tenant_id) do
+    from(i in Invoice,
+      where:
+        i.tenant_id == ^tenant_id and i.approval_status != :void and i.payment_status != :paid and
+          i.currency == parent_as(:transaction).currency and
+          coalesce(i.balance_due, i.total_amount) == parent_as(:transaction).amount
+    )
+  end
+
+  defp pending_outflows(tenant_id, since),
+    do: tenant_id |> outflows(since) |> pending() |> Repo.all()
+
   # A transaction that was posted once and is pending again was unposted by someone.
-  defp pending_outflows(tenant_id, since) do
+  defp pending(query) do
     posted_before =
       from(edge in DocumentEdge,
         where:
-          edge.tenant_id == ^tenant_id and edge.source_document_type == "bank_transaction" and
+          edge.tenant_id == parent_as(:transaction).tenant_id and
+            edge.source_document_type == "bank_transaction" and
             edge.source_document_id == parent_as(:transaction).id and
             edge.source_system == "bank_transaction_mutation"
       )
 
-    tenant_id
-    |> outflows(since)
+    query
     |> where([t], t.status == :pending and not exists(posted_before))
     |> order_by([t], asc: t.posted_at, asc: t.id)
-    |> Repo.all()
   end
 
-  defp outflows(tenant_id, since) do
+  defp outflows(tenant_id, since),
+    do: tenant_id |> transactions(since) |> where([t], t.amount < 0)
+
+  defp transactions(tenant_id, since) do
     query =
       from(t in BankTransaction,
         as: :transaction,
-        where: t.tenant_id == ^tenant_id and t.source_system == "qonto" and t.amount < 0
+        where: t.tenant_id == ^tenant_id and t.source_system == "qonto"
       )
 
     if since, do: where(query, [t], t.inserted_at >= ^since), else: query

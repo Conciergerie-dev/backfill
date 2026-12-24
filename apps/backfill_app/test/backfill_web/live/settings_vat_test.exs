@@ -58,7 +58,9 @@ defmodule BackfillWeb.SettingsLive.VatSettingsTest do
     {:ok, view, _html} = live(context.conn, ~p"/settings?tab=accounting")
     refute has_element?(view, "#automation-post_expenses[checked]")
 
-    assert view |> element("#automation-preview") |> render_click() =~ "0 would be posted"
+    assert view |> element("#automation-preview") |> render_click() =~
+             "0 expenses would be posted"
+
     refute has_element?(view, "#automation-run-existing")
 
     save = fn params ->
@@ -70,6 +72,7 @@ defmodule BackfillWeb.SettingsLive.VatSettingsTest do
     assert %{"post_expenses" => since} = settings = save.(%{"post_expenses" => "true"})
     assert Map.keys(settings) == ["post_expenses"]
     assert %{"post_expenses" => ^since} = save.(%{"approve_documents" => "true"})
+    assert %{"post_recognized" => _since} = save.(%{"post_recognized" => "true"})
 
     # Existing transactions only move on an explicit click, after the preview.
     view |> element("#automation-run-existing") |> render_click()

@@ -329,6 +329,8 @@ defmodule BackfillWeb.SettingsLive.AccountingTab do
               {switch, title, help} <- [
                 {"post_expenses", "Post expenses whose account is known",
                  "Money going out only. The account comes from a rule, an approved document, or the Qonto category under €600."},
+                {"post_recognized", "Post sales, refunds and transfers that a rule recognizes",
+                 "Only when one of your transaction rules sets the type and the account. Do not also enter the invoice of such a sale: its revenue would count twice."},
                 {"approve_documents", "Approve documents that match their transaction",
                  "Exact amount and fully read. The account comes from the vendor's approved bills or from the transaction."}
               ]
@@ -368,7 +370,10 @@ defmodule BackfillWeb.SettingsLive.AccountingTab do
         <div :if={@automation_preview} id="automation-preview-result" class="mt-3 text-sm" role="status">
           <p>On the transactions already here, without changing anything:</p>
           <ul class="list-disc pl-5 mt-1">
-            <li>{@automation_preview.expenses} would be posted</li>
+            <li>{@automation_preview.expenses} expenses would be posted</li>
+            <li>
+              {@automation_preview.recognized} sales, refunds and transfers would be posted by their rule
+            </li>
             <li>{@automation_preview.documents} documents would be approved</li>
             <li>
               {@automation_preview.without_account} need an account first ({@automation_preview.vendors_without_account} different names)
@@ -378,7 +383,7 @@ defmodule BackfillWeb.SettingsLive.AccountingTab do
             </li>
           </ul>
           <button
-            :if={Enum.any?(["approve_documents", "post_expenses"], &QontoAutomation.since(@tenant, &1))}
+            :if={Enum.any?(["approve_documents", "post_expenses", "post_recognized"], &QontoAutomation.since(@tenant, &1))}
             type="button"
             id="automation-run-existing"
             phx-click="run_automation_on_existing"

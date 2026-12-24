@@ -26,6 +26,7 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
     Account,
     BillPayment,
     Expense,
+    Invoice,
     JournalEntry,
     JournalEntryLine,
     VendorBill
@@ -1761,11 +1762,12 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
                documents: 1,
                documents_left: [],
                expenses: 1,
+               recognized: 0,
                without_account: 3,
                vendors_without_account: 1
              }
 
-      assert QontoAutomation.run(tenant(context)) == %{documents: 0, expenses: 0}
+      assert QontoAutomation.run(tenant(context)) == %{documents: 0, expenses: 0, recognized: 0}
       assert status(context, txn) == :pending
       assert Inbox.get_task!(task.id, tenant: context.tenant.id).status == :open
     end
@@ -1776,20 +1778,20 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
       txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
       {task, _upload} = qonto_document_task!(context.tenant, taxed_invoice(), txn)
 
-      assert QontoAutomation.run(tenant(context)) == %{documents: 1, expenses: 1}
+      assert QontoAutomation.run(tenant(context)) == %{documents: 1, expenses: 1, recognized: 0}
       assert Inbox.get_task!(task.id, tenant: context.tenant.id).status == :resolved
       assert status(context, txn) == :posted
       assert count_records(context.tenant.id, Expense) == 0
-      assert QontoAutomation.run(tenant(context)) == %{documents: 0, expenses: 0}
+      assert QontoAutomation.run(tenant(context)) == %{documents: 0, expenses: 0, recognized: 0}
     end
 
     test "an expense posted before its document comes becomes a bill with its VAT", context do
       automate!(context, ["approve_documents", "post_expenses"])
       txn = known_expense!(context, "-120.00")
-      assert QontoAutomation.run(tenant(context)) == %{documents: 0, expenses: 1}
+      assert QontoAutomation.run(tenant(context)) == %{documents: 0, expenses: 1, recognized: 0}
 
       qonto_document_task!(context.tenant, taxed_invoice(), txn)
-      assert QontoAutomation.run(tenant(context)) == %{documents: 1, expenses: 0}
+      assert QontoAutomation.run(tenant(context)) == %{documents: 1, expenses: 0, recognized: 0}
       assert status(context, txn) == :posted
 
       assert [%{approval_status: :void}] =
@@ -1827,7 +1829,13 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
         Accounts.ensure(context.tenant.id, "tax_recoverable", context.ui_actor)
 
       automate!(context, ["approve_documents", "post_expenses"])
-      assert QontoAutomation.run(tenant(context), existing: true) == %{documents: 0, expenses: 1}
+
+      assert QontoAutomation.run(tenant(context), existing: true) == %{
+               documents: 0,
+               expenses: 1,
+               recognized: 0
+             }
+
       drain_policies()
 
       [expense] = TenantRecords.all(context.tenant.id, from(e in Expense))
@@ -1857,7 +1865,11 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
         txn
       )
 
-      assert QontoAutomation.run(tenant(context), existing: true) == %{documents: 1, expenses: 0}
+      assert QontoAutomation.run(tenant(context), existing: true) == %{
+               documents: 1,
+               expenses: 0,
+               recognized: 0
+             }
 
       assert [%{approval_status: :void}] =
                TenantRecords.all(context.tenant.id, from(e in Expense))
@@ -1950,8 +1962,94 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
       deposit = create_bank_txn!(context, "50.00", "EUR", "deposit")
       unknown = create_bank_txn!(context, "-9.00", "EUR", "expense")
 
-      assert QontoAutomation.run(tenant(context)) == %{documents: 0, expenses: 0}
+      assert QontoAutomation.run(tenant(context)) == %{documents: 0, expenses: 0, recognized: 0}
       for txn <- [old, deposit, unknown], do: assert(status(context, txn) == :pending)
+    end
+
+    test "posts the sales, refunds and transfers a rule recognizes, once", context do
+      rules!(context)
+      automate!(context, ["post_recognized"])
+
+      recognized =
+        for {amount, type} <- [
+              {"1200.00", "deposit"},
+              {"60.00", "deposit"},
+              {"-500.00", "expense"}
+            ],
+            do: create_bank_txn!(context, amount, "EUR", type)
+
+      assert Enum.map(recognized, & &1.transaction_type) == ~w(deposit refund transfer_out)
+      assert QontoAutomation.preview(tenant(context)).recognized == 3
+
+      assert QontoAutomation.run(tenant(context)) ==
+               %{documents: 0, expenses: 0, recognized: 3}
+
+      for txn <- recognized do
+        assert status(context, txn) == :posted
+
+        {:ok, _} =
+          BankTransactionMutationService.unpost(reload(context, txn), context.tenant,
+            actor: context.ui_actor,
+            surface: :ui
+          )
+      end
+
+      assert %{recognized: 0} = QontoAutomation.run(tenant(context))
+      for txn <- recognized, do: assert(status(context, txn) == :pending)
+    end
+
+    test "leaves money no enabled rule recognizes, or that an invoice awaits", context do
+      rules!(context)
+      older = create_bank_txn!(context, "1100.00", "EUR", "deposit")
+      automate!(context, ["post_recognized"])
+
+      invoiced = create_bank_txn!(context, "1200.00", "EUR", "deposit")
+
+      Invoice
+      |> Ash.Changeset.for_create(:create, %{
+        tenant_id: context.tenant.id,
+        source_system: "test",
+        source_id: Ecto.UUID.generate(),
+        document_type: "finance.invoice",
+        approval_status: :approved,
+        currency: "EUR",
+        total_amount: Decimal.new("1200"),
+        balance_due: Decimal.new("1200"),
+        document_date: ~D[2026-12-01],
+        effective_date: ~D[2026-12-01],
+        recorded_at: ~U[2026-12-01 12:00:00Z]
+      })
+      |> Ash.create!(tenant: context.tenant.id, authorize?: false)
+
+      disabled = create_bank_txn!(context, "-500.00", "EUR", "expense")
+
+      for %{transaction_type: "transfer_out"} = rule <-
+            Banking.list_bank_transaction_rules!(tenant: context.tenant.id, authorize?: false) do
+        Banking.update_bank_transaction_rule!(rule, %{enabled: false},
+          tenant: context.tenant.id,
+          authorize?: false
+        )
+      end
+
+      # Categorized by hand, before any rule knows it.
+      {:ok, by_hand} =
+        Banking.categorize_bank_transaction(
+          create_bank_txn!(context, "2.00", "EUR", "deposit"),
+          %{
+            transaction_type: "deposit",
+            revenue_account_id: account_by_slot!(context.tenant, "revenue").id
+          },
+          tenant: context.tenant.id,
+          authorize?: false
+        )
+
+      assert %{recognized: 0} = QontoAutomation.run(tenant(context))
+
+      for txn <- [older, invoiced, disabled, by_hand],
+          do: assert(status(context, txn) == :pending)
+
+      assert %{recognized: 1} = QontoAutomation.run(tenant(context), existing: true)
+      assert status(context, older) == :posted
     end
 
     test "posts for a company that never used the API", context do
@@ -2019,7 +2117,7 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
       qonto_document_task!(context.tenant, invoice(extracted), txn)
 
       assert QontoAutomation.preview(tenant(context)).documents == 1
-      assert QontoAutomation.run(tenant(context)) == %{documents: 1, expenses: 1}
+      assert QontoAutomation.run(tenant(context)) == %{documents: 1, expenses: 1, recognized: 0}
       assert status(context, txn) == :posted
 
       assert [{"EUR", total, [line]}] = bills_of(context, "18.40")
@@ -2108,7 +2206,13 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
       assert [%{status: :posted} = entry] = entries(context, bill.id)
 
       automate!(context, ["approve_documents", "post_expenses"])
-      assert QontoAutomation.run(tenant(context), existing: true) == %{documents: 0, expenses: 1}
+
+      assert QontoAutomation.run(tenant(context), existing: true) == %{
+               documents: 0,
+               expenses: 1,
+               recognized: 0
+             }
+
       drain_policies()
 
       assert [%{id: id, status: :posted}] = entries(context, bill.id)
@@ -2123,7 +2227,7 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
       automate!(context, ["approve_documents"])
       txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
       qonto_document_task!(context.tenant, taxed_invoice(), txn)
-      assert QontoAutomation.run(tenant(context)) == %{documents: 1, expenses: 0}
+      assert QontoAutomation.run(tenant(context)) == %{documents: 1, expenses: 0, recognized: 0}
 
       set_approval_settings(context.tenant.id, %{"vendor_bill" => true})
       drain_policies()
@@ -2138,7 +2242,13 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
 
       set_approval_settings(context.tenant.id, %{"vendor_bill" => false})
       automate!(context, ["approve_documents", "post_expenses"])
-      assert QontoAutomation.run(tenant(context), existing: true) == %{documents: 0, expenses: 1}
+
+      assert QontoAutomation.run(tenant(context), existing: true) == %{
+               documents: 0,
+               expenses: 1,
+               recognized: 0
+             }
+
       drain_policies()
 
       entries = entries(context, bill.id)
@@ -2232,7 +2342,7 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
     automate!(context, ["approve_documents"])
     txn = create_bank_txn!(context, "-120.00", "EUR", "expense")
     qonto_document_task!(context.tenant, taxed_invoice(), txn)
-    assert QontoAutomation.run(tenant(context)) == %{documents: 1, expenses: 0}
+    assert QontoAutomation.run(tenant(context)) == %{documents: 1, expenses: 0, recognized: 0}
     drain_policies()
 
     bill_id = reload(context, txn).metadata["matched_vendor_bill_id"]
@@ -2392,6 +2502,44 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
       Tenants.update_tenant(context.tenant, %{automation_settings: settings},
         actor: context.ui_actor
       )
+  end
+
+  # Money in: a sale from 1000, a refund from 10 to 100, nothing under 10. Money out: a transfer.
+  defp rules!(context) do
+    revenue = account_by_slot!(context.tenant, "revenue")
+
+    savings =
+      Ledger.create_canonical_account!(
+        %{
+          tenant_id: context.tenant.id,
+          source_system: "manual",
+          source_id: "savings",
+          code: "508",
+          name: "Placements",
+          type: "asset"
+        },
+        tenant: context.tenant.id,
+        authorize?: false
+      )
+
+    for rule <- [
+          %{
+            transaction_type: "deposit",
+            revenue_account_id: revenue.id,
+            min_amount: Decimal.new(1000)
+          },
+          %{
+            transaction_type: "refund",
+            expense_account_id: context.expense_account.id,
+            min_amount: Decimal.new(10),
+            max_amount: Decimal.new(100)
+          },
+          %{transaction_type: "transfer_out", transfer_account_id: savings.id}
+        ] do
+      %{tenant_id: context.tenant.id, name: rule.transaction_type, merchant_pattern: "OVH"}
+      |> Map.merge(rule)
+      |> Banking.create_bank_transaction_rule!(tenant: context.tenant.id, authorize?: false)
+    end
   end
 
   defp known_expense!(context, amount) do

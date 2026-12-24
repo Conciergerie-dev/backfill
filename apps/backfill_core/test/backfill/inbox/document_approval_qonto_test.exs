@@ -1863,6 +1863,61 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
                TenantRecords.all(context.tenant.id, from(e in Expense))
     end
 
+    @tag sandbox_isolation: "REPEATABLE READ"
+    test "a sales rule's VAT leaves the revenue, and can be unposted", context do
+      revenue_account = account_by_slot!(context.tenant, "revenue")
+
+      Banking.create_bank_transaction_rule!(
+        %{
+          tenant_id: context.tenant.id,
+          name: "OVH",
+          merchant_pattern: "OVH",
+          transaction_type: "deposit",
+          revenue_account_id: revenue_account.id,
+          vat_rate: Decimal.new(20)
+        },
+        tenant: context.tenant.id,
+        authorize?: false
+      )
+
+      txn = create_bank_txn!(context, "10200.00", "EUR", "deposit")
+      command = [actor: context.ui_actor, surface: :ui]
+
+      assert {:ok, posted} = BankTransactionMutationService.post(txn, context.tenant, command)
+      drain_policies()
+
+      {:ok, collected} = Accounts.ensure(context.tenant.id, "tax", context.ui_actor)
+      assert [entry] = entries(context, posted.document_id)
+      assert debits(context, entry) == %{context.bank_account.gl_account_id => "10200.00"}
+
+      assert credits(context, entry) == %{
+               revenue_account.id => "8500.00",
+               collected.id => "1700.00"
+             }
+
+      assert {:ok, _} =
+               BankTransactionMutationService.unpost(
+                 posted.bank_transaction,
+                 context.tenant,
+                 command
+               )
+
+      # Made a refund by hand, it no longer takes the sales rule's VAT.
+      {:ok, refund} =
+        Banking.categorize_bank_transaction(
+          create_bank_txn!(context, "60.00", "EUR", "deposit"),
+          %{transaction_type: "refund", expense_account_id: context.expense_account.id},
+          tenant: context.tenant.id,
+          actor: context.ui_actor
+        )
+
+      assert %{"rule_id" => _} = refund.metadata["matched_rule"]
+      assert {:ok, posted} = BankTransactionMutationService.post(refund, context.tenant, command)
+      drain_policies()
+      assert [entry] = entries(context, posted.document_id)
+      assert credits(context, entry) == %{context.expense_account.id => "60.00"}
+    end
+
     test "a rule's VAT waits for the company to say whether it deducts it", context do
       set_vat(context.tenant.id, %{})
 
@@ -2194,14 +2249,18 @@ defmodule Backfill.Inbox.DocumentApprovalQontoTest do
     )
   end
 
-  defp debits(context, entry) do
-    context.tenant.id
-    |> TenantRecords.all(
-      from(l in JournalEntryLine,
-        where: l.journal_entry_id == ^entry.id and not is_nil(l.debit_amount)
-      )
-    )
-    |> Map.new(&{&1.account_id, &1.debit_amount |> Decimal.round(2) |> Decimal.to_string()})
+  defp debits(context, entry), do: amounts(context, entry, :debit_amount)
+  defp credits(context, entry), do: amounts(context, entry, :credit_amount)
+
+  defp amounts(context, entry, side) do
+    for line <-
+          TenantRecords.all(
+            context.tenant.id,
+            from(l in JournalEntryLine, where: l.journal_entry_id == ^entry.id)
+          ),
+        amount = Map.fetch!(line, side),
+        into: %{},
+        do: {line.account_id, amount |> Decimal.round(2) |> Decimal.to_string()}
   end
 
   defp bill_action(context, bill, action, payload \\ nil) do

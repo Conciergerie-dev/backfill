@@ -211,6 +211,24 @@ defmodule BackfillWeb.BankTransactionRuleLiveTest do
 
       assert {:ok, [%{vat_rate: nil}]} = Banking.list_bank_transaction_rules(tenant: tenant.id)
     end
+
+    test "is kept on a sales rule", %{conn: conn, tenant: tenant} do
+      {:ok, view, _html} = live(conn, ~p"/banking/rules/new")
+
+      rule = %{
+        "name" => "Mangopay",
+        "merchant_pattern" => "MANGOPAY",
+        "transaction_type" => "deposit"
+      }
+
+      view |> form("form", %{"rule" => rule}) |> render_change()
+      view |> form("form", %{"rule" => Map.put(rule, "vat_rate", "20")}) |> render_submit()
+
+      assert {:ok, [%{transaction_type: "deposit", vat_rate: rate}]} =
+               Banking.list_bank_transaction_rules(tenant: tenant.id)
+
+      assert Decimal.equal?(rate, 20)
+    end
   end
 
   describe "vendor" do

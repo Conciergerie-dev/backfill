@@ -18,6 +18,7 @@ defmodule BackfillWeb.BankTransactionRuleLive do
   import BackfillWeb.CoreComponents, only: [styled_select: 1, icon: 1]
 
   @per_page 25
+  @vat_types ~w(expense bank_fee refund deposit)
 
   @impl true
   def mount(_params, _session, socket) do
@@ -199,18 +200,18 @@ defmodule BackfillWeb.BankTransactionRuleLive do
                         {rule.expense_account.code} {rule.expense_account.name}
                       </span>
                     <% end %>
-                    <span :if={rule.vat_rate} class="text-xs text-base-content/60">
-                      &middot; VAT {format_rate(rule.vat_rate)}%
-                    </span>
-                    <span :if={rule.vendor} class="text-xs text-base-content/60">
-                      &middot; {rule.vendor.name}
-                    </span>
                     <%= if rule.revenue_account do %>
                       <span class="text-base-content/30"> &rarr; </span>
                       <span class="text-xs text-base-content/60">
                         {rule.revenue_account.code} {rule.revenue_account.name}
                       </span>
                     <% end %>
+                    <span :if={rule.vat_rate} class="text-xs text-base-content/60">
+                      &middot; VAT {format_rate(rule.vat_rate)}%
+                    </span>
+                    <span :if={rule.vendor} class="text-xs text-base-content/60">
+                      &middot; {rule.vendor.name}
+                    </span>
                     <%= if rule.transfer_account do %>
                       <span class="text-base-content/30"> &rarr; </span>
                       <span class="text-xs text-base-content/60">
@@ -478,21 +479,6 @@ defmodule BackfillWeb.BankTransactionRuleLive do
                 />
               </div>
               <div>
-                <label for="rule_vat_rate" class="block text-sm font-medium text-base-content/70 mb-1">
-                  VAT included (Optional)
-                </label>
-                <.styled_select
-                  id="rule_vat_rate"
-                  name="rule[vat_rate]"
-                  value={@form[:vat_rate].value}
-                  options={[{"20%", "20"}, {"10%", "10"}, {"5.5%", "5.5"}, {"2.1%", "2.1"}]}
-                  prompt="No VAT"
-                />
-                <p class="text-xs text-base-content/50 mt-1">
-                  Split from the expense when it is posted, including transactions already matched and still pending
-                </p>
-              </div>
-              <div>
                 <label class="block text-sm font-medium text-base-content/70 mb-1">
                   Vendor (Optional)
                 </label>
@@ -542,6 +528,24 @@ defmodule BackfillWeb.BankTransactionRuleLive do
                   placeholder="Search income accounts..."
                   on_select="revenue_account_selected"
                 />
+              </div>
+            <% end %>
+
+            <%= if @form[:transaction_type].value in vat_types() do %>
+              <div>
+                <label for="rule_vat_rate" class="block text-sm font-medium text-base-content/70 mb-1">
+                  VAT included (Optional)
+                </label>
+                <.styled_select
+                  id="rule_vat_rate"
+                  name="rule[vat_rate]"
+                  value={@form[:vat_rate].value}
+                  options={[{"20%", "20"}, {"10%", "10"}, {"5.5%", "5.5"}, {"2.1%", "2.1"}]}
+                  prompt="No VAT"
+                />
+                <p class="text-xs text-base-content/50 mt-1">
+                  Split from the amount when it is posted, including transactions already matched and still pending
+                </p>
               </div>
             <% end %>
 
@@ -907,8 +911,10 @@ defmodule BackfillWeb.BankTransactionRuleLive do
     end
   end
 
+  defp vat_types, do: @vat_types
+
   defp vat_rate(%{"transaction_type" => type} = params)
-       when type in ["expense", "bank_fee", "refund"],
+       when type in @vat_types,
        do: parse_decimal(params["vat_rate"])
 
   defp vat_rate(_params), do: nil

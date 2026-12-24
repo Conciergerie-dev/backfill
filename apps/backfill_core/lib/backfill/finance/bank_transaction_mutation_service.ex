@@ -984,7 +984,7 @@ defmodule Backfill.Finance.BankTransactionMutationService do
         Repo.one(
           from(r in BankTransactionRule,
             where: r.tenant_id == ^tenant_id and r.id == ^id,
-            select: map(r, [:vat_rate, :vendor_id])
+            select: map(r, [:transaction_type, :vat_rate, :vendor_id])
           )
         )
       end)
@@ -997,7 +997,9 @@ defmodule Backfill.Finance.BankTransactionMutationService do
 
   defp put_rule_vendor(categorization, _rule), do: categorization
 
-  defp rule_vat_lines(transaction, categorization, %{vat_rate: %Decimal{} = rate}) do
+  # A sales rule's rate does not follow its transaction once someone made it a refund.
+  defp rule_vat_lines(transaction, categorization, %{vat_rate: %Decimal{} = rate} = rule)
+       when rule.transaction_type != "deposit" do
     transaction.amount
     |> Lines.from_gross(
       rate,
@@ -1031,15 +1033,15 @@ defmodule Backfill.Finance.BankTransactionMutationService do
     with :ok <- ensure_module(spec, :deposit_provenance_not_activated),
          :ok <- require_transaction_direction(transaction, :inflow),
          {:ok, bank_account, bank_account_read} <- bank_account(transaction, tenant.id),
+         source_id = posting_source_id(transaction, "deposit"),
+         rule = matched_rule(transaction, tenant.id),
+         {:ok, lines} <- deposit_lines(transaction, categorization, rule, source_id, tenant),
          {:ok, account_reads} <-
            account_reads(
              tenant.id,
-             [bank_account.gl_account_id, categorization["revenue_account_id"]]
+             [bank_account.gl_account_id | Enum.map(lines, & &1["account_id"])]
            ),
          {:ok, connection_id} <- ConnectionDefaults.api_connection_id(tenant) do
-      source_id = posting_source_id(transaction, "deposit")
-      allocation_id = Digest.component("bank-deposit-line", source_id)
-
       payload = %{
         "source_system" => "bank_transaction",
         "connection_id" => connection_id,
@@ -1051,16 +1053,7 @@ defmodule Backfill.Finance.BankTransactionMutationService do
         "deposit_date" => DateTime.to_date(transaction.posted_at),
         "memo" => transaction.description,
         "deposit_to_account_id" => bank_account.gl_account_id,
-        "lines" => [
-          %{
-            "line_key" => allocation_id,
-            "source_document_type" => "other",
-            "source_document_id" => nil,
-            "amount" => decimal(transaction.amount),
-            "account_id" => categorization["revenue_account_id"],
-            "description" => transaction.description
-          }
-        ],
+        "lines" => lines,
         "metadata" => %{}
       }
 
@@ -1081,6 +1074,38 @@ defmodule Backfill.Finance.BankTransactionMutationService do
       )
     else
       {:error, _reason} = error -> error
+    end
+  end
+
+  # Fork: a sales rule's VAT rate splits the receipt into revenue before VAT and collected VAT.
+  defp deposit_lines(transaction, categorization, rule, source_id, tenant) do
+    line = %{
+      "line_key" => Digest.component("bank-deposit-line", source_id),
+      "source_document_type" => "other",
+      "source_document_id" => nil,
+      "amount" => decimal(transaction.amount),
+      "account_id" => categorization["revenue_account_id"],
+      "description" => transaction.description
+    }
+
+    with %{transaction_type: "deposit", vat_rate: %Decimal{} = rate} <- rule,
+         [revenue, tax] <-
+           Lines.from_gross(transaction.amount, rate, transaction.currency, "Revenue"),
+         {:ok, vat_account} <- Accounts.ensure(tenant.id, "tax", Actor.system()) do
+      {:ok,
+       [
+         %{line | "amount" => revenue["amount"]},
+         %{
+           line
+           | "line_key" => Digest.component("bank-deposit-vat-line", source_id),
+             "amount" => tax["amount"],
+             "account_id" => vat_account.id,
+             "description" => tax["description"]
+         }
+       ]}
+    else
+      {:error, _reason} = error -> error
+      _no_vat -> {:ok, [line]}
     end
   end
 

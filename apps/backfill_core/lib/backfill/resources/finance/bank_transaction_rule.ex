@@ -82,7 +82,8 @@ defmodule Backfill.Resources.Finance.BankTransactionRule do
 
     attribute(:vat_rate, :decimal,
       constraints: [greater_than: 0, max: 100],
-      description: "Fork: VAT rate (%) included in the amount, split when the expense is posted"
+      description:
+        "Fork: VAT rate (%) included in the amount, split when the transaction is posted"
     )
 
     attribute(:vendor_id, :uuid,
